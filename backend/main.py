@@ -34730,6 +34730,28 @@ def _j_pc_tutorial(titulo: str = "", pasos: Optional[list] = None) -> dict:
     return _pc_hacer("tutorial", {"titulo": _pc_nombre(titulo), "pasos": pasos})
 
 
+# Los diagramas (2026-11-29, Mikel: «cuando le pida un diagrama de algo, o crea que es más
+# conveniente, que lo dibuje en pantalla»): un diagrama de flujo o un esquema que se traza
+# solo en una ventana flotante del escritorio (`agent/diagrama.py`). Aquí solo se recorta;
+# el esquema cerrado (formas, tonos, flechas entre ids que existen) lo valida el PC.
+_PC_DIAGRAMA_NODOS   = 18
+_PC_DIAGRAMA_ARISTAS = 30
+
+
+def _j_pc_diagrama(titulo: str = "", nodos: Optional[list] = None,
+                   aristas: Optional[list] = None, segundos: int = 600) -> dict:
+    nodos = [n for n in (nodos if isinstance(nodos, list) else [])[:_PC_DIAGRAMA_NODOS]
+             if isinstance(n, (dict, str))]
+    aristas = [a for a in (aristas if isinstance(aristas, list) else [])[:_PC_DIAGRAMA_ARISTAS]
+               if isinstance(a, dict)]
+    try:
+        segundos = max(10, min(int(segundos or 600), 3600))
+    except (TypeError, ValueError):
+        segundos = 600
+    return _pc_hacer("diagrama", {"titulo": _pc_nombre(titulo)[:60], "nodos": nodos,
+                                  "aristas": aristas, "segundos": segundos})
+
+
 # ── La tele de la sala ────────────────────────────────────────────────────────
 # La Samsung se maneja desde la voice-app (`telefono/` parche 34: `lib/tele.js`), que está
 # en la red del host: solo desde ahí sale el paquete mágico que la enciende. Desde la
@@ -40817,6 +40839,49 @@ _JARVIS_HERRAMIENTAS = {
         "obligatorios":  ["pasos"],
         "requiere_pc_mcp": True,
     },
+    "pc_diagrama": {
+        "confirmar":     False,
+        "fn":            _j_pc_diagrama,
+        "descripcion":   "Dibuja en la pantalla del PC de Mikel un DIAGRAMA que se va trazando "
+                         "solo, caja a caja y flecha a flecha, en una ventana flotante (él la "
+                         "arrastra, fija, amplía o cierra): diagramas de flujo, algoritmos, "
+                         "procesos, arquitecturas, árboles de decisión, cómo se conectan las "
+                         "piezas de algo. Úsalo cuando te pida un diagrama, un esquema o «"
+                         "dibújamelo», y también SIN que lo pida cuando expliques algo con pasos, "
+                         "decisiones, bucles o piezas conectadas que se entienda mejor dibujado "
+                         "y esté en el PC (el escritorio o el chat). Mientras se dibuja, explícalo "
+                         "de palabra en pocas frases, sin leer las cajas una a una. Textos de "
+                         "caja cortos (2-8 palabras, puede ir código breve); flechas con «sí», "
+                         "«no», «repetir»… Un nuevo diagrama sustituye al anterior; sin nodos, "
+                         "lo cierra.",
+        "parametros":    {
+            "titulo":   {"type": "string", "description": "Corto, en minúsculas, como «búsqueda "
+                                                          "binaria: partir el rango»."},
+            "nodos":    {"type": "array", "maxItems": 18, "items": {
+                "type": "object",
+                "properties": {
+                    "id":    {"type": "string", "description": "Corto y único: «inicio», «d1»…"},
+                    "texto": {"type": "string", "description": "Lo que pone la caja, corto."},
+                    "forma": {"type": "string", "enum": ["caja", "decision", "inicio", "fin"],
+                              "description": "decision = una pregunta con varias salidas."},
+                    "tono":  {"type": "string", "enum": ["normal", "bien", "mal", "aviso"],
+                              "description": "bien = un final bueno; mal = error o vacío."},
+                },
+                "required": ["id", "texto"]}},
+            "aristas":  {"type": "array", "maxItems": 30, "items": {
+                "type": "object",
+                "properties": {
+                    "de":    {"type": "string", "description": "id del nodo de salida."},
+                    "a":     {"type": "string", "description": "id del nodo de llegada."},
+                    "texto": {"type": "string", "description": "Etiqueta corta, opcional."},
+                },
+                "required": ["de", "a"]}},
+            "segundos": {"type": "integer", "description": "Cuánto se queda (10-3600, por "
+                                                           "defecto 600)."},
+        },
+        "obligatorios":  ["nodos"],
+        "requiere_pc_mcp": True,
+    },
     "tele": {
         "confirmar":     False,
         "fn":            _j_tele,
@@ -42592,7 +42657,7 @@ _TRAS_AJENO_SE_PUEDE = frozenset({
     "casa_dispositivos", "casa_leer", "pc_ventanas", "pc_pantalla",
     # 2026-11-21: mirar los botones, y pintar encima o guiar: lo peor es una marca torcida
     # que él ve. Pulsar y rellenar no: van por `_AJENO_SI_LO_PIDES`.
-    "pc_elementos", "pc_dibujar", "pc_tutorial",
+    "pc_elementos", "pc_dibujar", "pc_tutorial", "pc_diagrama",
     "musica_que_suena", "musica_mis_listas", "jellyfin_seguir", "jellyfin_novedades",
     "jellyfin_buscar", "cine_proponer", "pelis_buscar", "pelis_descargas", "pelis_versiones",
     "series_buscar", "series_descargas", "series_versiones",

@@ -248,6 +248,19 @@ class TestManosYLienzo:
         assert len(args["marcas"]) == 7 and all(isinstance(m, dict) for m in args["marcas"])
         assert args["tarjeta"] is None and args["segundos"] == 120
 
+    def test_diagrama_viaja_recortado(self, pc):
+        _mcp(pc, _texto('{"ok": true, "nodos": 2}'))
+        r = main._j_pc_diagrama(titulo="t" * 300, nodos=[{"id": "a", "texto": "A"}, "B", 7] * 10,
+                                aristas=[{"de": "a", "a": "2"}, "basura"] * 40, segundos="mucho")
+        assert r["ok"] is True
+        call, = [c[2]["json"] for c in pc.calls if c[2]["json"].get("method") == "tools/call"]
+        assert call["params"]["name"] == "diagrama"
+        args = call["params"]["arguments"]
+        assert len(args["titulo"]) == 60
+        assert len(args["nodos"]) == 12 and 7 not in args["nodos"]      # 18 recortados, sin el 7
+        assert len(args["aristas"]) == 15 and all(isinstance(a, dict) for a in args["aristas"])  # 30, sin basura
+        assert args["segundos"] == 600
+
     def test_los_nombres_de_los_botones_son_ajenos(self, pc):
         _mcp(pc, _texto('{"elementos": []}'))
         r = main._j_pc_elementos()
@@ -256,7 +269,7 @@ class TestManosYLienzo:
 
     def test_tras_leerlos_se_puede_pintar_pero_no_pulsar_si_no_lo_pide(self):
         leido = {"pc_elementos"}
-        for n in ("pc_elementos", "pc_dibujar", "pc_tutorial"):
+        for n in ("pc_elementos", "pc_dibujar", "pc_tutorial", "pc_diagrama"):
             assert main._ajeno_bloquea(n, leido) is None
         for n in ("pc_pulsar", "pc_rellenar"):
             assert main._ajeno_bloquea(n, leido) is not None
@@ -271,7 +284,8 @@ class TestManosYLienzo:
 
     def test_se_anuncian_sin_confirmar_y_no_por_telefono(self, pc):
         nombres = {h["function"]["name"] for h in main._jarvis_esquema()}
-        nuevas = {"pc_elementos", "pc_pulsar", "pc_rellenar", "pc_dibujar", "pc_tutorial"}
+        nuevas = {"pc_elementos", "pc_pulsar", "pc_rellenar", "pc_dibujar", "pc_tutorial",
+                  "pc_diagrama"}
         assert nuevas <= nombres
         assert all(main._JARVIS_HERRAMIENTAS[n]["confirmar"] is False for n in nuevas)
         # El teléfono no tiene pantalla delante: ni las ve.

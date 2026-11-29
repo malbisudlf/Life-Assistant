@@ -90,6 +90,7 @@ Word?», «enséñame a poner el modo oscuro», «pulsa Guardar», «ponme mi su
 | `pc_rellenar` → `rellenar` | Escribe en un campo por su nombre (ValuePattern), sin pulsar Intro | `usar` |
 | `pc_dibujar` → `dibujar` | Anillos que laten, cajas y flechas con etiqueta alrededor de un botón; tarjetas con líneas, barras o una serie | `usar` |
 | `pc_tutorial` → `tutorial` | Hasta 12 pasos: rodea el botón, lo dice con la voz de Jarvis, espera a que lo pulse; el reactor vuela junto al paso. Esc lo corta | `usar` |
+| `pc_diagrama` → `diagrama` | Un diagrama de flujo o un esquema que se traza solo en una ventana flotante (ver «Los diagramas») | `usar` |
 
 **Por nombre y no por coordenadas.** El modelo que mira las capturas (`pc_pantalla`) las
 describe en texto y no da coordenadas fiables, y una ventana se mueve. UI Automation (la
@@ -135,4 +136,44 @@ cualquier sitio, lo corta.
 de pruebas sin voz: `elementos`, `pulsar` (botón y casilla), `rellenar`, el freno con
 «Enviar», marcas y tarjeta capturadas con `CopyFromScreen`, y un tutorial de tres pasos
 avanzado con clics de verdad que atravesaron el lienzo.
+
+## Los diagramas (2026-11-29)
+
+Mikel, con un vídeo delante en el que un asistente pintaba la búsqueda binaria junto al
+código: «cuando le pida un diagrama de algo, o crea que es más conveniente, que lo dibuje
+en pantalla». Jarvis llama a `pc_diagrama` con **nodos** (texto corto y una forma: `caja`,
+`decision`, `inicio`, `fin`; tono `bien`, `mal` o `aviso` para colorear) y **flechas**
+entre ids con una etiqueta corta («sí», «no», «repetir»). La descripción de la
+herramienta le pide usarla también sin que se lo pidan cuando algo con pasos, decisiones,
+bucles o piezas conectadas se entiende mejor dibujado, y explicarlo de palabra mientras se
+traza, sin leer las cajas. El teléfono no la ve.
+
+- **La maqueta la hace el PC, no el modelo** (`agent/diagrama_logica.py`, lógica pura,
+  `tests/backend/test_diagrama.py`): un «por capas» sin nodos ficticios. Las flechas que
+  cierran un ciclo se apartan (DFS desde los nodos sin entrada, en el orden en que llegan);
+  el resto da la fila por el camino más largo; el orden en la fila, por baricentro para
+  cruzar poco; y cada caja se centra bajo sus padres sin pisar a sus vecinas. Los bucles
+  suben por un carril propio a la derecha y entran por la derecha de su destino; si la
+  caja de la que salen no es la última de su fila, salen por arriba, por el pasillo entre
+  filas, para no atravesar a su vecina. Un modelo no da coordenadas fiables: por eso solo
+  manda el grafo.
+- **Se dibuja como en una pizarra** (`agent/diagrama.py`): fila a fila, cada caja crece y
+  se enciende, y las flechas se trazan con una punta de rotulador; los bucles, al final.
+  Colores por forma y tono (cian, ámbar para las preguntas, verde y rojo para los finales).
+- **Esta ventana sí se toca**, a diferencia del lienzo: se arrastra por cualquier sitio, ○
+  la fija (no se va sola), ⤢ la amplía (×1,45, sin volver a animar) y ✕ la cierra. Nunca
+  roba el foco (NOACTIVATE). Se va sola a los 10 minutos si no está fijada. Sale en la
+  pantalla del ratón y, si no cabe, encoge hasta el 55 %. Un diagrama nuevo sustituye al
+  anterior, en el mismo sitio si él lo había movido; `pc_diagrama` sin nodos lo cierra.
+- **Esquema cerrado**, como las tarjetas: hasta 18 nodos y 30 flechas, textos recortados,
+  formas de una lista, flechas solo entre ids que existen. Texto y nada más.
+- **Se coloca con `SetWindowPos`, no con `geometry`**: con el estilo extendido cambiado, Tk
+  no movía la ventana a coordenadas negativas (la pantalla de la izquierda) y se quedaba
+  fuera de la vista. Y los HWND van como `wintypes.HWND`: un `-1` pasado como entero de
+  32 bits no es `HWND_TOPMOST` y SetWindowPos fallaba en silencio.
+
+**Probado el 2026-11-29** en el PC de Mikel por el camino de verdad (`pc_mcp.diagrama` →
+`POST /diagrama` del reactor), en las dos pantallas, con la búsqueda binaria del vídeo
+(8 nodos, 9 flechas, dos bucles); y ampliar, fijar y cerrar en un banco aparte con la misma
+ventana. Falta pedírselo hablando al reactor, que necesita el backend desplegado.
 

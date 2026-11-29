@@ -8,6 +8,9 @@ la voz que dice cada paso es la de Jarvis y el reactor vuela junto al botón que
   etiqueta. Se quitan solas a los `segundos`.
 - **Tarjetas**: un panel flotante con un título, unas líneas, barras o una línea de una
   serie, encima de lo que esté mirando (el esquema cerrado de `lienzo_logica`).
+- **Diagramas** (2026-11-29): un diagrama de flujo, un esquema o una arquitectura que se
+  dibuja solo, pieza a pieza, en su propia ventana flotante (`diagrama.py`). Esa sí se
+  toca: se arrastra, se fija, se amplía y se cierra.
 - **Tutoriales**: una lista de pasos. En cada uno se busca el botón con las manos
   (`manos.buscar`, que espera a que aparezca si un diálogo se está abriendo), se rodea, se
   dice el paso y se espera a que Mikel lo pulse. Esc lo corta.
@@ -62,6 +65,15 @@ def pantallas() -> list:
     return salida or [(0, 0, _u32.GetSystemMetrics(0), _u32.GetSystemMetrics(1))]
 
 
+def pantalla_de_punto(punto) -> tuple:
+    return pantalla_de(punto, pantallas())
+
+
+def pantalla_de_raton() -> tuple:
+    """El monitor que está mirando: el del ratón."""
+    return pantalla_de_punto(_raton())
+
+
 def _raton() -> tuple:
     p = wintypes.POINT()
     _u32.GetCursorPos(ctypes.byref(p))
@@ -85,6 +97,7 @@ class Lienzo:
         self.tarjeta = None
         self.hasta = 0.0
         self.tutorial = None
+        self.diagrama = None                      # la ventana del diagrama, si hay una
         self.etiqueta_paso = ""
         self._boton = False
         self._avanzando = False
@@ -135,7 +148,7 @@ class Lienzo:
                 except ValueError:
                     return self._responder(400, {"error": "json"})
                 fn = {"/dibujar": lienzo.dibujar, "/tutorial": lienzo.empezar_tutorial,
-                      "/borrar": lienzo.borrar_todo}.get(self.path)
+                      "/borrar": lienzo.borrar_todo, "/diagrama": lienzo.dibujar_diagrama}.get(self.path)
                 if fn is None or not isinstance(datos, dict):
                     return self._responder(404, {"error": "no existe"})
                 self._responder(200, lienzo.en_hilo_ui(fn, datos))
@@ -172,7 +185,24 @@ class Lienzo:
 
     def estado(self) -> dict:
         return {"ok": True, "marcas": len(self.marcas), "tarjeta": bool(self.tarjeta),
-                "tutorial": self.tutorial.estado() if self.tutorial else None}
+                "tutorial": self.tutorial.estado() if self.tutorial else None,
+                "diagrama": bool(self.diagrama and not self.diagrama.cerrada)}
+
+    def dibujar_diagrama(self, datos: dict) -> dict:
+        """Un diagrama nuevo sustituye al que hubiera, en el mismo sitio si él lo movió. Sin
+        nodos, cierra el que haya."""
+        from diagrama import VentanaDiagrama
+        from diagrama_logica import validar_diagrama
+        limpio = validar_diagrama(datos.get("diagrama"))
+        junto = None
+        if self.diagrama and not self.diagrama.cerrada:
+            junto = self.diagrama.posicion() if self.diagrama.movida else None
+            self.diagrama.cerrar()
+        self.diagrama = None
+        if limpio is None:
+            return {"ok": True, "cerrado": True}
+        self.diagrama = VentanaDiagrama(self.app, limpio, datos.get("segundos"), junto=junto)
+        return {"ok": True, "nodos": len(limpio["nodos"]), "flechas": len(limpio["aristas"])}
 
     def dibujar(self, datos: dict) -> dict:
         marcas = []
@@ -521,6 +551,8 @@ class Lienzo:
 
     def cerrar(self) -> None:
         self._cerrar_ventana()
+        if self.diagrama is not None:
+            self.diagrama.cerrar()
         if self.servidor is not None:
             self.servidor.shutdown()
         try:

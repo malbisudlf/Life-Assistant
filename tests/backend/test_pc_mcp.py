@@ -112,6 +112,8 @@ def test_lo_que_el_nivel_no_permite_no_existe(pc):
     assert not nombres & {"escribir", "teclas", "clic", "cerrar_ventana"}
     # Las manos finas y el lienzo (2026-11-21) son de `usar`: por nombre y con frenos.
     assert {"elementos", "pulsar", "rellenar", "dibujar", "tutorial"} <= nombres
+    # Y los diagramas (2026-11-29), que solo pintan, igual.
+    assert "diagrama" in nombres
 
 
 def test_mirar_solo_ve_los_nombres(pc, monkeypatch):
@@ -120,7 +122,7 @@ def test_mirar_solo_ve_los_nombres(pc, monkeypatch):
     monkeypatch.setattr(pc, "NIVEL", "mirar")
     nombres = {t.name for t in asyncio.run(pc.crear_servidor().list_tools())}
     assert "elementos" in nombres
-    assert not nombres & {"pulsar", "rellenar", "dibujar", "tutorial"}
+    assert not nombres & {"pulsar", "rellenar", "dibujar", "tutorial", "diagrama"}
 
 
 def test_sin_reactor_lo_arranca_y_si_no_llega_lo_dice(pc, monkeypatch, tmp_path):
