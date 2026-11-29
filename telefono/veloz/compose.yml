@@ -1,0 +1,33 @@
+# Veloz, en jacobo (~/oido/veloz). Aparte del oído: se para o se borra sin tocarlo.
+services:
+  veloz:
+    build: .
+    image: veloz:local
+    container_name: veloz
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      VELOZ_HOST: 0.0.0.0
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp
+    volumes:
+      - ../pk/modelo-w4-b32-asim-a0:/modelos/parakeet:ro
+      - ../pk/smartturn/smart-turn-v3.2-cpu.onnx:/modelos/smart-turn-v3.2-cpu.onnx:ro
+    ports:
+      - "8775:8775"
+    # Pequeño y por detrás de Jellyfin/Frigate en la cola de la CPU, pero con su RAM
+    cpus: 3
+    mem_limit: 1500m
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import os, urllib.request as u; u.urlopen(u.Request('http://127.0.0.1:8775/salud', headers={'X-Auth-Token': os.environ['OIDO_TOKEN']}), timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      start_period: 90s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"

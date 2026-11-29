@@ -2377,6 +2377,78 @@ fallos de entorno que la voice-app viva, ninguno nuevo. Aplicarlo: imagen `antes
 compose up -d --build voice-app` **sin llamadas en curso**, registro en el 3CX, RUNBOOK a
 `~/telefono-jarvis/CLAUDE.md` y `exportar.sh` de la foto.
 
+## El parche 55: el oído veloz (Parakeet + Smart Turn, por CPU en jacobo)
+
+Del 2026-11-29 (`telefono/parche-55.diff`, el servicio en `telefono/veloz/`). Mikel: bajar
+el tiempo de respuesta, gratis, ilimitado y sin perder calidad. **Primero se midió**, en el
+Prometheus de caja, desde el parche 51 (35 turnos reales):
+
+| Tramo | Media | Mediana | p90 |
+|---|---|---|---|
+| Cerrar la frase | 0,89 s | 0,88 | 1,21 |
+| Oído (texto, tras cerrar) | 1,27 | 1,26 | 1,46 |
+| Claude | 3,18 | 2,81 | 5,50 |
+| Voz (primer audio de Fish) | 0,46 | 0,57 | 0,71 |
+| **Total** | **6,01** | **5,56** | **8,33** |
+
+**El hallazgo:** desde el 51, small decide el cierre y turbo transcribe DESPUÉS, en fila: el
+texto llega 1,27 s tras cerrar. Cerrar + oír eran 2,16 s antes de que Claude leyera nada
+(con el 38 eran 1,70). Claude ya está exprimido (sesión viva, precalentado, sin
+pensamiento, la hora en el contexto) y lo que le queda no sale gratis sin perder calidad.
+
+**Lo medido en jacobo** (el banco de siempre: 40 frases MLS por G.711, 1.218 palabras;
+`banco_pk.py`):
+
+| Modelo | WER | Orden de 3 s | RAM |
+|---|---|---|---|
+| turbo q5_0 en la GPU (lo de antes) | 3,5 % | 1.039 ms | VRAM |
+| Parakeet TDT 0.6B v3, int8 de serie | 7,7 % | 255 ms | — |
+| Parakeet fp32 | 3,6 % | 371 ms | 2,5 GB |
+| Parakeet, pesos a 8 bits (MatMulNBits) | 3,4 % | 1.132 ms | 1,1 GB |
+| **Parakeet, pesos a 4 bits, asimétrico, bloque 32** | **3,7 %** | **436 ms** | **0,8 GB** |
+
+45 errores frente a 43 de turbo: ruido estadístico. El fp32 no cabe (jacobo tiene ~3 GB
+libres el 95 % del tiempo y llega a usar 2,7 GB de swap). La cuantización dinámica int8
+«por canal» deja el modelo mudo (WER 99,8 %): no la uses. Con 2 hilos va igual que con 6.
+
+**Smart Turn v3.2** (Pipecat, 8 M parámetros, ONNX por CPU) dice por el audio si la frase ha
+acabado. Sobre las 173 muestras en español de su conjunto de prueba, pasadas por el teléfono
+(`st_eval.py`): solo, corta a media frase el 22-30 %; **junto con la regla de texto de
+siempre (`pareceCompleta`) corta el 13,3 %, frente al 24,4 % de la regla sola, y cierra
+rápido las mismas (97,6 %)**. Por eso se piden las dos señales, no una.
+
+**Lo que hace:**
+
+- **`veloz` en jacobo** (`telefono/veloz/`, puerto 8775, con la llave del oído, nada a
+  disco): `POST /pausa` con el PCM de la pausa → `{texto, fin}`, los dos modelos a la vez.
+  ~0,55-0,62 s desde caja con la red. Contenedor aparte del oído: se para sin tocarlo. Los
+  modelos, en `~/oido/pk/` (el de 4 bits lo genera `cuant_nbits.py 4 32 asim 0`).
+- **`lib/veloz.js`** (voice-app): sondeo de `/salud` cada 8 s, tope de 1,5 s por petición y,
+  si falla, 30 s de apartado. `VELOZ_URL` (http://<jacobo>:8775) y `OIDO_TOKEN`; `VELOZ=0`
+  lo apaga.
+- **`lib/anticipo.js`**: con veloz disponible, la pausa va a él y no a small + turbo. Cierre
+  rápido si `pareceCompleta(texto)` Y `fin >= SMART_TURN_UMBRAL` (0,5). Su texto es el de
+  la frase. Si veloz falla, esa misma pausa sigue por small + turbo, como antes.
+
+**Lo que se espera:** el texto, con el cierre (~0,9 s de dejar de hablar) en vez de 2,16 s:
+~1,2 s menos por turno. **Falta medirlo en llamadas reales** con el cronómetro.
+
+**Tests:** `test/parche55.test.js` (7). La suite entera, 286 de 286 dentro de la imagen.
+
+**Cómo se aplica** (en caja, sin llamadas en curso):
+
+```bash
+docker tag claude-phone-voice-app:latest claude-phone-voice-app:antes-p55
+cd ~/.claude-phone-cli && patch -p1 --dry-run < parche-55.diff && patch -p1 -b -z .bak-p55 < parche-55.diff
+cp ~/.claude-phone/.env ~/.claude-phone/.env.bak-p55
+echo "VELOZ_URL=http://<la IP de jacobo del OIDO_URL>:8775" >> ~/.claude-phone/.env
+cd ~/.claude-phone && docker compose up -d --build voice-app
+docker logs voice-app 2>&1 | grep -i veloz              # ningún «falla»
+```
+
+Vuelta atrás: `VELOZ=0` en el `.env` y recrear, o la imagen `antes-p55`. Después,
+`exportar.sh` de la foto.
+
 ## Avería del 2026-11-18: FreeSWITCH sin perfil SIP, y nadie se enteró
 
 De las 15:19 a las 16:13 (hora de Madrid) **todas las llamadas fallaron con 503**, las de Mikel

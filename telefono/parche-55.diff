@@ -1,0 +1,332 @@
+diff -ruN a/voice-app/lib/anticipo.js b/voice-app/lib/anticipo.js
+--- a/voice-app/lib/anticipo.js	2026-11-29 00:37:37.872950000 +0100
++++ b/voice-app/lib/anticipo.js	2026-11-29 00:37:37.899179200 +0100
+@@ -37,9 +37,29 @@
+  *   a hablar antes de que conteste small, turbo ni se lanza: una pasada menos de GPU.
+  *   Si small no contesta en ESPERA_SMALL_MS, turbo arranca igual. ANTICIPO_PRIMERO=0
+  *   vuelve a lo del 38 (solo turbo); ANTICIPO_RAPIDO=1, a los dos a la vez.
++ * - Parche 55 (2026-11-29): con `veloz` en jacobo (lib/veloz.js) la pausa va a él, y no a
++ *   small + turbo. Parakeet da el texto definitivo en ~0,45 s por CPU y Smart Turn dice por
++ *   el audio si la frase ha acabado. Se cierra rápido solo si lo dicen el texto
++ *   (pareceCompleta, como siempre) Y el audio (fin >= SMART_TURN_UMBRAL, 0,5): en las 173
++ *   muestras en español del conjunto de prueba de Smart Turn, por el teléfono, corta a
++ *   media frase el 13 % de las veces frente al 24 % del texto solo, y cierra rápido las
++ *   mismas (97,6 %). Medido en llamadas: el texto llegaba 1,27 s DESPUÉS de cerrar (turbo
++ *   iba detrás de small); ahora llega con el cierre. Si veloz falla, esa misma pausa sigue
++ *   por el camino de antes. VELOZ=0 lo apaga.
+  */
+ 
+ const OPCIONES = { format: 'pcm', sampleRate: 16000, language: 'es' };
++const velozPorDefecto = require('./veloz');
++
++function umbralFin() {
++  const n = parseFloat(process.env.SMART_TURN_UMBRAL || '0.5');
++  return n >= 0 && n <= 1 ? n : 0.5;
++}
++
++/** Parche 55: la frase está acabada si lo dice el texto y, si se sabe, también el audio. */
++function acabada(texto, fin) {
++  return pareceCompleta(texto) && (fin === null || fin === undefined || fin >= umbralFin());
++}
+ 
+ function rapidoActivo() {
+   return process.env.ANTICIPO_RAPIDO === '1';
+@@ -85,12 +105,31 @@
+   if (!session || typeof session.on !== 'function') return function () {};
+   if (!whisperClient || typeof whisperClient.oidoDisponible !== 'function') return function () {};
+   const activo = p.activo || function () { return true; };
++  const veloz = p.veloz || velozPorDefecto;
+   const alPausar = function (pausa) {
+     if (!activo(pausa)) return;
+     pausa.desde = Date.now();
+     const decidir = function (texto) {
+       if (pareceCompleta(texto) && typeof session.cerrarPausa === 'function') session.cerrarPausa(pausa);
+     };
++    if (veloz && typeof veloz.disponible === 'function' && veloz.disponible()) {
++      // Parche 55: texto y fin de frase de una vez. Si falla, esta pausa sigue por el
++      // camino de antes (alPausarComoAntes), sin perderla.
++      pausa.transcripcion = veloz.pausa(pausa.audio, session.sampleRate || 16000).then(function (r) {
++        pausa.veloz = r;
++        if (acabada(r.texto, r.fin) && typeof session.cerrarPausa === 'function') session.cerrarPausa(pausa);
++        return r.texto;
++      }, function () {
++        if (!pausaVigente(session, pausa)) throw new Error('pausa sin vigencia');
++        alPausarComoAntes(pausa, decidir);
++        return pausa.transcripcion;
++      });
++      pausa.transcripcion.catch(function () {});
++      return;
++    }
++    alPausarComoAntes(pausa, decidir);
++  };
++  const alPausarComoAntes = function (pausa, decidir) {
+     if (primeroActivo() && whisperClient.oidoDisponible()) {
+       // Parche 51: small decide el cierre; turbo, detrás, da el texto.
+       const small = whisperClient.transcribe(pausa.audio, Object.assign({ soloOido: true, rapido: true }, OPCIONES));
+@@ -147,4 +186,4 @@
+   return sin.length > 0 && !A_MEDIAS.test(sin);
+ }
+ 
+-module.exports = { armarAnticipo, transcribirFrase, pareceCompleta, rapidoActivo, primeroActivo, OPCIONES };
++module.exports = { armarAnticipo, transcribirFrase, pareceCompleta, acabada, rapidoActivo, primeroActivo, OPCIONES };
+diff -ruN a/voice-app/lib/veloz.js b/voice-app/lib/veloz.js
+--- a/voice-app/lib/veloz.js	1970-01-01 01:00:00.000000000 +0100
++++ b/voice-app/lib/veloz.js	2026-11-29 00:37:37.900179100 +0100
+@@ -0,0 +1,84 @@
++/**
++ * Parche 55: el oído rápido de jacobo (servicio `veloz`, puerto 8775, por CPU).
++ *
++ * En la pausa de una frase le manda lo dicho y recibe, a la vez, el texto (Parakeet TDT
++ * 0.6B v3, ~0,45 s, WER 3,7 % frente al 3,5 % de turbo en el banco del oído) y la
++ * probabilidad de que la frase haya acabado (Smart Turn v3.2, por el audio). Hasta aquí
++ * el texto de verdad lo daba turbo DESPUÉS de small (parche 51): llegaba ~1,27 s tras
++ * cerrar la frase. Con esto llega con el cierre. Ver «El parche 55» en telefono/PARCHES.md.
++ *
++ * - VELOZ_URL (http://<jacobo>:8775) y la llave del oído (OIDO_TOKEN). VELOZ=0 lo apaga.
++ * - Se sondea `/salud` cada VELOZ_SONDEO_MS: si está caído se sabe antes de necesitarlo, y
++ *   la voice-app sigue por el camino de siempre (small + turbo, u OpenAI) sin esperar.
++ * - Si una petición falla o tarda más de VELOZ_TIMEOUT_MS, lo mismo, y se aparta
++ *   VELOZ_PAUSA_MS hasta que el sondeo diga que ha vuelto.
++ */
++'use strict';
++
++const TIMEOUT_MS = parseInt(process.env.VELOZ_TIMEOUT_MS || '1500', 10);
++const SONDEO_MS = parseInt(process.env.VELOZ_SONDEO_MS || '8000', 10);
++const PAUSA_MS = parseInt(process.env.VELOZ_PAUSA_MS || '30000', 10);
++
++let caidoHasta = 0;
++let sano = null;          // null: aún no se sabe; se le da una oportunidad
++
++function configurado() {
++  return !!(process.env.VELOZ_URL && process.env.OIDO_TOKEN) && process.env.VELOZ !== '0';
++}
++
++function base() {
++  return process.env.VELOZ_URL.replace(/\/+$/, '');
++}
++
++function disponible() {
++  return configurado() && sano !== false && Date.now() >= caidoHasta;
++}
++
++async function sondear() {
++  if (!configurado()) return;
++  try {
++    const r = await fetch(base() + '/salud', {
++      headers: { 'X-Auth-Token': process.env.OIDO_TOKEN }, signal: AbortSignal.timeout(3000)
++    });
++    sano = r.ok;
++    if (r.ok) caidoHasta = 0;
++  } catch {
++    sano = false;
++  }
++}
++const reloj = setInterval(sondear, SONDEO_MS);
++if (reloj.unref) reloj.unref();
++sondear();
++
++/**
++ * @param {Buffer} pcm - PCM s16le mono
++ * @param {number} [hz=16000]
++ * @returns {Promise<{texto: string, fin: number|null, ms: number}>}
++ */
++async function pausa(pcm, hz) {
++  if (!disponible()) throw new Error('veloz no disponible');
++  const t0 = Date.now();
++  try {
++    const r = await fetch(base() + '/pausa', {
++      method: 'POST',
++      headers: { 'X-Auth-Token': process.env.OIDO_TOKEN, 'X-Hz': String(hz || 16000),
++                 'Content-Type': 'application/octet-stream' },
++      body: pcm,
++      signal: AbortSignal.timeout(TIMEOUT_MS)
++    });
++    if (!r.ok) throw new Error('HTTP ' + r.status);
++    const d = await r.json();
++    const fin = typeof d.fin === 'number' && isFinite(d.fin) ? d.fin : null;
++    return { texto: String(d.texto || '').trim(), fin: fin, ms: Date.now() - t0 };
++  } catch (e) {
++    caidoHasta = Date.now() + PAUSA_MS;
++    const motivo = e.name === 'TimeoutError' ? 'sin respuesta en ' + TIMEOUT_MS + ' ms' : (e.cause && e.cause.code) || e.message;
++    console.warn('[VELOZ] falla (' + motivo + '): el camino de siempre durante ' + Math.round(PAUSA_MS / 1000) + ' s');
++    throw e;
++  }
++}
++
++// Solo para los tests.
++function _reiniciar() { caidoHasta = 0; sano = null; }
++
++module.exports = { pausa, disponible, configurado, _reiniciar };
+diff -ruN a/voice-app/test/parche55.test.js b/voice-app/test/parche55.test.js
+--- a/voice-app/test/parche55.test.js	1970-01-01 01:00:00.000000000 +0100
++++ b/voice-app/test/parche55.test.js	2026-11-29 00:37:37.925657100 +0100
+@@ -0,0 +1,169 @@
++/**
++ * Parche 55: la pausa va a `veloz` (Parakeet + Smart Turn, en jacobo) y su texto es el
++ * definitivo. Se cierra rápido solo si el texto Y el audio dicen que la frase ha acabado.
++ * Si veloz falla, la misma pausa sigue por el camino de antes (small + turbo).
++ * `node --test test/parche55.test.js`, dentro de la imagen y sin red.
++ */
++'use strict';
++
++const test = require('node:test');
++const assert = require('node:assert');
++const Module = require('node:module');
++const { EventEmitter } = require('node:events');
++
++const requireDeVerdad = Module.prototype.require;
++Module.prototype.require = function (id) {
++  if (id === 'ws') return { Server: function () {} };
++  return requireDeVerdad.apply(this, arguments);
++};
++for (const nivel of ['log', 'warn', 'error']) console[nivel] = function () {};
++delete process.env.ANTICIPO_PRIMERO;
++delete process.env.ANTICIPO_RAPIDO;
++delete process.env.SMART_TURN_UMBRAL;
++
++const { AudioForkSession } = require('../lib/audio-fork');
++const { armarAnticipo, transcribirFrase, acabada } = require('../lib/anticipo');
++
++function trozo(voz) {
++  const b = Buffer.alloc(640);
++  if (voz) for (let i = 0; i < 320; i++) b.writeInt16LE(i % 2 ? 15000 : -15000, i * 2);
++  return b;
++}
++function detector() {
++  const ws = new EventEmitter();
++  const s = new AudioForkSession({ ws: ws, callUuid: 'p55' });
++  s.oir = function (vozMs, silencioMs) {
++    for (let t = 0; t < vozMs; t += 20) ws.emit('message', trozo(true));
++    for (let t = 0; t < (silencioMs || 0); t += 20) ws.emit('message', trozo(false));
++  };
++  s.setCaptureEnabled(true);
++  s.oir(0, 1000);
++  return s;
++}
++const tic = async function () { for (let k = 0; k < 6; k++) await new Promise(setImmediate); };
++
++function whisperAMano() {
++  const w = { pedidos: [], pendientes: [] };
++  w.oidoDisponible = function () { return true; };
++  w.transcribe = function (audio, o) {
++    const modelo = o && o.rapido ? 'small' : 'turbo';
++    w.pedidos.push(modelo);
++    return new Promise(function (resolve, reject) { w.pendientes.push({ modelo, resolve, reject }); });
++  };
++  w.contesta = async function (modelo, texto) {
++    const i = w.pendientes.findIndex(function (p) { return p.modelo === modelo; });
++    assert.ok(i >= 0, 'nadie le ha pedido nada a ' + modelo);
++    w.pendientes.splice(i, 1)[0].resolve(texto);
++    await tic();
++  };
++  return w;
++}
++
++function velozAMano(disponible) {
++  const v = { pedidos: 0, pendientes: [] };
++  v.disponible = function () { return disponible !== false; };
++  v.pausa = function (audio, hz) {
++    v.pedidos++;
++    v.hz = hz;
++    return new Promise(function (resolve, reject) { v.pendientes.push({ resolve, reject }); });
++  };
++  v.contesta = async function (r) {
++    const p = v.pendientes.shift();
++    if (r instanceof Error) p.reject(r); else p.resolve(r);
++    await tic();
++  };
++  return v;
++}
++
++test('55: acabada pide el texto Y el audio; sin audio, el texto como siempre', function () {
++  assert.strictEqual(acabada('Pon la alarma a las siete.', 0.9), true);
++  assert.strictEqual(acabada('Pon la alarma a las siete.', 0.2), false);   // el audio dice que sigue
++  assert.strictEqual(acabada('Pon la alarma a las siete y', 0.99), false); // el texto dice que sigue
++  assert.strictEqual(acabada('Pon la alarma a las siete.', null), true);
++  process.env.SMART_TURN_UMBRAL = '0.95';
++  assert.strictEqual(acabada('Pon la alarma a las siete.', 0.9), false);
++  delete process.env.SMART_TURN_UMBRAL;
++});
++
++test('55: la pausa va a veloz, no a small ni a turbo, y su texto es el de la frase', async function () {
++  const s = detector(), w = whisperAMano(), v = velozAMano();
++  armarAnticipo(s, w, { veloz: v });
++  let frase = null;
++  s.on('utterance', function (u) { frase = u; });
++  s.oir(1000, 320);
++  assert.strictEqual(v.pedidos, 1);
++  assert.strictEqual(v.hz, 16000);
++  assert.deepStrictEqual(w.pedidos, []);
++  await v.contesta({ texto: 'Qué tiempo hace mañana.', fin: 0.97 });
++  s.oir(0, 400);                                // a los 700 ms, cierre rápido
++  assert.ok(frase, 'la frase se cierra rápido');
++  assert.strictEqual(await transcribirFrase(w, frase), 'Qué tiempo hace mañana.');
++  assert.deepStrictEqual(w.pedidos, [], 'ni small ni turbo');
++});
++
++test('55: si el audio dice que no ha acabado, se espera el cierre largo', async function () {
++  const s = detector(), w = whisperAMano(), v = velozAMano();
++  armarAnticipo(s, w, { veloz: v });
++  let frase = null;
++  s.on('utterance', function (u) { frase = u; });
++  s.oir(1000, 320);
++  await v.contesta({ texto: 'Llama a Erik.', fin: 0.1 });
++  s.oir(0, 500);                                // 820 ms: sin cierre rápido
++  assert.strictEqual(frase, null);
++  s.oir(0, 400);                                // 1.220 ms: el de siempre
++  assert.ok(frase);
++  assert.strictEqual(await transcribirFrase(w, frase), 'Llama a Erik.');
++});
++
++test('55: si veloz falla, la misma pausa sigue por small y turbo', async function () {
++  const s = detector(), w = whisperAMano(), v = velozAMano();
++  armarAnticipo(s, w, { veloz: v });
++  let frase = null;
++  s.on('utterance', function (u) { frase = u; });
++  s.oir(1000, 320);
++  await v.contesta(new Error('caído'));
++  assert.deepStrictEqual(w.pedidos, ['small']);
++  await w.contesta('small', 'Enciende la luz.');
++  assert.deepStrictEqual(w.pedidos, ['small', 'turbo']);
++  s.oir(0, 400);
++  assert.ok(frase, 'small cerró rápido como antes');
++  const texto = transcribirFrase(w, frase);
++  await w.contesta('turbo', 'Enciende la luz del salón.');
++  assert.strictEqual(await texto, 'Enciende la luz del salón.');
++});
++
++test('55: con veloz no disponible, el camino de antes sin esperar a nada', function () {
++  const s = detector(), w = whisperAMano(), v = velozAMano(false);
++  armarAnticipo(s, w, { veloz: v });
++  s.oir(1000, 320);
++  assert.strictEqual(v.pedidos, 0);
++  assert.deepStrictEqual(w.pedidos, ['small']);
++});
++
++test('55: si vuelves a hablar, el texto de esa pausa no se usa', async function () {
++  const s = detector(), w = whisperAMano(), v = velozAMano();
++  armarAnticipo(s, w, { veloz: v });
++  let frase = null;
++  s.on('utterance', function (u) { frase = u; });
++  s.oir(1000, 320);
++  await v.contesta({ texto: 'Pon música', fin: 0.9 });
++  s.oir(600, 320);                              // sigue hablando: otra pausa
++  assert.strictEqual(v.pedidos, 2);
++  await v.contesta({ texto: 'Pon música de los Beatles.', fin: 0.95 });
++  s.oir(0, 400);
++  assert.ok(frase);
++  assert.strictEqual(await transcribirFrase(w, frase), 'Pon música de los Beatles.');
++});
++
++test('55: veloz sin configurar no está disponible', function () {
++  delete process.env.VELOZ_URL;
++  const veloz = require('../lib/veloz');
++  assert.strictEqual(veloz.disponible(), false);
++  process.env.VELOZ_URL = 'http://127.0.0.1:1';
++  process.env.OIDO_TOKEN = 'x';
++  veloz._reiniciar();
++  assert.strictEqual(veloz.disponible(), true);
++  process.env.VELOZ = '0';
++  assert.strictEqual(veloz.disponible(), false);
++  delete process.env.VELOZ; delete process.env.VELOZ_URL; delete process.env.OIDO_TOKEN;
++});

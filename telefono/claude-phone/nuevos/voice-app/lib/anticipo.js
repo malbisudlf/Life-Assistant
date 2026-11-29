@@ -37,9 +37,29 @@
  *   a hablar antes de que conteste small, turbo ni se lanza: una pasada menos de GPU.
  *   Si small no contesta en ESPERA_SMALL_MS, turbo arranca igual. ANTICIPO_PRIMERO=0
  *   vuelve a lo del 38 (solo turbo); ANTICIPO_RAPIDO=1, a los dos a la vez.
+ * - Parche 55 (2026-11-29): con `veloz` en jacobo (lib/veloz.js) la pausa va a él, y no a
+ *   small + turbo. Parakeet da el texto definitivo en ~0,45 s por CPU y Smart Turn dice por
+ *   el audio si la frase ha acabado. Se cierra rápido solo si lo dicen el texto
+ *   (pareceCompleta, como siempre) Y el audio (fin >= SMART_TURN_UMBRAL, 0,5): en las 173
+ *   muestras en español del conjunto de prueba de Smart Turn, por el teléfono, corta a
+ *   media frase el 13 % de las veces frente al 24 % del texto solo, y cierra rápido las
+ *   mismas (97,6 %). Medido en llamadas: el texto llegaba 1,27 s DESPUÉS de cerrar (turbo
+ *   iba detrás de small); ahora llega con el cierre. Si veloz falla, esa misma pausa sigue
+ *   por el camino de antes. VELOZ=0 lo apaga.
  */
 
 const OPCIONES = { format: 'pcm', sampleRate: 16000, language: 'es' };
+const velozPorDefecto = require('./veloz');
+
+function umbralFin() {
+  const n = parseFloat(process.env.SMART_TURN_UMBRAL || '0.5');
+  return n >= 0 && n <= 1 ? n : 0.5;
+}
+
+/** Parche 55: la frase está acabada si lo dice el texto y, si se sabe, también el audio. */
+function acabada(texto, fin) {
+  return pareceCompleta(texto) && (fin === null || fin === undefined || fin >= umbralFin());
+}
 
 function rapidoActivo() {
   return process.env.ANTICIPO_RAPIDO === '1';
@@ -85,12 +105,31 @@ function armarAnticipo(session, whisperClient, p) {
   if (!session || typeof session.on !== 'function') return function () {};
   if (!whisperClient || typeof whisperClient.oidoDisponible !== 'function') return function () {};
   const activo = p.activo || function () { return true; };
+  const veloz = p.veloz || velozPorDefecto;
   const alPausar = function (pausa) {
     if (!activo(pausa)) return;
     pausa.desde = Date.now();
     const decidir = function (texto) {
       if (pareceCompleta(texto) && typeof session.cerrarPausa === 'function') session.cerrarPausa(pausa);
     };
+    if (veloz && typeof veloz.disponible === 'function' && veloz.disponible()) {
+      // Parche 55: texto y fin de frase de una vez. Si falla, esta pausa sigue por el
+      // camino de antes (alPausarComoAntes), sin perderla.
+      pausa.transcripcion = veloz.pausa(pausa.audio, session.sampleRate || 16000).then(function (r) {
+        pausa.veloz = r;
+        if (acabada(r.texto, r.fin) && typeof session.cerrarPausa === 'function') session.cerrarPausa(pausa);
+        return r.texto;
+      }, function () {
+        if (!pausaVigente(session, pausa)) throw new Error('pausa sin vigencia');
+        alPausarComoAntes(pausa, decidir);
+        return pausa.transcripcion;
+      });
+      pausa.transcripcion.catch(function () {});
+      return;
+    }
+    alPausarComoAntes(pausa, decidir);
+  };
+  const alPausarComoAntes = function (pausa, decidir) {
     if (primeroActivo() && whisperClient.oidoDisponible()) {
       // Parche 51: small decide el cierre; turbo, detrás, da el texto.
       const small = whisperClient.transcribe(pausa.audio, Object.assign({ soloOido: true, rapido: true }, OPCIONES));
@@ -147,4 +186,4 @@ function pareceCompleta(texto) {
   return sin.length > 0 && !A_MEDIAS.test(sin);
 }
 
-module.exports = { armarAnticipo, transcribirFrase, pareceCompleta, rapidoActivo, primeroActivo, OPCIONES };
+module.exports = { armarAnticipo, transcribirFrase, pareceCompleta, acabada, rapidoActivo, primeroActivo, OPCIONES };
