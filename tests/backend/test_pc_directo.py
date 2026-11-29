@@ -260,6 +260,41 @@ class TestManosYLienzo:
         assert len(args["nodos"]) == 12 and 7 not in args["nodos"]      # 18 recortados, sin el 7
         assert len(args["aristas"]) == 15 and all(isinstance(a, dict) for a in args["aristas"])  # 30, sin basura
         assert args["segundos"] == 600
+        assert args["direccion"] == "abajo" and args["recorrido"] == [] and args["narrar"] is False
+
+    def test_el_recorrido_y_la_voz_viajan(self, pc):
+        _mcp(pc, _texto('{"ok": true}'))
+        main._j_pc_diagrama(nodos=["a"], direccion="derecha", narrar="sí",
+                            recorrido=["1", {"nodo": "1", "nota": "x"}, 5] * 20)
+        args = [c[2]["json"] for c in pc.calls
+                if c[2]["json"].get("method") == "tools/call"][0]["params"]["arguments"]
+        assert args["direccion"] == "derecha"
+        assert args["narrar"] is False                 # solo un booleano de verdad enciende la voz
+        assert len(args["recorrido"]) == 16             # 24 recortados, sin los números
+
+    def test_las_demas_pizarras_viajan_recortadas(self, pc):
+        _mcp(pc, _texto('{"ok": true}'))
+        main._j_pc_traza(codigo="x = 1\n" * 3000, pasos=[{"linea": 1}, "basura"] * 30,
+                         lenguaje="python", narrar=True)
+        main._j_pc_tabla(columnas=["a", 3, None, {"x": 1}] + ["b"] * 9, filas=[{"nombre": "f"}] * 20,
+                         ganadora=True, nota="n" * 900)
+        main._j_pc_linea_tiempo(hitos=[{"texto": "t"}] * 30, titulo="historia")
+        main._j_pc_cerrar_pizarras()
+        llamadas = [c[2]["json"]["params"] for c in pc.calls
+                    if c[2]["json"].get("method") == "tools/call"]
+        assert [l["name"] for l in llamadas] == ["traza", "tabla", "linea_tiempo", "cerrar_pizarras"]
+        traza, tabla, linea, _ = (l["arguments"] for l in llamadas)
+        assert len(traza["codigo"]) == 8000 and len(traza["pasos"]) == 20 and traza["narrar"] is True
+        assert tabla["columnas"] == ["a", "3", "b", "b"] and len(tabla["filas"]) == 12
+        assert tabla["ganadora"] is None and len(tabla["nota"]) == 200
+        assert len(linea["hitos"]) == 14
+
+    def test_sin_lo_minimo_no_se_llama_al_pc(self, pc):
+        assert main._j_pc_traza(codigo="  ", pasos=[{"linea": 1}])["ok"] is False
+        assert main._j_pc_traza(codigo="x", pasos=[])["ok"] is False
+        assert main._j_pc_tabla(columnas=[], filas=[{"nombre": "x"}])["ok"] is False
+        assert main._j_pc_linea_tiempo(hitos=["no"])["ok"] is False
+        assert not pc.calls
 
     def test_los_nombres_de_los_botones_son_ajenos(self, pc):
         _mcp(pc, _texto('{"elementos": []}'))
@@ -269,7 +304,8 @@ class TestManosYLienzo:
 
     def test_tras_leerlos_se_puede_pintar_pero_no_pulsar_si_no_lo_pide(self):
         leido = {"pc_elementos"}
-        for n in ("pc_elementos", "pc_dibujar", "pc_tutorial", "pc_diagrama"):
+        for n in ("pc_elementos", "pc_dibujar", "pc_tutorial", "pc_diagrama", "pc_traza",
+                  "pc_tabla", "pc_linea_tiempo", "pc_cerrar_pizarras"):
             assert main._ajeno_bloquea(n, leido) is None
         for n in ("pc_pulsar", "pc_rellenar"):
             assert main._ajeno_bloquea(n, leido) is not None
@@ -285,7 +321,7 @@ class TestManosYLienzo:
     def test_se_anuncian_sin_confirmar_y_no_por_telefono(self, pc):
         nombres = {h["function"]["name"] for h in main._jarvis_esquema()}
         nuevas = {"pc_elementos", "pc_pulsar", "pc_rellenar", "pc_dibujar", "pc_tutorial",
-                  "pc_diagrama"}
+                  "pc_diagrama", "pc_traza", "pc_tabla", "pc_linea_tiempo", "pc_cerrar_pizarras"}
         assert nuevas <= nombres
         assert all(main._JARVIS_HERRAMIENTAS[n]["confirmar"] is False for n in nuevas)
         # El teléfono no tiene pantalla delante: ni las ve.

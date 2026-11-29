@@ -8,9 +8,10 @@ la voz que dice cada paso es la de Jarvis y el reactor vuela junto al botón que
   etiqueta. Se quitan solas a los `segundos`.
 - **Tarjetas**: un panel flotante con un título, unas líneas, barras o una línea de una
   serie, encima de lo que esté mirando (el esquema cerrado de `lienzo_logica`).
-- **Diagramas** (2026-11-29): un diagrama de flujo, un esquema o una arquitectura que se
-  dibuja solo, pieza a pieza, en su propia ventana flotante (`diagrama.py`). Esa sí se
-  toca: se arrastra, se fija, se amplía y se cierra.
+- **Pizarras** (2026-11-29): ventanas flotantes en las que Jarvis explica dibujando
+  (`pizarra.py`): el diagrama (`diagrama.py`, que se traza solo y luego se recorre), la
+  traza de un código, la tabla comparativa y la línea de tiempo. Esas sí se tocan: se
+  arrastran, se fijan, se amplían y se cierran. Una de cada tipo a la vez.
 - **Tutoriales**: una lista de pasos. En cada uno se busca el botón con las manos
   (`manos.buscar`, que espera a que aparezca si un diálogo se está abriendo), se rodea, se
   dice el paso y se espera a que Mikel lo pulse. Esc lo corta.
@@ -97,7 +98,7 @@ class Lienzo:
         self.tarjeta = None
         self.hasta = 0.0
         self.tutorial = None
-        self.diagrama = None                      # la ventana del diagrama, si hay una
+        self.pizarras = {}                        # tipo → su ventana flotante
         self.etiqueta_paso = ""
         self._boton = False
         self._avanzando = False
@@ -148,7 +149,8 @@ class Lienzo:
                 except ValueError:
                     return self._responder(400, {"error": "json"})
                 fn = {"/dibujar": lienzo.dibujar, "/tutorial": lienzo.empezar_tutorial,
-                      "/borrar": lienzo.borrar_todo, "/diagrama": lienzo.dibujar_diagrama}.get(self.path)
+                      "/borrar": lienzo.borrar_todo, "/pizarra": lienzo.pizarra,
+                      "/diagrama": lienzo.dibujar_diagrama}.get(self.path)
                 if fn is None or not isinstance(datos, dict):
                     return self._responder(404, {"error": "no existe"})
                 self._responder(200, lienzo.en_hilo_ui(fn, datos))
@@ -186,23 +188,49 @@ class Lienzo:
     def estado(self) -> dict:
         return {"ok": True, "marcas": len(self.marcas), "tarjeta": bool(self.tarjeta),
                 "tutorial": self.tutorial.estado() if self.tutorial else None,
-                "diagrama": bool(self.diagrama and not self.diagrama.cerrada)}
+                "pizarras": sorted(t for t, v in self.pizarras.items() if not v.cerrada)}
 
     def dibujar_diagrama(self, datos: dict) -> dict:
-        """Un diagrama nuevo sustituye al que hubiera, en el mismo sitio si él lo movió. Sin
-        nodos, cierra el que haya."""
+        """El camino del primer día (`POST /diagrama`): un `pc_mcp` sin reiniciar lo sigue
+        usando."""
+        return self.pizarra({"tipo": "diagrama", "datos": datos.get("diagrama"),
+                             "segundos": datos.get("segundos")})
+
+    def pizarra(self, datos: dict) -> dict:
+        """Una pizarra nueva sustituye a la de su tipo, en su mismo sitio; las de otro tipo
+        se quedan, y la nueva se pone a su derecha. Sin datos válidos, cierra la de su tipo
+        (`tipo: "todas"` las cierra todas)."""
         from diagrama import VentanaDiagrama
         from diagrama_logica import validar_diagrama
-        limpio = validar_diagrama(datos.get("diagrama"))
+        from pizarra import LineaTiempo, Tabla, Traza
+        from pizarra_logica import validar_linea_tiempo, validar_tabla, validar_traza
+        tipos = {"diagrama": (validar_diagrama, VentanaDiagrama), "traza": (validar_traza, Traza),
+                 "tabla": (validar_tabla, Tabla), "linea_tiempo": (validar_linea_tiempo, LineaTiempo)}
+        tipo = datos.get("tipo")
+        if tipo == "todas":
+            for v in self.pizarras.values():
+                v.cerrar()
+            self.pizarras = {}
+            return {"ok": True, "cerrado": True}
+        if tipo not in tipos:
+            return {"ok": False, "error": "No conozco ese tipo de pizarra."}
+        validar, clase = tipos[tipo]
+        limpio = validar(datos.get("datos"))
+        abiertas = {t: v for t, v in self.pizarras.items() if not v.cerrada}
         junto = None
-        if self.diagrama and not self.diagrama.cerrada:
-            junto = self.diagrama.posicion() if self.diagrama.movida else None
-            self.diagrama.cerrar()
-        self.diagrama = None
+        if tipo in abiertas:
+            junto = abiertas[tipo].posicion()
+            abiertas.pop(tipo).cerrar()
+        elif abiertas:
+            derecha = max(abiertas.values(), key=lambda v: v.rect()[2])
+            junto = (derecha.rect()[2] + int(16 * self.escala), derecha.rect()[1])
+        self.pizarras = abiertas
         if limpio is None:
             return {"ok": True, "cerrado": True}
-        self.diagrama = VentanaDiagrama(self.app, limpio, datos.get("segundos"), junto=junto)
-        return {"ok": True, "nodos": len(limpio["nodos"]), "flechas": len(limpio["aristas"])}
+        ventana = clase(self.app, limpio, datos.get("segundos"), junto=junto,
+                        narrar=bool(datos.get("narrar")))
+        self.pizarras[tipo] = ventana
+        return {"ok": True, "tipo": tipo, "pasos": ventana.rep.total if ventana.rep else 0}
 
     def dibujar(self, datos: dict) -> dict:
         marcas = []
@@ -538,7 +566,10 @@ class Lienzo:
             _u32.SetWindowLongW(hwnd, -20, estilo | 0x80000 | 0x20 | 0x80 | 0x08000000)
             self.ventana = v
         else:
-            self.ventana.geometry(f"{w}x{h}+{l}+{t}")
+            # Por Win32: tras cambiar el estilo extendido, Tk no mueve la ventana a x
+            # negativa (la pantalla de la izquierda) y las marcas caían fuera de la vista.
+            _u32.SetWindowPos(wintypes.HWND(int(self.ventana.wm_frame(), 16)), wintypes.HWND(-1),
+                              l, t, w, h, 0x0010)
         self.lienzo.configure(width=w, height=h)
         self.origen = (l, t)
         self.ventana.lift()
@@ -551,8 +582,8 @@ class Lienzo:
 
     def cerrar(self) -> None:
         self._cerrar_ventana()
-        if self.diagrama is not None:
-            self.diagrama.cerrar()
+        for v in self.pizarras.values():
+            v.cerrar()
         if self.servidor is not None:
             self.servidor.shutdown()
         try:

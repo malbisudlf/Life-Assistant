@@ -20,6 +20,9 @@ MAX_ARISTAS = 30
 MAX_TEXTO_NODO = 90
 MAX_TEXTO_ARISTA = 24
 MAX_TITULO = 60
+MAX_RECORRIDO = 24
+MAX_NOTA = 180
+DIRECCIONES = ("abajo", "derecha")
 SEGUNDOS_POR_DEFECTO = 600          # diez minutos: un diagrama se estudia, no se ojea
 SEGUNDOS_MAX = 3600
 
@@ -75,7 +78,26 @@ def validar_diagrama(diagrama):
             continue
         pares.add((de, hacia))
         aristas.append({"de": de, "a": hacia, "texto": _texto(a.get("texto"), MAX_TEXTO_ARISTA)})
-    return {"titulo": _texto(diagrama.get("titulo"), MAX_TITULO), "nodos": nodos, "aristas": aristas}
+    direccion = diagrama.get("direccion") if diagrama.get("direccion") in DIRECCIONES else "abajo"
+    return {"titulo": _texto(diagrama.get("titulo"), MAX_TITULO), "nodos": nodos, "aristas": aristas,
+            "direccion": direccion,
+            "recorrido": validar_recorrido(diagrama.get("recorrido"), vistos)}
+
+
+def validar_recorrido(pasos, ids) -> list:
+    """El recorrido que explica el diagrama: [{nodo, nota}] en orden, como quien sigue el
+    flujo con el dedo (puede repetir nodos: un bucle se recorre dos veces). Un paso a un
+    nodo que no existe se tira."""
+    salida = []
+    for p in (pasos if isinstance(pasos, list) else [])[:MAX_RECORRIDO]:
+        if isinstance(p, str):
+            p = {"nodo": p}
+        if not isinstance(p, dict):
+            continue
+        nodo = _id(p.get("nodo"))
+        if nodo in ids:
+            salida.append({"nodo": nodo, "nota": _texto(p.get("nota"), MAX_NOTA)})
+    return salida
 
 
 def vueltas(nodos: list, aristas: list) -> set:
@@ -268,6 +290,29 @@ def maquetar(diagrama: dict, tamanos: dict, hueco_x: float = 40, hueco_y: float 
         salida.append({"i": k, "puntos": puntos, "texto": a["texto"], "vuelta": False})
     return {"ancho": ancho, "alto": alto, "capas": capas,
             "nodos": {i: tuple(c) for i, c in cajas.items()}, "aristas": salida}
+
+
+def maquetar_en(diagrama: dict, tamanos: dict, **kw) -> dict:
+    """`maquetar`, pero en la dirección del diagrama. «derecha» (de izquierda a derecha, para
+    tuberías y arquitecturas) es la misma maqueta traspuesta: se maqueta con los anchos y los
+    altos cambiados y luego se cambian x por y en todo. Las flechas que vuelven atrás pasan
+    así por debajo."""
+    if diagrama.get("direccion") != "derecha":
+        return maquetar(diagrama, tamanos, **kw)
+    traspuestos = {i: (h, w) for i, (w, h) in tamanos.items()}
+    m = maquetar(diagrama, traspuestos, **kw)
+    return {"ancho": m["alto"], "alto": m["ancho"], "capas": m["capas"],
+            "nodos": {i: (c[1], c[0], c[3], c[2]) for i, c in m["nodos"].items()},
+            "aristas": [dict(a, puntos=[(y, x) for x, y in a["puntos"]]) for a in m["aristas"]]}
+
+
+def arista_entre(maqueta: dict, aristas: list, de: str, a: str):
+    """La flecha que va de `de` a `a`, si la hay: por ella viaja el punto del recorrido."""
+    for x in maqueta["aristas"]:
+        arista = aristas[x["i"]]
+        if arista["de"] == de and arista["a"] == a:
+            return x
+    return None
 
 
 def centro(caja) -> tuple:

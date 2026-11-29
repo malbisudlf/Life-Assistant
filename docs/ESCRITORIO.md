@@ -90,7 +90,11 @@ Word?», «enséñame a poner el modo oscuro», «pulsa Guardar», «ponme mi su
 | `pc_rellenar` → `rellenar` | Escribe en un campo por su nombre (ValuePattern), sin pulsar Intro | `usar` |
 | `pc_dibujar` → `dibujar` | Anillos que laten, cajas y flechas con etiqueta alrededor de un botón; tarjetas con líneas, barras o una serie | `usar` |
 | `pc_tutorial` → `tutorial` | Hasta 12 pasos: rodea el botón, lo dice con la voz de Jarvis, espera a que lo pulse; el reactor vuela junto al paso. Esc lo corta | `usar` |
-| `pc_diagrama` → `diagrama` | Un diagrama de flujo o un esquema que se traza solo en una ventana flotante (ver «Los diagramas») | `usar` |
+| `pc_diagrama` → `diagrama` | Un diagrama de flujo o un esquema que se traza solo en una pizarra flotante, y luego se recorre (ver «Las pizarras») | `usar` |
+| `pc_traza` → `traza` | Un código paso a paso, como un depurador: la línea, las variables y una nota | `usar` |
+| `pc_tabla` → `tabla` | Una comparativa con ✓/✗, la ganadora rodeada y la conclusión al pie | `usar` |
+| `pc_linea_tiempo` → `linea_tiempo` | Hitos sobre una línea que se traza de izquierda a derecha | `usar` |
+| `pc_cerrar_pizarras` → `cerrar_pizarras` | Cierra todas las pizarras | `usar` |
 
 **Por nombre y no por coordenadas.** El modelo que mira las capturas (`pc_pantalla`) las
 describe en texto y no da coordenadas fiables, y una ventana se mueve. UI Automation (la
@@ -137,7 +141,9 @@ de pruebas sin voz: `elementos`, `pulsar` (botón y casilla), `rellenar`, el fre
 «Enviar», marcas y tarjeta capturadas con `CopyFromScreen`, y un tutorial de tres pasos
 avanzado con clics de verdad que atravesaron el lienzo.
 
-## Los diagramas (2026-11-29)
+## Las pizarras (2026-11-29)
+
+### Los diagramas
 
 Mikel, con un vídeo delante en el que un asistente pintaba la búsqueda binaria junto al
 código: «cuando le pida un diagrama de algo, o crea que es más conveniente, que lo dibuje
@@ -175,5 +181,51 @@ traza, sin leer las cajas. El teléfono no la ve.
 **Probado el 2026-11-29** en el PC de Mikel por el camino de verdad (`pc_mcp.diagrama` →
 `POST /diagrama` del reactor), en las dos pantallas, con la búsqueda binaria del vídeo
 (8 nodos, 9 flechas, dos bucles); y ampliar, fijar y cerrar en un banco aparte con la misma
-ventana. Falta pedírselo hablando al reactor, que necesita el backend desplegado.
+ventana.
+
+### Las demás pizarras
+
+Mikel, al ver los diagramas: «añade más funciones, ya sean de explicación u otras». El
+diagrama pasó a ser una **pizarra** más (`agent/pizarra.py`): todas comparten la ventana
+(arrastrar, ○ fijar, ⤢ ampliar, ✕ cerrar, NOACTIVATE, irse sola a los 10 minutos, encoger
+para caber) y viajan por el mismo `POST /pizarra` del reactor (`{tipo, datos, segundos,
+narrar}`; `/diagrama` queda como alias). Puede haber **una de cada tipo a la vez**: una
+nueva sustituye a la de su tipo en su sitio, y las de otro tipo se quedan, con la nueva a
+su derecha (un diagrama y la traza del mismo algoritmo, lado a lado).
+
+- **El recorrido del diagrama**: tras dibujarlo, un punto de luz lo sigue caja a caja (por
+  la flecha que las une, si la hay), la caja del paso late y su nota sale al pie. Las ya
+  visitadas quedan con un punto.
+- **`direccion: "derecha"`**: el mismo diagrama de izquierda a derecha, para tuberías y
+  arquitecturas. Es la maqueta traspuesta (`maquetar_en`): se maqueta con anchos y altos
+  cambiados y se cambian x por y; los bucles pasan por debajo.
+- **La traza** (`pc_traza`): el código con colores (en Python, `//` es división, no
+  comentario), la línea del paso resaltada con ▶ en el canalón, las variables a la derecha
+  (las que cambian se encienden en ámbar; las que un paso no menciona conservan su valor) y
+  la nota al pie. **El código se enseña, nunca se ejecuta**: los valores los pone el modelo.
+- **La tabla** (`pc_tabla`): fila a fila, «sí»/«no» como ✓ y ✗, la columna ganadora
+  rodeada en ámbar al final y la conclusión al pie.
+- **La línea de tiempo** (`pc_linea_tiempo`): la línea se traza de izquierda a derecha y
+  cada hito aparece cuando la punta pasa por él, alternando arriba y abajo.
+
+**El paso a paso** (recorrido y traza) lo lleva un `Reproductor` (`pizarra_logica.py`, puro
+y probado, como el `Tutorial` del lienzo): sin voz, cada paso dura lo que se tarda en leer su
+nota (2,2-7 s); con **`narrar`**, cada nota la dice la voz de Jarvis por los altavoces del
+reactor y se avanza al acabar de decirla (y un respiro). Se para en el último paso. ◀ y ▶
+mueven a mano y pausan (y callan la voz); ⏯ reanuda, desde el principio si había acabado.
+Con `narrar`, la respuesta del turno debe ser una frase corta: la explicación ya la dice la
+pizarra.
+
+**Cada esquema se valida dos veces** —en `pc_mcp` y otra vez en el reactor— y por eso cada
+validador tiene que aceptar su propia salida (`test_validar_dos_veces_da_lo_mismo`): la
+traza limpia guardaba `lineas` en vez de `codigo` y el reactor la cerraba por vacía.
+
+**Las marcas del lienzo** tenían el mismo fallo de la pantalla izquierda que el diagrama
+(Tk no mueve a x negativa tras cambiar el estilo extendido): `_ventana_en` ya mueve la
+ventana con `SetWindowPos`.
+
+**Probado el 2026-11-29** en el PC de Mikel por el camino de verdad (`pc_mcp` → reactor),
+en la pantalla izquierda: las cuatro pizarras, dos a la vez lado a lado. Y en un banco
+aparte, con una voz de mentira (para no hablar por los altavoces): la traza narrada espera a
+la voz, ◀ ▶ ⏯ y ampliar a mitad del recorrido.
 

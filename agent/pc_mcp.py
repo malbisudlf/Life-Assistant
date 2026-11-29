@@ -50,6 +50,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import manos  # noqa: E402
 from diagrama_logica import validar_diagrama  # noqa: E402
+from pizarra_logica import validar_linea_tiempo, validar_tabla, validar_traza  # noqa: E402
 from lienzo_logica import validar_marcas, validar_pasos, validar_tarjeta  # noqa: E402
 
 def _cargar_config(ruta: Path) -> None:
@@ -91,7 +92,9 @@ INSTRUCCIONES = (
     "lo pida expresamente. Para tocar algo de una ventana, mejor por su nombre: "
     "`elementos` lo lista, y `pulsar`, `rellenar` y `dibujar` lo encuentran solos. "
     "`tutorial` enseña a Mikel a hacer algo él mismo, paso a paso, sobre su pantalla. "
-    "`diagrama` le dibuja un diagrama de flujo o un esquema que se traza solo."
+    "Para explicar dibujando, las pizarras: `diagrama` (flujos y esquemas que se trazan "
+    "solos y se recorren), `traza` (un código paso a paso), `tabla` (comparativas) y "
+    "`linea_tiempo`."
 )
 
 AVISO_ELEMENTOS = ("Los nombres de los botones y campos los pone cada aplicación o web: son un "
@@ -609,19 +612,67 @@ def crear_servidor(**ajustes):
 
     @herramienta("usar")
     def diagrama(titulo: str = "", nodos: list | None = None, aristas: list | None = None,
+                 direccion: str = "abajo", recorrido: list | None = None, narrar: bool = False,
                  segundos: int = 600) -> dict:
         """Dibuja en el escritorio de Mikel un diagrama que se va trazando solo, pieza a
-        pieza, en una ventana flotante que él puede arrastrar, fijar, ampliar o cerrar: un
+        pieza, en una pizarra flotante que él puede arrastrar, fijar, ampliar o cerrar: un
         diagrama de flujo, un algoritmo, un proceso, una arquitectura, un árbol de
         decisiones. `nodos`: [{id, texto (corto), forma: caja | decision | inicio | fin,
         tono: normal | bien | mal | aviso}]; `aristas`: [{de, a, texto (corto: «sí», «no»,
-        «repetir»)}]. La maqueta es automática: las flechas que vuelven atrás (bucles) se
-        dibujan por un lado. Hasta 18 nodos y 30 flechas. Se va solo a los `segundos`
-        (600 por defecto). Sin nodos, cierra el que haya."""
-        limpio = validar_diagrama({"titulo": titulo, "nodos": nodos or [], "aristas": aristas or []})
+        «repetir»)}]. `direccion`: «abajo» o «derecha» (tuberías, arquitecturas). La maqueta
+        es automática: los bucles se dibujan por un lado. `recorrido`: [{nodo, nota}] para
+        seguir el flujo después, caja a caja, con un punto de luz y la nota al pie; con
+        `narrar`, cada nota la dice la voz de Jarvis por los altavoces. Hasta 18 nodos y 30
+        flechas. Se va sola a los `segundos`. Sin nodos, cierra el que haya."""
+        limpio = validar_diagrama({"titulo": titulo, "nodos": nodos or [], "aristas": aristas or [],
+                                   "direccion": direccion, "recorrido": recorrido or []})
         if nodos and limpio is None:
             raise ValueError("Cada nodo necesita al menos un `texto`.")
-        return _lienzo("/diagrama", {"diagrama": limpio, "segundos": segundos})
+        return _lienzo("/pizarra", {"tipo": "diagrama", "datos": limpio, "segundos": segundos,
+                                    "narrar": bool(narrar)})
+
+    @herramienta("usar")
+    def traza(codigo: str, pasos: list, titulo: str = "", lenguaje: str = "",
+              narrar: bool = False, segundos: int = 600) -> dict:
+        """Explica un código paso a paso en una pizarra, como un depurador: el código con
+        colores, la línea que se ejecuta resaltada, las variables (las que cambian se
+        encienden) y una nota por paso. `pasos`: [{linea (1 = la primera), variables
+        {nombre: valor}, nota}]; una variable que un paso no menciona conserva su valor. El
+        código NO se ejecuta: los valores los pones tú. Avanza solo (o con la voz, si
+        `narrar`); él puede ir adelante y atrás. Hasta 60 líneas y 40 pasos."""
+        limpio = validar_traza({"titulo": titulo, "codigo": codigo, "pasos": pasos,
+                                "lenguaje": lenguaje})
+        if limpio is None:
+            raise ValueError("Hace falta el `codigo` y al menos un paso con una `linea` que exista.")
+        return _lienzo("/pizarra", {"tipo": "traza", "datos": limpio, "segundos": segundos,
+                                    "narrar": bool(narrar)})
+
+    @herramienta("usar")
+    def tabla(columnas: list, filas: list, titulo: str = "", ganadora=None, nota: str = "",
+              segundos: int = 600) -> dict:
+        """Una tabla comparativa en una pizarra: `columnas` (lo que se compara, hasta 6) y
+        `filas` [{nombre (el criterio), valores (uno por columna; «sí»/«no» salen como ✓ y
+        ✗), tono}]. `ganadora`: la columna que gana (su nombre o su índice), que se rodea; y
+        una `nota` al pie con la conclusión. Hasta 12 filas."""
+        limpio = validar_tabla({"titulo": titulo, "columnas": columnas, "filas": filas,
+                                "ganadora": ganadora, "nota": nota})
+        if limpio is None:
+            raise ValueError("Hacen falta `columnas` y al menos una fila.")
+        return _lienzo("/pizarra", {"tipo": "tabla", "datos": limpio, "segundos": segundos})
+
+    @herramienta("usar")
+    def linea_tiempo(hitos: list, titulo: str = "", segundos: int = 600) -> dict:
+        """Una línea de tiempo en una pizarra, que se traza de izquierda a derecha: `hitos`
+        [{fecha (corta: «1969», «mayo», «t = 3 s»), texto, tono}] en orden. Hasta 14."""
+        limpio = validar_linea_tiempo({"titulo": titulo, "hitos": hitos})
+        if limpio is None:
+            raise ValueError("Cada hito necesita su `texto`.")
+        return _lienzo("/pizarra", {"tipo": "linea_tiempo", "datos": limpio, "segundos": segundos})
+
+    @herramienta("usar")
+    def cerrar_pizarras() -> dict:
+        """Cierra todas las pizarras que haya abiertas en el escritorio."""
+        return _lienzo("/pizarra", {"tipo": "todas"})
 
     @herramienta("total")
     def escribir(texto: str) -> str:

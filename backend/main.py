@@ -34738,18 +34738,73 @@ _PC_DIAGRAMA_NODOS   = 18
 _PC_DIAGRAMA_ARISTAS = 30
 
 
-def _j_pc_diagrama(titulo: str = "", nodos: Optional[list] = None,
-                   aristas: Optional[list] = None, segundos: int = 600) -> dict:
-    nodos = [n for n in (nodos if isinstance(nodos, list) else [])[:_PC_DIAGRAMA_NODOS]
-             if isinstance(n, (dict, str))]
-    aristas = [a for a in (aristas if isinstance(aristas, list) else [])[:_PC_DIAGRAMA_ARISTAS]
-               if isinstance(a, dict)]
+_PC_PIZARRA_PASOS    = 40
+
+
+def _pc_lista(valor, tope: int, tipos=(dict,)) -> list:
+    return [x for x in (valor if isinstance(valor, list) else [])[:tope] if isinstance(x, tipos)]
+
+
+def _pc_segundos(valor) -> int:
     try:
-        segundos = max(10, min(int(segundos or 600), 3600))
+        return max(10, min(int(valor or 600), 3600))
     except (TypeError, ValueError):
-        segundos = 600
-    return _pc_hacer("diagrama", {"titulo": _pc_nombre(titulo)[:60], "nodos": nodos,
-                                  "aristas": aristas, "segundos": segundos})
+        return 600
+
+
+def _j_pc_diagrama(titulo: str = "", nodos: Optional[list] = None,
+                   aristas: Optional[list] = None, segundos: int = 600, direccion: str = "abajo",
+                   recorrido: Optional[list] = None, narrar: bool = False) -> dict:
+    return _pc_hacer("diagrama", {
+        "titulo":    _pc_nombre(titulo)[:60],
+        "nodos":     _pc_lista(nodos, _PC_DIAGRAMA_NODOS, (dict, str)),
+        "aristas":   _pc_lista(aristas, _PC_DIAGRAMA_ARISTAS),
+        "direccion": "derecha" if direccion == "derecha" else "abajo",
+        "recorrido": _pc_lista(recorrido, 24, (dict, str)),
+        "narrar":    narrar is True,
+        "segundos":  _pc_segundos(segundos),
+    })
+
+
+# Más pizarras (2026-11-29, Mikel: «añade más funciones, ya sean de explicación u otras»): la
+# traza de un código paso a paso, la tabla comparativa y la línea de tiempo, en las mismas
+# ventanas flotantes que el diagrama (`agent/pizarra.py`). Igual que él: aquí se recorta y el
+# esquema cerrado lo valida el PC. El código de una traza se ENSEÑA, nunca se ejecuta.
+def _j_pc_traza(codigo: str = "", pasos: Optional[list] = None, titulo: str = "",
+                lenguaje: str = "", narrar: bool = False, segundos: int = 600) -> dict:
+    codigo = str(codigo or "")[:8000]
+    pasos = _pc_lista(pasos, _PC_PIZARRA_PASOS)
+    if not codigo.strip() or not pasos:
+        return {"ok": False, "error": "La traza necesita el código y sus pasos (cada uno con su línea)."}
+    return _pc_hacer("traza", {"codigo": codigo, "pasos": pasos, "titulo": _pc_nombre(titulo)[:60],
+                               "lenguaje": _pc_nombre(lenguaje)[:20], "narrar": narrar is True,
+                               "segundos": _pc_segundos(segundos)})
+
+
+def _j_pc_tabla(columnas: Optional[list] = None, filas: Optional[list] = None, titulo: str = "",
+                ganadora=None, nota: str = "", segundos: int = 600) -> dict:
+    columnas = [str(c)[:30] for c in (columnas if isinstance(columnas, list) else [])[:6]
+                if isinstance(c, (str, int, float))]
+    filas = _pc_lista(filas, 12)
+    if not columnas or not filas:
+        return {"ok": False, "error": "La tabla necesita columnas y al menos una fila."}
+    if not isinstance(ganadora, (str, int)) or isinstance(ganadora, bool):
+        ganadora = None
+    return _pc_hacer("tabla", {"columnas": columnas, "filas": filas, "titulo": _pc_nombre(titulo)[:60],
+                               "ganadora": ganadora, "nota": str(nota or "")[:200],
+                               "segundos": _pc_segundos(segundos)})
+
+
+def _j_pc_linea_tiempo(hitos: Optional[list] = None, titulo: str = "", segundos: int = 600) -> dict:
+    hitos = _pc_lista(hitos, 14)
+    if not hitos:
+        return {"ok": False, "error": "La línea de tiempo necesita hitos."}
+    return _pc_hacer("linea_tiempo", {"hitos": hitos, "titulo": _pc_nombre(titulo)[:60],
+                                      "segundos": _pc_segundos(segundos)})
+
+
+def _j_pc_cerrar_pizarras() -> dict:
+    return _pc_hacer("cerrar_pizarras", {})
 
 
 # ── La tele de la sala ────────────────────────────────────────────────────────
@@ -40843,21 +40898,24 @@ _JARVIS_HERRAMIENTAS = {
         "confirmar":     False,
         "fn":            _j_pc_diagrama,
         "descripcion":   "Dibuja en la pantalla del PC de Mikel un DIAGRAMA que se va trazando "
-                         "solo, caja a caja y flecha a flecha, en una ventana flotante (él la "
+                         "solo, caja a caja y flecha a flecha, en una pizarra flotante (él la "
                          "arrastra, fija, amplía o cierra): diagramas de flujo, algoritmos, "
                          "procesos, arquitecturas, árboles de decisión, cómo se conectan las "
-                         "piezas de algo. Úsalo cuando te pida un diagrama, un esquema o «"
-                         "dibújamelo», y también SIN que lo pida cuando expliques algo con pasos, "
+                         "piezas de algo. Úsalo cuando te pida un diagrama, un esquema o "
+                         "«dibújamelo», y también SIN que lo pida cuando expliques algo con pasos, "
                          "decisiones, bucles o piezas conectadas que se entienda mejor dibujado "
-                         "y esté en el PC (el escritorio o el chat). Mientras se dibuja, explícalo "
-                         "de palabra en pocas frases, sin leer las cajas una a una. Textos de "
-                         "caja cortos (2-8 palabras, puede ir código breve); flechas con «sí», "
-                         "«no», «repetir»… Un nuevo diagrama sustituye al anterior; sin nodos, "
-                         "lo cierra.",
+                         "y esté en el PC (el escritorio o el chat). Textos de caja cortos (2-8 "
+                         "palabras, puede ir código breve); flechas con «sí», «no», «repetir»… "
+                         "Con `recorrido`, después lo sigue caja a caja con un punto de luz y la "
+                         "nota de cada paso al pie (con un ejemplo concreto: «buscamos el 8…»); "
+                         "con `narrar`, las notas las dice tu voz por los altavoces del PC y tú "
+                         "contestas con UNA frase corta. Sin `narrar`, explícalo de palabra en "
+                         "pocas frases sin leer las cajas. Un diagrama nuevo sustituye al "
+                         "anterior; sin nodos, lo cierra.",
         "parametros":    {
-            "titulo":   {"type": "string", "description": "Corto, en minúsculas, como «búsqueda "
-                                                          "binaria: partir el rango»."},
-            "nodos":    {"type": "array", "maxItems": 18, "items": {
+            "titulo":    {"type": "string", "description": "Corto, en minúsculas, como «búsqueda "
+                                                           "binaria: partir el rango»."},
+            "nodos":     {"type": "array", "maxItems": 18, "items": {
                 "type": "object",
                 "properties": {
                     "id":    {"type": "string", "description": "Corto y único: «inicio», «d1»…"},
@@ -40868,7 +40926,7 @@ _JARVIS_HERRAMIENTAS = {
                               "description": "bien = un final bueno; mal = error o vacío."},
                 },
                 "required": ["id", "texto"]}},
-            "aristas":  {"type": "array", "maxItems": 30, "items": {
+            "aristas":   {"type": "array", "maxItems": 30, "items": {
                 "type": "object",
                 "properties": {
                     "de":    {"type": "string", "description": "id del nodo de salida."},
@@ -40876,10 +40934,116 @@ _JARVIS_HERRAMIENTAS = {
                     "texto": {"type": "string", "description": "Etiqueta corta, opcional."},
                 },
                 "required": ["de", "a"]}},
-            "segundos": {"type": "integer", "description": "Cuánto se queda (10-3600, por "
-                                                           "defecto 600)."},
+            "direccion": {"type": "string", "enum": ["abajo", "derecha"],
+                          "description": "abajo (flujos, por defecto) o derecha (tuberías, "
+                                         "arquitecturas, de izquierda a derecha)."},
+            "recorrido": {"type": "array", "maxItems": 24, "items": {
+                "type": "object",
+                "properties": {
+                    "nodo": {"type": "string", "description": "id del nodo de este paso."},
+                    "nota": {"type": "string", "description": "Qué pasa aquí, una frase."},
+                },
+                "required": ["nodo"]},
+                "description": "Opcional: el flujo seguido con el dedo, en orden (un bucle "
+                               "se repite)."},
+            "narrar":    {"type": "boolean", "description": "Que tu voz diga cada nota del "
+                                                            "recorrido por los altavoces."},
+            "segundos":  {"type": "integer", "description": "Cuánto se queda (10-3600, por "
+                                                            "defecto 600)."},
         },
         "obligatorios":  ["nodos"],
+        "requiere_pc_mcp": True,
+    },
+    "pc_traza": {
+        "confirmar":     False,
+        "fn":            _j_pc_traza,
+        "descripcion":   "Explica un CÓDIGO paso a paso en una pizarra del PC de Mikel, como un "
+                         "depurador: el código con colores, la línea que se ejecuta resaltada, "
+                         "las variables con su valor (las que cambian se encienden) y una nota "
+                         "por paso. Para «explícame este código», «¿qué hace este bucle?», "
+                         "«cómo funciona el algoritmo X» o un fallo («mira qué pasa con i aquí»). "
+                         "El código NO se ejecuta: los valores los calculas tú, con un ejemplo "
+                         "pequeño. Avanza solo; él puede ir adelante, atrás o pausar. Con "
+                         "`narrar`, tu voz dice las notas y tú contestas con UNA frase corta.",
+        "parametros":    {
+            "codigo":   {"type": "string", "description": "El código, hasta 60 líneas."},
+            "pasos":    {"type": "array", "maxItems": 40, "items": {
+                "type": "object",
+                "properties": {
+                    "linea":     {"type": "integer", "description": "La línea que se ejecuta "
+                                                                    "(1 = la primera)."},
+                    "variables": {"type": "object", "description": "Las que cambian en este "
+                                                                   "paso: {nombre: valor}. Las "
+                                                                   "demás conservan su valor."},
+                    "nota":      {"type": "string", "description": "Qué pasa, una frase."},
+                },
+                "required": ["linea"]}},
+            "titulo":   {"type": "string", "description": "Corto: «búsqueda binaria, buscando "
+                                                          "el 8»."},
+            "lenguaje": {"type": "string", "description": "python, javascript…"},
+            "narrar":   {"type": "boolean", "description": "Que tu voz diga cada nota."},
+            "segundos": {"type": "integer", "description": "Cuánto se queda (por defecto 600)."},
+        },
+        "obligatorios":  ["codigo", "pasos"],
+        "requiere_pc_mcp": True,
+    },
+    "pc_tabla": {
+        "confirmar":     False,
+        "fn":            _j_pc_tabla,
+        "descripcion":   "Una TABLA COMPARATIVA en una pizarra del PC de Mikel: las opciones en "
+                         "columnas, los criterios en filas, «sí»/«no» como ✓ y ✗, la ganadora "
+                         "rodeada y una conclusión al pie. Para «compara X con Y», «¿qué me "
+                         "conviene, A o B?», «diferencias entre…». Di la conclusión de palabra, "
+                         "corta; la tabla ya enseña el detalle.",
+        "parametros":    {
+            "columnas": {"type": "array", "maxItems": 6, "items": {"type": "string"},
+                         "description": "Lo que se compara."},
+            "filas":    {"type": "array", "maxItems": 12, "items": {
+                "type": "object",
+                "properties": {
+                    "nombre":  {"type": "string", "description": "El criterio."},
+                    "valores": {"type": "array", "items": {"type": "string"},
+                                "description": "Uno por columna, cortos («sí», «no», «12 €»)."},
+                    "tono":    {"type": "string", "enum": ["normal", "bien", "mal", "aviso"]},
+                },
+                "required": ["nombre", "valores"]}},
+            "titulo":   {"type": "string"},
+            "ganadora": {"type": "string", "description": "El nombre de la columna que gana, si "
+                                                          "alguna."},
+            "nota":     {"type": "string", "description": "La conclusión, una frase."},
+            "segundos": {"type": "integer"},
+        },
+        "obligatorios":  ["columnas", "filas"],
+        "requiere_pc_mcp": True,
+    },
+    "pc_linea_tiempo": {
+        "confirmar":     False,
+        "fn":            _j_pc_linea_tiempo,
+        "descripcion":   "Una LÍNEA DE TIEMPO en una pizarra del PC de Mikel, que se traza de "
+                         "izquierda a derecha con sus hitos: historia, la evolución de algo, las "
+                         "fases de un proyecto, lo que pasó en un fallo minuto a minuto.",
+        "parametros":    {
+            "hitos":    {"type": "array", "maxItems": 14, "items": {
+                "type": "object",
+                "properties": {
+                    "fecha": {"type": "string", "description": "Corta: «1969», «mayo», «t = 3 s»."},
+                    "texto": {"type": "string", "description": "Qué pasó, corto."},
+                    "tono":  {"type": "string", "enum": ["normal", "bien", "mal", "aviso"]},
+                },
+                "required": ["texto"]}},
+            "titulo":   {"type": "string"},
+            "segundos": {"type": "integer"},
+        },
+        "obligatorios":  ["hitos"],
+        "requiere_pc_mcp": True,
+    },
+    "pc_cerrar_pizarras": {
+        "confirmar":     False,
+        "fn":            _j_pc_cerrar_pizarras,
+        "descripcion":   "Cierra todas las pizarras abiertas en el PC de Mikel (diagramas, "
+                         "trazas, tablas, líneas de tiempo). Para «quita eso», «cierra los "
+                         "diagramas».",
+        "parametros":    {},
         "requiere_pc_mcp": True,
     },
     "tele": {
@@ -42657,7 +42821,8 @@ _TRAS_AJENO_SE_PUEDE = frozenset({
     "casa_dispositivos", "casa_leer", "pc_ventanas", "pc_pantalla",
     # 2026-11-21: mirar los botones, y pintar encima o guiar: lo peor es una marca torcida
     # que él ve. Pulsar y rellenar no: van por `_AJENO_SI_LO_PIDES`.
-    "pc_elementos", "pc_dibujar", "pc_tutorial", "pc_diagrama",
+    "pc_elementos", "pc_dibujar", "pc_tutorial", "pc_diagrama", "pc_traza", "pc_tabla",
+    "pc_linea_tiempo", "pc_cerrar_pizarras",
     "musica_que_suena", "musica_mis_listas", "jellyfin_seguir", "jellyfin_novedades",
     "jellyfin_buscar", "cine_proponer", "pelis_buscar", "pelis_descargas", "pelis_versiones",
     "series_buscar", "series_descargas", "series_versiones",
