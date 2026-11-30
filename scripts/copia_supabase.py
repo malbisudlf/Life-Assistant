@@ -146,6 +146,9 @@ SIN_COPIA = frozenset({
     # Los recados: asuntos de días, con lo que dijo otra persona por teléfono. Cuando
     # haría falta restaurarlos ya estarían cerrados o caducados.
     "jarvis_recados",
+    # Las misiones: objetivos de días, con notas escritas tras leer la web o un WhatsApp.
+    # Como los recados, cuando haría falta restaurarlas ya estarían cerradas o caducadas.
+    "jarvis_misiones",
     # De WhatsApp, que se quitó el 2026-10-01: la borra `20261001_quitar_whatsapp`. Sigue
     # aquí porque su `create table` sigue en las migraciones, y nunca se copió.
     "whatsapp_chats",
