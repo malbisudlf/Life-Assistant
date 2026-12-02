@@ -1,0 +1,189 @@
+"""Tests del backend del taller de Qwen (`taller/README.md`). Escritos por Qwen y corregidos.
+
+Cubre la autenticación por token, el listado de documentos de OneDrive,
+la lectura de un documento, la búsqueda de resúmenes y el registro de la
+herramienta en el diccionario de Jarvis.
+"""
+
+import json
+
+import main
+from conftest import FakeResponse
+
+
+def _cabecera(token):
+    return {"Authorization": f"Bearer {token}"}
+
+
+def test_sin_token_configurado(client, monkeypatch):
+    """Sin TALLER_TOKEN configurado, cualquier petición da 401."""
+    monkeypatch.setattr(main, "TALLER_TOKEN", "")
+    r = client.get("/taller/documentos", headers=_cabecera("x"))
+    assert r.status_code == 401
+
+
+def test_token_incorrecto_o_falta(client, monkeypatch):
+    """Con token configurado: token distinto o ausencia de cabecera → 401."""
+    monkeypatch.setattr(main, "TALLER_TOKEN", "tok")
+
+    r = client.get("/taller/documentos", headers=_cabecera("otro"))
+    assert r.status_code == 401
+
+    r = client.get("/taller/documentos")
+    assert r.status_code == 401
+
+
+def test_listado_documentos(client, monkeypatch):
+    """Con token correcto, filtra los documentos legibles de OneDrive."""
+    monkeypatch.setattr(main, "TALLER_TOKEN", "tok")
+    monkeypatch.setattr(main, "_drive_token", lambda: "t")
+
+    item_pdf = {
+        "id": "A",
+        "name": "apuntes.pdf",
+        "size": 1000,
+        "file": {},
+        "webUrl": "https://x/a",
+        "lastModifiedDateTime": "2026-12-01T10:00:00Z",
+    }
+    item_carpeta_sin_file = {
+        "id": "B",
+        "name": "carpeta",
+        "size": 0,
+        "webUrl": "https://x/b",
+        "lastModifiedDateTime": "2026-12-01T10:00:00Z",
+    }
+    item_png = {
+        "id": "C",
+        "name": "foto.png",
+        "size": 1000,
+        "file": {},
+        "webUrl": "https://x/c",
+        "lastModifiedDateTime": "2026-12-01T10:00:00Z",
+    }
+    item_pdf_repetido = {
+        "id": "A",
+        "name": "apuntes.pdf",
+        "size": 1000,
+        "file": {},
+        "webUrl": "https://x/a",
+        "lastModifiedDateTime": "2026-12-01T10:00:00Z",
+    }
+    item_pdf_gigante = {
+        "id": "D",
+        "name": "gigante.pdf",
+        "size": main.ONEDRIVE_MAX_BYTES * 10,
+        "file": {},
+        "webUrl": "https://x/d",
+        "lastModifiedDateTime": "2026-12-01T10:00:00Z",
+    }
+
+    monkeypatch.setattr(
+        main.http,
+        "get",
+        lambda *a, **k: FakeResponse(
+            {"value": [item_pdf, item_carpeta_sin_file, item_png, item_pdf_repetido, item_pdf_gigante]}
+        ),
+    )
+
+    r = client.get("/taller/documentos", headers=_cabecera("tok"))
+    assert r.status_code == 200
+    docs = r.json()["documentos"]
+    assert len(docs) == 1
+    doc = docs[0]
+    assert doc["id"] == "A"
+    assert doc["nombre"] == "apuntes.pdf"
+    assert doc["url"] == "https://x/a"
+    assert doc["fuente"] == "onedrive"
+    assert doc["modificado"] == "2026-12-01"
+
+
+def test_documentos_apagados(client, monkeypatch):
+    """Si _drive_token lanza DocumentosApagados → 503."""
+    monkeypatch.setattr(main, "TALLER_TOKEN", "tok")
+
+    def _apagado():
+        raise main.DocumentosApagados("apagado")
+
+    monkeypatch.setattr(main, "_drive_token", _apagado)
+
+    r = client.get("/taller/documentos", headers=_cabecera("tok"))
+    assert r.status_code == 503
+
+
+def test_lectura_documento_ok(client, monkeypatch):
+    """GET /taller/documento?id=A con lectura correcta → 200 y texto."""
+    monkeypatch.setattr(main, "TALLER_TOKEN", "tok")
+    monkeypatch.setattr(
+        main,
+        "_drive_leer",
+        lambda *a, **k: {"nombre": "a.pdf", "url": "u", "texto": "hola", "truncado": False},
+    )
+
+    r = client.get("/taller/documento", params={"id": "A"}, headers=_cabecera("tok"))
+    assert r.status_code == 200
+    assert r.json()["texto"] == "hola"
+
+
+def test_lectura_documento_no(client, monkeypatch):
+    """GET /taller/documento?id=A con error de lectura → 404."""
+    monkeypatch.setattr(main, "TALLER_TOKEN", "tok")
+    monkeypatch.setattr(main, "_drive_leer", lambda *a, **k: {"error": "no"})
+
+    r = client.get("/taller/documento", params={"id": "A"}, headers=_cabecera("tok"))
+    assert r.status_code == 404
+
+
+def test_buscar_resumenes(client, monkeypatch, tmp_path):
+    """_j_resumenes_buscar: sin directorio, con coincidencias y consulta corta."""
+    # Sin directorio configurado → ok False
+    monkeypatch.setattr(main, "TALLER_RESUMENES_DIR", "")
+    r = main._j_resumenes_buscar("alquiler")
+    assert r["ok"] is False
+
+    # Directorio con dos resúmenes válidos y un fichero roto
+    (tmp_path / "r1.json").write_text(
+        json.dumps(
+            {
+                "id": "1",
+                "nombre": "Contrato de alquiler.pdf",
+                "resumen": "Piso en Bilbao, 900 euros",
+                "temas": ["alquiler", "vivienda"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "r2.json").write_text(
+        json.dumps(
+            {
+                "id": "2",
+                "nombre": "Apuntes de cálculo",
+                "resumen": "Integrales",
+                "temas": ["matematicas"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "roto.json").write_text("esto no es json", encoding="utf-8")
+    monkeypatch.setattr(main, "TALLER_RESUMENES_DIR", str(tmp_path))
+
+    # Buscar "alquiler" → solo el id 1
+    r = main._j_resumenes_buscar("alquiler")
+    assert r["ok"] is True
+    assert r["resumenes"][0]["id"] == "1"
+    assert all(x["id"] != "2" for x in r["resumenes"])
+
+    # Buscar "calculo" (sin tilde) → sale el 2
+    r = main._j_resumenes_buscar("calculo")
+    assert r["ok"] is True
+    assert any(x["id"] == "2" for x in r["resumenes"])
+
+    # Consulta de menos de 3 letras → ok False
+    r = main._j_resumenes_buscar("xx")
+    assert r["ok"] is False
+
+
+def test_herramienta_registrada():
+    """La herramienta resumenes_buscar está registrada en _JARVIS_HERRAMIENTAS."""
+    assert "resumenes_buscar" in main._JARVIS_HERRAMIENTAS
+    assert main._JARVIS_HERRAMIENTAS["resumenes_buscar"]["fn"] is main._j_resumenes_buscar
