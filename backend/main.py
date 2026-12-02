@@ -3239,6 +3239,110 @@ def _j_leer_documento(id: str) -> dict:
     return _drive_leer(id)
 
 
+# ── El taller de Qwen: documentos para resumir y los resúmenes ─────────────────
+#
+# El taller (`taller/` en la raíz, corre en caja) mantiene ocupado al Qwen de jacobo. Uno de
+# sus trabajos es resumir los documentos de OneDrive para que Jacobo pueda buscar en ellos
+# sin leerlos enteros. Solo el backend tiene el token de Microsoft, así que el taller le
+# pide aquí la lista y el texto (con `TALLER_TOKEN`), y deja los resúmenes en una carpeta de
+# caja que el backend monta de solo lectura (`TALLER_RESUMENES_DIR`).
+TALLER_TOKEN         = os.getenv("TALLER_TOKEN", "")
+TALLER_RESUMENES_DIR = os.getenv("TALLER_RESUMENES_DIR", "")
+
+
+def verify_taller(request: Request):
+    provisto = _extract_service_token(request)
+    if not TALLER_TOKEN or not provisto or not hmac.compare_digest(provisto, TALLER_TOKEN):
+        raise HTTPException(status_code=401, detail="Token del taller no válido")
+
+
+def _taller_documentos_recientes() -> list:
+    """Los documentos legibles más recientes de OneDrive. `/recent` es lo que mejor dice
+    «lo que Mikel usa»; si Graph no lo da, unas búsquedas genéricas de respaldo."""
+    token = _drive_token()
+    cabeceras = {"Authorization": f"Bearer {token}"}
+    items = []
+    r = http.get(f"{DRIVE_URL}/recent?$top=200", headers=cabeceras)
+    if r.status_code == 200:
+        items = [i for i in (r.json() or {}).get("value") or [] if "file" in i and i.get("id")]
+    if not items:
+        for termino in ("pdf", "docx", "pptx", "apuntes", "informe"):
+            try:
+                for d in _drive_buscar(termino):
+                    items.append({"id": d["id"], "name": d["nombre"], "webUrl": d["url"],
+                                  "lastModifiedDateTime": (d["modificado"] or "") + "T00:00:00Z",
+                                  "size": d["tamano_kb"] * 1024, "file": {}})
+            except Exception as e:   # noqa: BLE001 — el respaldo es eso, respaldo
+                logger.warning("Taller: la búsqueda de respaldo «%s» falló (%s)", termino, _causa(e))
+    vistos, documentos = set(), []
+    for i in items:
+        d = _drive_item(i)
+        if d["id"] in vistos or not d["legible"] or d["tamano_kb"] * 1024 > ONEDRIVE_MAX_BYTES:
+            continue
+        vistos.add(d["id"])
+        documentos.append({"id": d["id"], "nombre": d["nombre"], "modificado": d["modificado"],
+                           "url": d["url"], "fuente": "onedrive"})
+    return documentos
+
+
+@app.get("/taller/documentos")
+def taller_documentos(_: None = Depends(verify_taller)):
+    """Los documentos que el taller puede resumir (ver arriba)."""
+    try:
+        return {"documentos": _taller_documentos_recientes()}
+    except DocumentosApagados as e:
+        raise HTTPException(status_code=503, detail=str(e))
+
+
+@app.get("/taller/documento")
+def taller_documento(id: str = Query(max_length=200), _: None = Depends(verify_taller)):
+    """El texto de un documento, como lo lee `leer_documento`."""
+    leido = _drive_leer(id)
+    if leido.get("error"):
+        raise HTTPException(status_code=404, detail=leido["error"])
+    return {"nombre": leido["nombre"], "url": leido.get("url"), "texto": leido["texto"],
+            "truncado": leido.get("truncado", False)}
+
+
+def _taller_resumenes() -> list:
+    if not TALLER_RESUMENES_DIR:
+        return []
+    resumenes = []
+    try:
+        nombres = sorted(n for n in os.listdir(TALLER_RESUMENES_DIR) if n.endswith(".json"))[:5000]
+    except OSError:
+        return []
+    for n in nombres:
+        try:
+            with open(os.path.join(TALLER_RESUMENES_DIR, n), encoding="utf-8") as f:
+                resumenes.append(json.load(f))
+        except (OSError, ValueError):
+            continue
+    return resumenes
+
+
+def _j_resumenes_buscar(consulta: str) -> dict:
+    """Busca en los resúmenes que ha hecho el taller (nombre, temas y texto)."""
+    if not TALLER_RESUMENES_DIR:
+        return {"ok": False, "error": "El taller de Qwen no está conectado (TALLER_RESUMENES_DIR)."}
+    palabras = [p for p in re.findall(r"\w+", jacobo._plano(consulta)) if len(p) >= 3]
+    if not palabras:
+        return {"ok": False, "error": "Dime qué buscar."}
+    puntuados = []
+    for r in _taller_resumenes():
+        nombre, temas = jacobo._plano(r.get("nombre")), jacobo._plano(" ".join(r.get("temas") or []))
+        texto = jacobo._plano(r.get("resumen"))
+        puntos = sum(3 * (p in nombre) + 2 * (p in temas) + (p in texto) for p in palabras)
+        if puntos:
+            puntuados.append((puntos, r))
+    puntuados.sort(key=lambda x: -x[0])
+    return {"ok": True, "aviso": _AVISO_DOCUMENTO,
+            "resumenes": [{"id": r.get("id"), "nombre": r.get("nombre"), "modificado": r.get("modificado"),
+                           "resumen": (r.get("resumen") or "")[:1500], "temas": r.get("temas") or [],
+                           "url": r.get("url")} for _, r in puntuados[:5]],
+            "nota": "Son resúmenes hechos por el taller; para el texto entero, `leer_documento` con el id."}
+
+
 # ── CUMPLEAÑOS ────────────────────────────────────────────────────────────────
 # Un aviso el día antes, y Jarvis sabiendo cuáles vienen. Dos fuentes, porque es donde
 # están: la fecha de nacimiento en la ficha de un contacto de Outlook (`Contacts.Read`) y
@@ -40732,6 +40836,17 @@ _JARVIS_HERRAMIENTAS = {
                          "ficheros con su id; para saber qué dice uno, `leer_documento`.",
         "parametros":    {"consulta": {"type": "string",
                                        "description": "Qué buscar, en pocas palabras (p. ej. 'póliza coche')."}},
+        "obligatorios":  ["consulta"],
+        "requiere_onedrive": True,
+    },
+    "resumenes_buscar": {
+        "confirmar":     False,
+        "fn":            _j_resumenes_buscar,
+        "descripcion":   "Busca en los resúmenes de los documentos de OneDrive que ha hecho el "
+                         "taller de Qwen: más rápido que leerlos. Devuelve resumen, temas e id; "
+                         "para el texto entero, `leer_documento` con ese id.",
+        "parametros":    {"consulta": {"type": "string",
+                                       "description": "Qué buscar, en pocas palabras (p. ej. 'contrato alquiler')."}},
         "obligatorios":  ["consulta"],
         "requiere_onedrive": True,
     },

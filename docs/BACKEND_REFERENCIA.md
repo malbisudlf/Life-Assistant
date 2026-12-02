@@ -144,6 +144,8 @@ falla si alguna ruta de `main.py` no aparece en este fichero.
 | `POST /jarvis` | JWT | Un turno de conversación con herramientas (incluye búsqueda y lectura web). Rate limit por IP (llamada de pago) |
 | `POST /jarvis/voz` | JWT | El mismo turno que `/jarvis`, retransmitido por SSE: un evento `herramienta` (con la frase que decir en voz alta) antes de usar cada una, eventos `texto` con la respuesta según se escribe, y un `fin` con el resultado más `por_decir` (lo que aún no ha salido por el altavoz). Se consume con `fetch`+reader, no con `EventSource` |
 | `POST /jarvis/ejecutar` | JWT | Ejecuta una acción que Jarvis dejó propuesta. Solo admite las marcadas `confirmar` |
+| `GET /taller/documentos` | `TALLER_TOKEN` | Los documentos legibles más recientes de OneDrive, para que el taller de Qwen los resuma (`taller/README.md`); 503 si OneDrive está apagado |
+| `GET /taller/documento` | `TALLER_TOKEN` | El texto de un documento (`?id=`), como `leer_documento`; 404 si no se puede leer |
 | `POST /jacobo/chat` | JWT | Un turno de la sección Jacobo, retransmitido (SSE): `motor` jacobo u openai, `modelo`, `esfuerzo`, `adjuntos` (texto o imagen) e historial largo. Eventos `herramienta`, `adjuntos`, `aviso`, `error` y `fin` (con `mensaje_enviado`, `modelo` y, si pensó, `razonamiento`). Ver `docs/JACOBO.md` |
 | `POST /jacobo/extraer` | JWT | El texto de un archivo adjunto (PDF, Word, PowerPoint o texto), multipart `archivo`; 413 si pasa de `JACOBO_MAX_ARCHIVO`, 422 si no se puede leer |
 | `GET /jacobo/modelos` | JWT | Los modelos del selector de la sección Jacobo: los que sirve jacobo ahora (`encendido`), los de OpenAI y los esfuerzos |
