@@ -453,7 +453,8 @@ class TestSugerir:
 
     def test_lo_que_no_se_contesta_queda_ignorado_y_no_mueve_la_confianza(self, anti):
         p = _patron_guardado(anti.t)
-        viejo = datetime.now(timezone.utc) - timedelta(minutes=30)
+        # Relativo a AHORA, no al reloj: con datetime.now() el test caducó el 2026-12-02.
+        viejo = AHORA.astimezone(timezone.utc) - timedelta(days=1)
         anti.t.eventos.append({**_ev(AHORA.date() - timedelta(days=1), 540, tipo="sugerencia"),
                                "ts": viejo.isoformat(), "respuesta": None, "patron": p["clave"]})
         main._anticipa_cerrar_ignoradas(AHORA)
