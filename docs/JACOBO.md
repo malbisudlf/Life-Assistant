@@ -9,7 +9,27 @@ Jacobo es el servidor de casa con una Tesla P100 que sirve un Qwen3.8-27B con la
 
 ## El chat
 
-El dashboard manda `POST /jarvis` con `motor: "jacobo"`. Es el MISMO bucle de Jarvis (`_jarvis_turno_bruto`), con:
+La sección Jacobo (botón «JACOBO» de la cabecera) es un chat como los de siempre, en
+blanco o negro (`src/components/jacobo/`):
+
+- **Sesiones** en la barra lateral, con búsqueda, renombrar y borrar. Viven en este
+  navegador (`sesiones.js`): el backend no guarda conversaciones.
+- **Modelo**: los que sirve jacobo (`GET /jacobo/modelos`, de su `/v1/models`) y los de
+  OpenAI del entorno (`JARVIS_MODEL*` y `JACOBO_MODELOS_OPENAI`). «Gestionar modelos»
+  oculta los que no se quieran ver y añade a mano cualquier id de OpenAI (se valida con
+  `_RE_MODELO_OPENAI` en el backend).
+- **Esfuerzo**: rápido, pensar o a fondo. En Qwen es su modo pensar
+  (`jacobo.con_esfuerzo`: 4.096 o 16.384 tokens de techo) y lo razonado sale plegado en
+  «Razonamiento»; en los razonadores de OpenAI, `reasoning_effort`.
+- **Archivos**: texto y código se leen en el navegador; PDF, Word y PowerPoint los
+  convierte `POST /jacobo/extraer` (con `_texto_de_documento`, el de OneDrive); las
+  imágenes las describe un modelo con visión (`_describir_imagen`), porque Qwen no ve.
+  Todo entra en el mensaje marcado como DATO, y vuelve en el historial (`mensaje_enviado`).
+- **Retransmitido**: `POST /jacobo/chat` es SSE como `/jarvis/voz`: `herramienta` antes
+  de usar cada una, `aviso` si jacobo no contesta y responde OpenAI, y `fin`.
+
+Por dentro es el MISMO bucle de Jarvis (`_jarvis_turno_bruto` con `motor` jacobo u
+openai), con:
 
 - El mismo prompt
 - La misma frontera de confirmación
@@ -90,3 +110,8 @@ Contesta OpenAI y la respuesta lo dice (`motor_aviso`).
 | `JACOBO_MAX_VUELTAS` | Vueltas del bucle herramienta→modelo (12) |
 | `JACOBO_MAX_TOKENS` | Techo de la respuesta (1200) |
 | `JACOBO_NUCLEO` | Lista de herramientas del núcleo separadas por comas (si no está, usa `NUCLEO`) |
+| `JACOBO_MAX_HISTORIAL` | Mensajes de historial que admite la sección (40) |
+| `JACOBO_MAX_TEXTO` | Caracteres por mensaje, adjuntos incluidos (120.000) |
+| `JACOBO_MAX_CUERPO` | Bytes de una petición a `/jacobo/chat` (8 MB) |
+| `JACOBO_MAX_ARCHIVO` | Bytes de un archivo para `/jacobo/extraer` (20 MB) |
+| `JACOBO_MODELOS_OPENAI` | Modelos de OpenAI que ofrece el selector, además de los de Jarvis |
