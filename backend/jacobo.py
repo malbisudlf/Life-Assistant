@@ -19,7 +19,7 @@ JACOBO_URL = os.getenv("JACOBO_URL", "").strip().rstrip("/")
 JACOBO_CLAVE = os.getenv("JACOBO_CLAVE", "")
 JACOBO_MODELO = os.getenv("JACOBO_MODELO", "qwen3.8-27b")
 JACOBO_RANURA_CHAT = int(os.getenv("JACOBO_RANURA_CHAT", "0"))
-JACOBO_RANURA_FONDO = int(os.getenv("JACOBO_RANURA_FONDO", "3"))
+JACOBO_RANURA_FONDO = int(os.getenv("JACOBO_RANURA_FONDO", "1"))
 JACOBO_FONDO = os.getenv("JACOBO_FONDO", "1") == "1"
 JACOBO_TIMEOUT = float(os.getenv("JACOBO_TIMEOUT", "300"))
 JACOBO_TIMEOUT_FONDO = float(os.getenv("JACOBO_TIMEOUT_FONDO", "180"))
@@ -315,3 +315,18 @@ class ClienteFondo:
         respuesta = self._dar_openai().chat.completions.create(**kw)
         self.ultimo_motor = "openai"
         return respuesta
+
+
+# ── La hora, dentro del mensaje ───────────────────────────────────────────────
+# Ver `_jarvis_turno_bruto`: con la hora en un mensaje aparte, cada turno se releía entero.
+_HORA_RE = re.compile(r"\A\[Ahora son las [^\]\n]*\]\n")
+
+
+def con_hora(mensaje: str, ahora: str) -> str:
+    """El mensaje del usuario con la hora delante, tal como se envía y se guarda."""
+    return f"[{ahora}]\n{mensaje}"
+
+
+def sin_hora(texto: str) -> str:
+    """Quita la hora que puso `con_hora` (para lo que no es el prompt: la memoria)."""
+    return _HORA_RE.sub("", texto or "", count=1)

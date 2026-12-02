@@ -44467,14 +44467,24 @@ def _jarvis_turno_bruto(body: JarvisIn, destilar_luego: list):
             contexto = ""
         if contexto:
             ahora_y_contexto += "\n\n" + contexto
-    mensajes.append({"role": "system", "content": ahora_y_contexto})
-    mensajes.append({"role": "user", "content": mensaje})
+    con_jacobo = getattr(body, "motor", "") == "jacobo"
+    if con_jacobo:
+        # El Qwen de jacobo solo reaprovecha lo ya leído si el prompt de este turno CONTIENE
+        # tal cual el del anterior (su caché vuelve a puntos guardados, no recorta por
+        # cualquier sitio). Un mensaje de sistema con la hora que desaparece al turno
+        # siguiente rompía eso y cada mensaje se releía entero (~3.400 tokens, ~16 s). Así
+        # que la hora va pegada al propio mensaje, y el chat guarda en su historial el texto
+        # tal como se envió (`mensaje_enviado`).
+        enviado = jacobo.con_hora(mensaje, ahora_y_contexto)
+        mensajes.append({"role": "user", "content": enviado})
+    else:
+        mensajes.append({"role": "system", "content": ahora_y_contexto})
+        mensajes.append({"role": "user", "content": mensaje})
 
     # Con `motor: jacobo` piensa el Qwen de casa. Ve un núcleo de ~35 herramientas más
     # dos para buscar y usar cualquiera de las demás: con las 160 a la vista, cada turno
     # en frío serían ~20.000 tokens de lectura (~100 s en la P100) y un modelo de 27B
     # elige peor entre tantas parecidas.
-    con_jacobo = getattr(body, "motor", "") == "jacobo"
     if con_jacobo:
         cliente        = jacobo.cliente()
         esquema_entero = _jarvis_esquema()
@@ -44681,7 +44691,8 @@ def _jarvis_turno_bruto(body: JarvisIn, destilar_luego: list):
         para que no haya que acordarse de llamarla en cada `return`. Y donde se garantiza
         que hay algo que decir, por el mismo motivo."""
         texto  = _texto_garantizado(texto, motivo, modelo_usado)
-        turnos = [{"rol": t.rol, "texto": t.texto} for t in body.historial[-JARVIS_MAX_HISTORIAL:]]
+        turnos = [{"rol": t.rol, "texto": jacobo.sin_hora(t.texto) if con_jacobo else t.texto}
+                  for t in body.historial[-JARVIS_MAX_HISTORIAL:]]
         turnos += [{"rol": "user", "texto": mensaje}, {"rol": "assistant", "texto": texto}]
         # Apuntado, no hecho: destilar es otra llamada al modelo entera, y aquí dentro se
         # pagaba antes de emitir el `fin`. Lo cobra `_jarvis_turno` cuando ya no molesta.
@@ -44690,6 +44701,8 @@ def _jarvis_turno_bruto(body: JarvisIn, destilar_luego: list):
         if not ajeno:
             destilar_luego.append((cliente, turnos))
         cierre = {"respuesta": texto, "herramientas": usadas, "pendiente": pendiente_}
+        if con_jacobo:
+            cierre["mensaje_enviado"] = enviado
         if voz:
             # Solo por voz: por escrito no significa nada, y no hay motivo para que el
             # chat reciba un campo que no va a mirar.
