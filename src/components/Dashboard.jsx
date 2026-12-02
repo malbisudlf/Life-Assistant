@@ -103,6 +103,12 @@ const JarvisHUD = lazy(() =>
   import("./jarvis/JarvisHUD").catch(() => ({ default: JarvisHUDSinCargar })),
 );
 
+// Jacobo (el Qwen de casa, docs/JACOBO.md): su chat a pantalla completa, también en su
+// propio chunk.
+const JacoboChat = lazy(() =>
+  import("./jacobo/JacoboChat").catch(() => ({ default: JarvisHUDSinCargar })),
+);
+
 function JarvisHUDSinCargar({ onSalir }) {
   return (
     <div style={{ position: "fixed", inset: 0, zIndex: 95, display: "grid", placeItems: "center", background: "#02060b", color: "#9fdcef", padding: 24, textAlign: "center" }}>
@@ -2495,6 +2501,7 @@ export default function Dashboard() {
   // turno lo piensa Opus en vez de Sonnet. Se recuerda porque es una preferencia, no un
   // estado de la conversación.
   const [jarvisHud, setJarvisHud] = useState(false);
+  const [jacobo, setJacobo]   = useState(false);
   const [jarvisPotente, setJarvisPotente] = useState(() => {
     try { return localStorage.getItem("la_jarvis_potente") === "1"; } catch { return false; }
   });
@@ -9396,6 +9403,11 @@ export default function Dashboard() {
       {/* La vista de Jarvis tapa el dashboard pero no lo desmonta: la conversación, la
           llamada y la voz son las de la tarjeta, y siguen vivas al salir. La pantalla de
           llamada entrante va por encima (z-index 100 frente a 95). */}
+      {jacobo && (
+        <Suspense fallback={<div style={{ position: "fixed", inset: 0, zIndex: 96, background: "#06100c" }} />}>
+          <JacoboChat onSalir={() => setJacobo(false)} />
+        </Suspense>
+      )}
       {jarvisHud && (
         <Suspense fallback={<div style={{ position: "fixed", inset: 0, zIndex: 95, background: "#02060b" }} />}>
           <JarvisHUD
@@ -9498,6 +9510,11 @@ export default function Dashboard() {
                 borderRadius: 7, color: "#5ee7ff", fontSize: 12, cursor: "pointer",
                 padding: "3px 8px", fontFamily: "inherit", lineHeight: 1, letterSpacing: "0.12em",
               }}>J.A.R.V.I.S.</button>
+              <button onClick={() => setJacobo(true)} title="Hablar con Jacobo (el Qwen de casa)" aria-label="Hablar con Jacobo" style={{
+                background: "transparent", border: "0.5px solid rgba(61,220,151,0.4)",
+                borderRadius: 7, color: "#3ddc97", fontSize: 12, cursor: "pointer",
+                padding: "3px 8px", fontFamily: "inherit", lineHeight: 1, letterSpacing: "0.08em",
+              }}>JACOBO</button>
               <button onClick={() => {
                 setTrainingSettingsPrice(String(training?.client?.price_per_hour ?? ""));
                 setTrainingSettingsSpp(String(training?.client?.sessions_per_payment ?? ""));

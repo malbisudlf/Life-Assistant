@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel, Field, field_validator, model_validator
 from typing import Optional, Literal
 from jose import JWTError, jwt
-from openai import OpenAI
+from openai import OpenAI, APIConnectionError, APITimeoutError
 import msal
 import requests
 import os
@@ -56,6 +56,7 @@ import zipfile
 
 # La lógica pura de la anticipación (docs/JARVIS_ANTICIPA.md): sin red, sin reloj.
 import anticipa
+import jacobo
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("life-assistant")
@@ -628,6 +629,22 @@ JARVIS_MODEL_ACCION  = os.getenv("JARVIS_MODEL_ACCION", "gpt-6-luna")
 # MCP: una petición real puede necesitar mirar los recuerdos, descubrir las herramientas
 # de un servidor y usarlas — con 3 vueltas se quedaba a medias justo en lo interesante.
 JARVIS_MAX_VUELTAS   = int(os.getenv("JARVIS_MAX_VUELTAS", "6"))
+# Jacobo (el Qwen de la P100 de casa, `backend/jacobo.py`): no se paga por llamada, así
+# que puede dar más vueltas y escribir más largo. Lo que lo limita es el tiempo: escribe
+# a ~25 t/s.
+JACOBO_MAX_VUELTAS   = int(os.getenv("JACOBO_MAX_VUELTAS", "12"))
+JACOBO_MAX_TOKENS    = int(os.getenv("JACOBO_MAX_TOKENS", "1200"))
+JACOBO_NOTA_SISTEMA  = (
+    "\n\nEN ESTA CONVERSACIÓN ERES JACOBO, no Jarvis: el mismo mayordomo, pero pensando en "
+    "jacobo, el servidor de casa (un Qwen en su P100). Si te saludan como Jacobo, eres tú; "
+    "preséntate como Jacobo. Ves solo tus herramientas más usadas: para todo lo demás "
+    "(cámaras, garaje, alarmas, PC, tele, recados, llamadas, GitHub, finanzas…) usa "
+    "buscar_herramientas y luego usar_herramienta. Nunca digas que no puedes hacer algo "
+    "sin haberlo buscado antes. Usa SOLO nombres de herramienta que hayas visto o que "
+    "te haya devuelto buscar_herramientas. Y NUNCA inventes datos: lo que cuentes de "
+    "mensajes, cámaras, agenda o la casa tiene que estar literalmente en lo que te "
+    "devolvió una herramienta; si no lo trae, dilo así («no me ha devuelto los mensajes»)."
+)
 # El historial viaja en cada petición (el backend no guarda conversaciones), así que
 # el tope acota a la vez el cuerpo entrante y los tokens que se pagan por turno: es el
 # único parámetro que hace crecer el coste conforme avanza la conversación.
@@ -21019,7 +21036,7 @@ def _revisar_correo() -> int:
 
     hoy = _ahora_local().date().isoformat()
     try:
-        cliente = get_openai_client()
+        cliente = jacobo.ClienteFondo(get_openai_client)  # de fondo: jacobo, y si no, OpenAI
         completa = cliente.chat.completions.create(
             model=JARVIS_MODEL,
             messages=[{"role": "system", "content": f"{_CORREO_SISTEMA} Hoy es {hoy}."},
@@ -21123,7 +21140,7 @@ def _noche_clasificar(cabeceras: list) -> list:
     if not cabeceras:
         return porteria
     try:
-        cliente = get_openai_client()
+        cliente = jacobo.ClienteFondo(get_openai_client)  # de fondo: jacobo, y si no, OpenAI
         completa = cliente.chat.completions.create(
             model=JARVIS_MODEL,
             messages=[{"role": "system", "content": _NOCHE_CLASIFICA},
@@ -21211,7 +21228,7 @@ def _redactar_respuesta(correo: dict, cuerpo: str) -> str:
                   f"Asunto: {correo.get('asunto', '')}\n\n{cuerpo}")
     peticion = _dato_externo("CORREO_RECIBIDO", correo_txt, tope=len(correo_txt))
     try:
-        cliente = get_openai_client()
+        cliente = jacobo.ClienteFondo(get_openai_client)  # de fondo: jacobo, y si no, OpenAI
         completa = cliente.chat.completions.create(
             model=JARVIS_MODEL_ACCION,
             messages=[{"role": "system", "content": _NOCHE_REDACTA},
@@ -23884,7 +23901,7 @@ def _resumir_tercero(mision: dict) -> str:
         pide = (f"lo que ha contestado {mision['nombre']} en esta llamada respecto a: "
                 f"{mision['objetivo']}")
     try:
-        completa = get_openai_client().chat.completions.create(
+        completa = jacobo.ClienteFondo(get_openai_client).chat.completions.create(
             model=TERCEROS_MODELO,
             messages=[{"role": "system", "content":
                        f"Resume en una o dos frases, en tercera persona y en español, {pide}. "
@@ -33018,6 +33035,7 @@ def _quizas_destilar(cliente, turnos: list) -> None:
             f"{'Usuario' if t['rol'] == 'user' else 'Asistente'}: {t['texto'][:500]}"
             for t in turnos[-JARVIS_MAX_HISTORIAL:]
         )
+        cliente = jacobo.ClienteFondo(lambda c=cliente: c)  # de fondo: jacobo, y si no, el de siempre
         completa = cliente.chat.completions.create(
             model=JARVIS_MODEL,
             messages=[{"role": "system", "content": _DESTILAR_SISTEMA},
@@ -39238,7 +39256,7 @@ def _wa_prep_pedir(previos: list, nuevos: list, entrenos: list, grupo: bool,
         parametros.pop("temperature", None)
         parametros.update(reasoning_effort=WA_PREP_RAZONAR,
                           max_completion_tokens=parametros["max_completion_tokens"] + 4000)
-    cliente = get_openai_client().with_options(timeout=60, max_retries=0)
+    cliente = jacobo.ClienteFondo(lambda: get_openai_client().with_options(timeout=60, max_retries=0))
     completa = cliente.chat.completions.create(
         model=WA_PREP_MODELO, response_format=_WA_PREP_FORMATO,
         messages=[{"role": "system", "content": _WA_PREP_SISTEMA},
@@ -39655,7 +39673,7 @@ def _wa_pend_preguntar(contexto: list, nuevos: list, apuntados: list, grupo: boo
     if contexto:
         contenido += f"\nCONTEXTO (solo para entender):\n{_wa_pend_lineas(contexto, numerar=False)}\n"
     contenido += f"\nNUEVOS:\n{_wa_pend_lineas(nuevos)}"
-    cliente = get_openai_client().with_options(timeout=60, max_retries=1)
+    cliente = jacobo.ClienteFondo(lambda: get_openai_client().with_options(timeout=60, max_retries=1))
     completa = cliente.chat.completions.create(
         model=WA_PEND_MODELO, response_format=_WA_PEND_FORMATO,
         messages=[{"role": "system", "content": _WA_PEND_SISTEMA},
@@ -43875,6 +43893,16 @@ def _jarvis_chat(body, *, voz_con_claude: bool = False) -> dict:
     oyen. `voz_con_claude` es la excepción de las notas de voz de Telegram, donde nadie
     espera en directo: las piensa Claude, con el prompt de voz (pedido por Mikel el
     2026-10-25)."""
+    if getattr(body, "motor", "") == "jacobo":
+        try:
+            return {**_jarvis_resultado(body), "motor": "jacobo"}
+        except (APIConnectionError, APITimeoutError, RuntimeError) as e:
+            # jacobo apagado (de 00:30 a la mañana), sin configurar o colgado: contesta el
+            # de siempre y se dice, como cuando Claude no contesta.
+            logger.warning("Jacobo no ha contestado al chat (%s); contesta OpenAI", _causa(e))
+            resultado = _jarvis_resultado(body.model_copy(update={"motor": ""}))
+            return {**resultado, "motor": "openai",
+                    "motor_aviso": "Jacobo no ha contestado (¿apagado?); le responde OpenAI."}
     if JARVIS_MOTOR_CHAT == "claude" and (not body.voz or voz_con_claude):
         try:
             resultado = _jarvis_turno_claude(body)
@@ -44311,6 +44339,10 @@ _RE_GPT6 = re.compile(r"^gpt-6", re.I)
 
 
 def _parametros_modelo(modelo: str, techo: int) -> dict:
+    if jacobo.es_qwen(modelo):
+        # Qwen en jacobo: sin modo pensar y siempre en su ranura, que guarda la caché del
+        # prompt entre turnos (sin ella, cada turno relee las herramientas: ~30 s).
+        return jacobo.parametros(techo, jacobo.JACOBO_RANURA_CHAT)
     if _RE_GPT6.match(str(modelo or "")):
         return {"max_completion_tokens": techo, "reasoning_effort": "none",
                 "temperature": 0.3}
@@ -44351,6 +44383,10 @@ class JarvisIn(BaseModel):
     # Qué cámara: la frontal (el señor) o la trasera del móvil (lo que enseña: los ojos de
     # Jarvis). Cambia lo que se le pide a la visión y con cuánto detalle.
     camara_lado: str = Field(default="", pattern=r"^(frontal|trasera)?$")
+    # Quién piensa este turno: vacío = lo de siempre; `jacobo` = el Qwen de la P100 de
+    # casa, con las mismas herramientas (ver «Jacobo» en docs/JACOBO.md). Lo manda la
+    # sección Jacobo del dashboard.
+    motor:     str = Field(default="", pattern=r"^(jacobo)?$")
 
 
 class JarvisEjecutarIn(BaseModel):
@@ -44434,8 +44470,21 @@ def _jarvis_turno_bruto(body: JarvisIn, destilar_luego: list):
     mensajes.append({"role": "system", "content": ahora_y_contexto})
     mensajes.append({"role": "user", "content": mensaje})
 
-    cliente   = get_openai_client()
-    esquema   = _esquema_openai(_jarvis_esquema())   # una vez: leer la config MCP toca Supabase
+    # Con `motor: jacobo` piensa el Qwen de casa. Ve un núcleo de ~35 herramientas más
+    # dos para buscar y usar cualquiera de las demás: con las 160 a la vista, cada turno
+    # en frío serían ~20.000 tokens de lectura (~100 s en la P100) y un modelo de 27B
+    # elige peor entre tantas parecidas.
+    con_jacobo = getattr(body, "motor", "") == "jacobo"
+    if con_jacobo:
+        cliente        = jacobo.cliente()
+        esquema_entero = _jarvis_esquema()
+        esquema        = jacobo.esquema_nucleo(esquema_entero)
+        mensajes[0]["content"] += JACOBO_NOTA_SISTEMA
+        if not voz:
+            techo = JACOBO_MAX_TOKENS
+    else:
+        cliente   = get_openai_client()
+        esquema   = _esquema_openai(_jarvis_esquema())   # una vez: leer la config MCP toca Supabase
     usadas    = []
     # Lo que alguna herramienta pidió decir LITERALMENTE (un error que trae su arreglo
     # dentro). Se guarda por si el modelo acaba sin decir nada: ver _texto_garantizado.
@@ -44452,6 +44501,10 @@ def _jarvis_turno_bruto(body: JarvisIn, destilar_luego: list):
     reparto   = JARVIS_MODEL_ACCION != JARVIS_MODEL
     if voz and reparto and JARVIS_VOZ_MODELO_DIRECTO:
         modelo, reparto = JARVIS_MODEL_ACCION, False
+    if con_jacobo:
+        modelo, reparto = jacobo.JACOBO_MODELO, False
+    modelo_cierre = modelo if con_jacobo else JARVIS_MODEL
+    vueltas       = JACOBO_MAX_VUELTAS if con_jacobo else JARVIS_MAX_VUELTAS
 
     def _pensar(modelo_usado, con_herramientas=True, techo_usado=None):
         """Una llamada al modelo. Devuelve (mensaje, motivo de parada).
@@ -44655,7 +44708,7 @@ def _jarvis_turno_bruto(body: JarvisIn, destilar_luego: list):
             return resultado
         return _pensar(modelo_usado, con_herramientas)
 
-    for _ in range(JARVIS_MAX_VUELTAS):
+    for _ in range(vueltas):
         salida, motivo = yield from _vuelta(modelo)
         llamadas = salida.tool_calls or []
 
@@ -44696,11 +44749,35 @@ def _jarvis_turno_bruto(body: JarvisIn, destilar_luego: list):
                 argumentos = json.loads(c.function.arguments or "{}")
             except json.JSONDecodeError:
                 argumentos = {}
-            herramienta = _JARVIS_HERRAMIENTAS.get(c.function.name)
+            nombre = c.function.name
+            if con_jacobo and nombre == jacobo.META_BUSCAR:
+                # Buscar no es actuar: se contesta aquí y no cuenta como herramienta usada.
+                resultado = jacobo.buscar(esquema_entero, str(argumentos.get("consulta", "")),
+                                          argumentos.get("maximo") or 8)
+                mensajes.append({"role": "tool", "tool_call_id": c.id,
+                                 "content": json.dumps(resultado, ensure_ascii=False)[:6000]})
+                continue
+            if con_jacobo:
+                # `usar_herramienta` se desenvuelve ANTES de todo: la confirmación, el
+                # bloqueo tras texto ajeno y el despacho ven la herramienta de verdad.
+                nombre, argumentos = jacobo.desenvolver(nombre, argumentos)
+                if nombre not in _JARVIS_HERRAMIENTAS:
+                    # Qwen a veces se inventa el nombre (`alarma_madrugada`, una de Home
+                    # Assistant…) en vez de usar el que encontró: se le devuelven las
+                    # parecidas de verdad para que lo corrija en la vuelta siguiente.
+                    parecidas = jacobo.buscar(esquema_entero, nombre.replace("_", " "), 5)
+                    mensajes.append({"role": "tool", "tool_call_id": c.id, "content": json.dumps({
+                        "ok": False,
+                        "error": f"No existe ninguna herramienta llamada «{nombre}». Usa una de "
+                                 "estas con usar_herramienta, o busca otra con buscar_herramientas.",
+                        "parecidas": [h["nombre"] for h in parecidas["herramientas"]],
+                    }, ensure_ascii=False)})
+                    continue
+            herramienta = _JARVIS_HERRAMIENTAS.get(nombre)
             invalida    = herramienta and _jarvis_confirma(herramienta, argumentos) \
-                and _propuesta_invalida(c.function.name, argumentos)
+                and _propuesta_invalida(nombre, argumentos)
             bloqueo     = herramienta and _ajeno_bloquea(
-                c.function.name, ajeno, _jarvis_confirma(herramienta, argumentos), pedidas)
+                nombre, ajeno, _jarvis_confirma(herramienta, argumentos), pedidas)
 
             if bloqueo:
                 # Antes que nada: ni se ejecuta ni se propone.
@@ -44713,7 +44790,7 @@ def _jarvis_turno_bruto(body: JarvisIn, destilar_luego: list):
                 # No se ejecuta: se propone. Al modelo se le devuelve que ha quedado
                 # pendiente para que redacte la respuesta como propuesta y no como hecho
                 # consumado — si no, contesta "ya lo he creado" sobre algo que no existe.
-                pendiente = {"herramienta": c.function.name, "argumentos": argumentos}
+                pendiente = {"herramienta": nombre, "argumentos": argumentos}
                 resultado = {
                     "estado": "pendiente_de_confirmacion",
                     # Explícito hasta la pesadez a propósito: con un aviso más suave el
@@ -44725,17 +44802,17 @@ def _jarvis_turno_bruto(body: JarvisIn, destilar_luego: list):
                 # Antes de trabajar, no después: es lo único que hay que decir mientras
                 # una herramienta tarda. Ver _relleno_herramienta.
                 yield ("herramienta", {
-                    "nombre": c.function.name,
-                    "decir":  _relleno_herramienta(c.function.name),
+                    "nombre": nombre,
+                    "decir":  _relleno_herramienta(nombre),
                 })
                 # Antes de leerlo, no después: si la herramienta revienta a medias, mejor
                 # un turno de más con las manos atadas que uno de menos.
-                if c.function.name in _HERRAMIENTAS_AJENAS:
-                    ajeno.add(c.function.name)
-                resultado = _jarvis_despachar(c.function.name, argumentos, tras_ajeno=bool(ajeno))
+                if nombre in _HERRAMIENTAS_AJENAS:
+                    ajeno.add(nombre)
+                resultado = _jarvis_despachar(nombre, argumentos, tras_ajeno=bool(ajeno))
                 if _ajeno_en_resultado(resultado):
-                    ajeno.add(c.function.name)
-                usadas.append(c.function.name)
+                    ajeno.add(nombre)
+                usadas.append(nombre)
                 # Un error que trae su arreglo dentro (`buscar_en_internet` sin clave de
                 # buscador es el caso de todos los días) llega ya redactado para el
                 # usuario. Se aparta aquí porque es lo primero que hay que decir si luego
@@ -44758,7 +44835,7 @@ def _jarvis_turno_bruto(body: JarvisIn, destilar_luego: list):
         # peor que quedarse corto, porque no se nota.
         logger.warning(
             "Jarvis: se agotaron las %s vueltas del bucle (herramientas: %s)",
-            JARVIS_MAX_VUELTAS, ",".join(usadas) or "ninguna",
+            vueltas, ",".join(usadas) or "ninguna",
         )
         mensajes.append({
             "role":    "system",
@@ -44771,8 +44848,8 @@ def _jarvis_turno_bruto(body: JarvisIn, destilar_luego: list):
     # Cierre sin herramientas: o hay algo pendiente de confirmar, o se agotaron las
     # vueltas. En ambos casos toca redactar la respuesta con lo que ya se sabe — y para
     # redactar con los datos delante basta el pequeño, que además contesta antes.
-    cierre, motivo = yield from _vuelta(JARVIS_MODEL, con_herramientas=False)
-    yield ("fin", _responder((cierre.content or "").strip(), pendiente, motivo, JARVIS_MODEL))
+    cierre, motivo = yield from _vuelta(modelo_cierre, con_herramientas=False)
+    yield ("fin", _responder((cierre.content or "").strip(), pendiente, motivo, modelo_cierre))
 
 
 def _jarvis_resultado(body: JarvisIn):
@@ -44806,6 +44883,22 @@ def jarvis(
         return _jarvis_chat(_con_camara(body), voz_con_claude=body.pensar_con_claude)
     finally:
         _boca_actual.reset(marca)
+
+
+@app.get("/jacobo/estado")
+def jacobo_estado(credentials: HTTPAuthorizationCredentials = Depends(verify_token)):
+    """Si el Qwen de jacobo está encendido y cuántas ranuras trabajan. Lo mira la sección
+    Jacobo del dashboard al abrirse; `/health` de llama.cpp no pide clave."""
+    if not jacobo.configurado():
+        return {"ok": False, "motivo": "sin configurar (JACOBO_URL y JACOBO_CLAVE)"}
+    base = re.sub(r"/v1$", "", jacobo.JACOBO_URL)
+    try:
+        r = requests.get(base + "/health", timeout=4)
+        salud = r.json() if r.ok else {}
+    except (requests.RequestException, ValueError) as e:
+        return {"ok": False, "motivo": f"no contesta ({_causa(e)})"}
+    return {"ok": salud.get("status") == "ok", "modelo": jacobo.JACOBO_MODELO,
+            "ranuras_libres": salud.get("slots_idle"), "ranuras_trabajando": salud.get("slots_processing")}
 
 
 @app.post("/jarvis/ejecutar")
