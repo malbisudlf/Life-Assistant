@@ -366,7 +366,7 @@ class TestApuntar:
     def test_en_el_chat_un_turno_que_ha_leido_un_whatsapp_no_ensena(self, anti):
         # El bucle le pasa al despachador lo que ya sabe: que el turno es ajeno.
         fuente = open(main.__file__, encoding="utf-8-sig").read()
-        assert "_jarvis_despachar(c.function.name, argumentos, tras_ajeno=bool(ajeno))" in fuente
+        assert "_jarvis_despachar(nombre, argumentos, tras_ajeno=bool(ajeno))" in fuente
         assert "tras_ajeno=bool(hay_ajeno and hay_ajeno())" in fuente
 
 
