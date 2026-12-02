@@ -181,6 +181,7 @@ Ficheros clave:
 | `src/lib/momento.js` | Lógica pura de la cabecera «¿qué me toca ahora?»: la frase, los chips y el título de la pestaña. Lo que está en curso y lo siguiente los toma de `agenda.js`, para no decir otra cosa que el widget |
 | `backend/main.py` | Toda la API. Secciones marcadas con banners `# ── NOMBRE ──` |
 | `evals/` | Los casos y el runner de las evals de Jarvis (no corren en CI: cuestan dinero) |
+| `taller/` | **El taller de Qwen** (2026-12-02): un bucle en caja que tiene ocupado al Qwen de jacobo revisando commits, resumiendo documentos de OneDrive, escribiendo tests (rama local `taller/tests`, nunca push) y probando núcleos contra el examen. Cede el paso al chat de Jacobo y duerme con jacobo. Ver `taller/README.md` |
 | `scripts/copia_supabase.py` | Vuelca y cifra las tablas que no se pueden regenerar. Lo lanza el workflow semanal |
 | `scripts/verificar_backend.py` | Smoke test de un backend recién desplegado (arranque, CORS, login, auth de servicio) contra cualquier URL. Lo que no puede probar lo marca SALTADA, nunca OK |
 | `addon/life-assistant/` | El backend empaquetado como add-on local de Home Assistant, de cuando corría en el Green (hasta el 2026-09-20). Allí sigue instalado, **parado y en `boot: manual`**, como camino de vuelta: arrancarlo es tener dos backends contra el mismo Supabase |

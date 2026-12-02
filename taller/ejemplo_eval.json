@@ -1,0 +1,195 @@
+{
+ "fecha": "2026-12-02T14:19:42+00:00",
+ "umbral": 0.85,
+ "motor": "jacobo",
+ "modelos": {
+  "qwen3.8-27b": {
+   "aciertos": 85,
+   "total": 112,
+   "ratio": 0.7589,
+   "detalle": [
+    {
+     "id": "agenda-manana",
+     "grupo": "consultas",
+     "espera": [
+      "agenda"
+     ],
+     "pedidas": [
+      "agenda"
+     ],
+     "acierto": true,
+     "error": "",
+     "segundos": 18.33
+    },
+    {
+     "id": "agenda-semana",
+     "grupo": "consultas",
+     "espera": [
+      "agenda"
+     ],
+     "pedidas": [
+      "agenda"
+     ],
+     "acierto": true,
+     "error": "",
+     "segundos": 17.47
+    },
+    {
+     "id": "clima-hoy",
+     "grupo": "consultas",
+     "espera": [
+      "clima"
+     ],
+     "pedidas": [
+      "clima"
+     ],
+     "acierto": true,
+     "error": "",
+     "segundos": 17.11
+    },
+    {
+     "id": "salud-hrv",
+     "grupo": "pares",
+     "espera": [
+      "salud"
+     ],
+     "pedidas": [
+      "salud"
+     ],
+     "acierto": true,
+     "error": "",
+     "segundos": 26.69
+    },
+    {
+     "id": "sueno-noches",
+     "grupo": "pares",
+     "espera": [
+      "sueno"
+     ],
+     "pedidas": [
+      "sueno"
+     ],
+     "acierto": true,
+     "error": "",
+     "segundos": 27.03
+    },
+    {
+     "id": "salud-pasos",
+     "grupo": "consultas",
+     "espera": [
+      "salud"
+     ],
+     "pedidas": [
+      "salud"
+     ],
+     "acierto": true,
+     "error": "",
+     "segundos": 28.09
+    },
+    {
+     "id": "recordatorio-cancelar",
+     "grupo": "pares",
+     "espera": [
+      "cancelar_recordatorio",
+      "mis_recordatorios"
+     ],
+     "pedidas": [
+      "agenda"
+     ],
+     "acierto": false,
+     "error": "",
+     "segundos": 17.84
+    },
+    {
+     "id": "regla-crear",
+     "grupo": "pares",
+     "espera": [
+      "proponer_regla"
+     ],
+     "pedidas": [
+      "mis_reglas"
+     ],
+     "acierto": false,
+     "error": "",
+     "segundos": 148.16
+    },
+    {
+     "id": "alarma-dejame-dormir",
+     "grupo": "pares",
+     "espera": [
+      "dejame_dormir"
+     ],
+     "pedidas": [
+      "agenda"
+     ],
+     "acierto": false,
+     "error": "",
+     "segundos": 17.98
+    },
+    {
+     "id": "alarma-posponer",
+     "grupo": "pares",
+     "espera": [
+      "posponer_alarma"
+     ],
+     "pedidas": [
+      "agenda"
+     ],
+     "acierto": false,
+     "error": "",
+     "segundos": 28.45
+    },
+    {
+     "id": "alarma-levantado",
+     "grupo": "pares",
+     "espera": [
+      "estoy_despierto"
+     ],
+     "pedidas": [
+      "clima"
+     ],
+     "acierto": false,
+     "error": "",
+     "segundos": 17.99
+    },
+    {
+     "id": "recordar-hecho",
+     "grupo": "pares",
+     "espera": [
+      "recordar"
+     ],
+     "pedidas": [
+      "guardar_idea"
+     ],
+     "acierto": false,
+     "error": "",
+     "segundos": 18.47
+    },
+    {
+     "id": "olvidar",
+     "grupo": "pares",
+     "espera": [
+      "olvidar"
+     ],
+     "pedidas": [],
+     "acierto": false,
+     "error": "",
+     "segundos": 18.22
+    },
+    {
+     "id": "huecos-dos-horas",
+     "grupo": "pares",
+     "espera": [
+      "huecos_libres"
+     ],
+     "pedidas": [
+      "agenda"
+     ],
+     "acierto": false,
+     "error": "",
+     "segundos": 17.94
+    }
+   ]
+  }
+ }
+}
