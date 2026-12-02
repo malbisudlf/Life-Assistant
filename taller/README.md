@@ -9,7 +9,7 @@ trabajo útil a su ranura 1 todo el tiempo que jacobo está despierto. Lo pidió
 | Trabajo | Qué produce | Dónde queda |
 |---|---|---|
 | **Commits** | Revisa cada commit nuevo de `TALLER_REPOS` buscando fallos reales (`revision.py`) | `revisiones/<repo>/<sha>.json`; si hay algo grave, aviso por Telegram |
-| **Documentos** | Resume los documentos recientes de OneDrive (se los da el backend: `GET /taller/documentos`) | `resumenes/*.json`; Jarvis y Jacobo buscan en ellos con `resumenes_buscar` |
+| **Documentos** | Resume lo pendiente del catálogo (archivos de OneDrive y adjuntos de correo: `docs/VIDA.md`, «El catálogo»), o sin catálogo los documentos recientes de OneDrive. Se los da el backend (`GET /taller/documentos`) | El resumen vuelve al catálogo (`POST /taller/resumen`) y Jarvis y Jacobo lo encuentran con `vida_buscar`; copia en `resumenes/*.json` (`resumenes_buscar`) |
 | **Tests** | Elige funciones del backend sin tests (`objetivos.py`), se los escribe, los ejecuta y corrige hasta 3 veces | Rama **local** `taller/tests` en `repo/` (nunca hace push): se revisan antes de llevarlos a nada |
 | **Mejora** | Prueba núcleos de herramientas alternativos contra el examen (`variantes.py`, `evals/correr.py --motor jacobo`) | `mejoras/*.json`; si uno gana por 3 puntos o más, propone el cambio por Telegram |
 

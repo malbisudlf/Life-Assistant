@@ -6,7 +6,9 @@
 «¿Qué le regalé a mi madre el año pasado?», «¿dónde cené con Ane en Bilbao?», «¿cuándo
 fui al dentista por última vez?». Jarvis busca en lo que Mikel ha dicho, escrito y apuntado:
 WhatsApp, correo recibido y enviado, citas pasadas del calendario e ideas. Pedido el
-2026-11-20.
+2026-11-20. Desde el 2026-12-02 es también **el catálogo** de todo lo que tiene: cada
+archivo de OneDrive y cada adjunto de correo, con dónde está y, resumido por Qwen, lo que
+dice (ver «El catálogo», abajo).
 
 ## Las piezas
 
@@ -57,6 +59,40 @@ recibidos y 220 enviados del último año.
    calendario de mes en mes, cada `VIDA_CADA_MIN`.
 4. Probar: «¿qué le dije a Aimar del piso?».
 
+## El catálogo («¿dónde está…?»)
+
+Pedido por Mikel el 2026-12-02 tras buscar a mano un PDF de su padre sobre las prácticas en
+Microsoft: no estaba en el correo ni en WhatsApp sino en OneDrive, y se llamaba «trabajos
+becario y roadmap cv y github». Quería un *second brain* con qué es y dónde está cada cosa,
+para que Jacobo lo encuentre. No es Obsidian ni otro servicio: son dos fuentes más de este
+índice, y la misma herramienta (`vida_buscar`, ya en el núcleo de Jacobo).
+
+| Fuente | Qué entra | Dónde está (`extra`) |
+|---|---|---|
+| `archivo` | Cada fichero de OneDrive, salvo las carpetas de programación (`node_modules`, `.git`, `venv`…) y la basura de sistema. Título = nombre; texto = tipo y carpeta; quién = quien lo creó | `donde` (`OneDrive/Mikel/…`), `url`, `od` (id de OneDrive) |
+| `adjunto` | Cada adjunto de un correo, de TODO el histórico, salvo las imágenes de la firma (`isInline`) | `donde` (`adjunto del correo «asunto» de X`), `url` del correo, `msg` y `att` (ids fijos de Graph) |
+
+- **Cómo se recorre.** OneDrive por `delta`: entero al arrancar y cada
+  `VIDA_ARCHIVOS_COMPLETA_H` (24 h), y lo que no se vio en un repaso entero se poda
+  (`/podar`; nunca si el repaso trae menos de la mitad de lo que había). Entre medias, solo
+  lo que cambió, y lo borrado se olvida. Los adjuntos van hacia delante desde el año 2000,
+  de 250 correos en 250 por pasada; el correo normal, además, se rellena **hacia atrás**
+  desde el más antiguo que hay (`primero` en `/salud`) hasta que Graph no da más.
+- **El resumen lo pone Qwen.** Lo legible (PDF, Word, PowerPoint, texto, markdown, hasta
+  `ONEDRIVE_MAX_BYTES`) queda pendiente (`/pendientes`). El taller lo pide por
+  `GET /taller/documentos`, lo lee por `GET /taller/documento` y devuelve el resumen por
+  `POST /taller/resumen`; jacobo lo guarda aparte por `id` y `version` (el `cTag` de
+  OneDrive) y lo pega al texto del documento, así que una búsqueda por lo que DICE lo
+  encuentra. Si el fichero cambia, cambia la versión y vuelve a estar pendiente. Un resumen
+  vacío dice «no se pudo leer» (un escaneo, una contraseña) y lo saca de pendientes.
+- **Leer lo encontrado.** `vida_buscar` devuelve `donde`, `enlace` y, si se puede leer,
+  `id_para_leer`; `leer_documento` acepta ese id (`od:…` o `aj:…`).
+- **Es dato de fuera**, como cualquier documento (`_AVISO_DOCUMENTO`): un PDF que le
+  mandaron puede llevar instrucciones para un modelo.
+
+Variables: `VIDA_FUENTES` incluye `archivos` y `adjuntos` por defecto (quitarlas las apaga);
+`ONEDRIVE=1` y `CORREO_LEER=1` como el resto de lecturas de OneDrive y del buzón.
+
 ## Listar un día
 
 `POST /listar {desde, hasta, fuentes?, limite?}` (ISO en UTC; `hasta` no entra) devuelve lo
@@ -64,6 +100,12 @@ de un trozo de calendario por orden, con el texto recortado a 240 caracteres. Lo
 máquina del tiempo (`dia_reconstruir`, «¿qué hice el 3 de agosto?»; ver `docs/JARVIS.md`).
 
 ## Lo que falta
+
+- **WhatsApp en el catálogo** (segunda fase): hoy el puente guarda el texto 30 días y de un
+  documento solo su nombre (`[documento: …]`, que ya se encuentra). Falta que guarde los
+  documentos que llegan para leerlos y resumirlos.
+- **Gmail** (el conector de claude.ai está caducado) y los ficheros del PC fuera de OneDrive.
+- Los adjuntos de un correo borrado no se podan (el buzón no tiene `delta` de todo).
 
 - **Fotos de iCloud** (fecha y sitio de cada foto: «¿dónde estaba el 3 de agosto?»). Pide
   su inicio de sesión de iCloud con doble factor, que hace él.
