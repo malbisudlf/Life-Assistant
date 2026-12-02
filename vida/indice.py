@@ -5,8 +5,16 @@ y decir cuántos hay. Sin red y sin modelo: lo usa `servidor.py` en jacobo y lo 
 los tests del repositorio (tests/backend/test_vida_indice.py). Ver docs/VIDA.md.
 
 Un documento es una cosa con fecha: un WhatsApp, un correo, un evento del calendario, una
-idea. Tiene un `id` estable que pone quien lo manda (el backend), así que mandarlo dos
-veces lo deja igual: se reescribe, no se duplica.
+idea, un archivo de OneDrive o el adjunto de un correo. Tiene un `id` estable que pone quien
+lo manda (el backend), así que mandarlo dos veces lo deja igual: se reescribe, no se duplica.
+
+**El catálogo** (2026-12-02): los archivos y los adjuntos son el «qué es y dónde está» de
+todo lo que Mikel tiene. Su `extra` dice dónde (ruta, enlace) y lleva `version` (cambia si
+cambia el contenido) y `legible` (si se le puede sacar el texto). El taller de Qwen pide
+los `pendientes`, lee cada uno y devuelve un resumen con `resumir`; el resumen se guarda
+aparte, por `id` y `version`, y se pega al texto del documento para que se encuentre por lo
+que DICE y no solo por cómo se llama. Volver a mandar el documento no lo pierde; cambiarlo
+(otra `version`) sí, y vuelve a estar pendiente.
 
 La búsqueda es por palabras, no por significado, y es a propósito: la pregunta la
 convierte en palabras Jarvis (el modelo que ya está pagado en cada turno), que sabe que
@@ -26,8 +34,14 @@ ID_MAX      = 200
 TITULO_MAX  = 200
 TEXTO_MAX   = 4000
 QUIEN_MAX   = 80
+EXTRA_MAX   = 2000
 LIMITE_MAX  = 40
 LISTAR_MAX  = 400
+RESUMEN_MAX = 2500
+PENDIENTES_MAX = 200
+OBTENER_MAX = 50
+# Lo que separa el texto que manda el backend del resumen que se le pega detrás.
+MARCA_RESUMEN = "\n\nResumen: "
 # Palabras que no ayudan a encontrar nada y que, en modo «todas», dejarían sin resultados
 # una búsqueda que Jarvis escriba en lenguaje natural.
 VACIAS = frozenset("""
@@ -48,6 +62,12 @@ create table if not exists docs (
     extra   text not null default '{}'
 );
 create index if not exists docs_fuente_fecha on docs (fuente, fecha);
+create table if not exists resumenes (
+    id      text primary key,
+    version text not null default '',
+    resumen text not null default '',
+    hecho   text not null default ''
+);
 create virtual table if not exists docs_fts using fts5(
     titulo, texto, quien,
     content='docs', content_rowid='rowid',
@@ -133,8 +153,26 @@ def _limpio(doc) -> tuple:
     if not (texto.strip() or titulo.strip()):
         raise DocumentoMalo("sin texto")
     extra = doc.get("extra") if isinstance(doc.get("extra"), dict) else {}
+    extra_json = json.dumps(extra, ensure_ascii=False)
+    if len(extra_json) > EXTRA_MAX:
+        raise DocumentoMalo("extra demasiado largo")    # recortado no sería JSON
     return (id_, fuente, fecha[:25], titulo, texto, str(doc.get("quien") or "")[:QUIEN_MAX],
-            json.dumps(extra, ensure_ascii=False)[:1000])
+            extra_json)
+
+
+def _version(extra_json: str) -> str:
+    try:
+        return str((json.loads(extra_json or "{}") or {}).get("version") or "")
+    except (ValueError, AttributeError):
+        return ""
+
+
+def _con_resumen(texto: str, resumen: str) -> str:
+    """El texto del documento con su resumen detrás (el anterior, si había, se quita)."""
+    base = texto.split(MARCA_RESUMEN, 1)[0]
+    if not resumen:
+        return base
+    return (base + MARCA_RESUMEN + resumen)[:TEXTO_MAX + RESUMEN_MAX]
 
 
 class Indice:
@@ -158,6 +196,7 @@ class Indice:
             except DocumentoMalo:
                 rechazados += 1
         with self._lock:
+            filas = self._pegar_resumenes(filas)
             self._db.executemany(
                 "insert into docs (id, fuente, fecha, titulo, texto, quien, extra) "
                 "values (?, ?, ?, ?, ?, ?, ?) on conflict(id) do update set "
@@ -165,6 +204,88 @@ class Indice:
                 "texto=excluded.texto, quien=excluded.quien, extra=excluded.extra", filas)
             self._db.commit()
         return {"guardados": len(filas), "rechazados": rechazados}
+
+    def _pegar_resumenes(self, filas: list) -> list:
+        """A los que tienen un resumen de su misma versión, se les pega (con el lock)."""
+        ids = [f[0] for f in filas]
+        resumenes = {}
+        for k in range(0, len(ids), 500):
+            trozo = ids[k:k + 500]
+            for r in self._db.execute("select id, version, resumen from resumenes where id in (%s)"
+                                      % ",".join("?" * len(trozo)), trozo):
+                resumenes[r["id"]] = (r["version"], r["resumen"])
+        salida = []
+        for f in filas:
+            version, resumen = resumenes.get(f[0], ("", ""))
+            if resumen and version and version == _version(f[6]):
+                f = (*f[:4], _con_resumen(f[4], resumen), *f[5:])
+            salida.append(f)
+        return salida
+
+    def resumir(self, id_: str, version: str, resumen: str) -> dict:
+        """Guarda el resumen de un documento (de esa versión) y lo pega a su texto. Un
+        resumen vacío también cuenta: dice «esta versión ya se intentó» (un PDF escaneado,
+        uno con contraseña) para que no vuelva a salir en `pendientes`."""
+        id_, version = str(id_ or "").strip()[:ID_MAX], str(version or "").strip()[:100]
+        if not id_ or not version:
+            raise DocumentoMalo("falta id o version")
+        resumen = " ".join(str(resumen or "").split())[:RESUMEN_MAX]
+        with self._lock:
+            self._db.execute(
+                "insert into resumenes (id, version, resumen, hecho) values (?, ?, ?, datetime('now')) "
+                "on conflict(id) do update set version=excluded.version, resumen=excluded.resumen, "
+                "hecho=excluded.hecho", (id_, version, resumen))
+            fila = self._db.execute("select texto, extra from docs where id = ?", (id_,)).fetchone()
+            aplicado = bool(fila and _version(fila["extra"]) == version)
+            if aplicado:
+                self._db.execute("update docs set texto = ? where id = ?",
+                                 (_con_resumen(fila["texto"], resumen), id_))
+            self._db.commit()
+        return {"guardado": True, "aplicado": aplicado}
+
+    def pendientes(self, fuentes, limite: int = 50) -> dict:
+        """Los documentos legibles sin resumen de su versión actual, los más nuevos antes."""
+        fuentes = [f for f in (fuentes or []) if FUENTE_RE.match(str(f))]
+        if not fuentes:
+            return {"documentos": [], "total": 0}
+        try:
+            limite = max(1, min(int(limite or 50), PENDIENTES_MAX))
+        except (TypeError, ValueError):
+            limite = 50
+        donde = ("d.fuente in (%s) and json_extract(d.extra, '$.legible') = 1 "
+                 "and (r.id is null or r.version is not json_extract(d.extra, '$.version'))"
+                 % ",".join("?" * len(fuentes)))
+        base = "from docs d left join resumenes r on r.id = d.id where " + donde
+        with self._lock:
+            total = self._db.execute("select count(*) " + base, fuentes).fetchone()[0]
+            filas = self._db.execute(
+                "select d.id, d.fuente, d.fecha, d.titulo, d.quien, d.extra, '' as fragmento "
+                + base + " order by d.fecha desc limit ?", [*fuentes, limite]).fetchall()
+        return {"documentos": [self._fila(f) for f in filas], "total": total}
+
+    def obtener(self, ids) -> dict:
+        """Unos documentos por su id, con su `extra` (dónde están) y el texto recortado."""
+        ids = [str(i)[:ID_MAX] for i in (ids or []) if str(i).strip()][:OBTENER_MAX]
+        if not ids:
+            return {"documentos": []}
+        with self._lock:
+            filas = self._db.execute(
+                "select id, fuente, fecha, titulo, quien, extra, substr(texto, 1, 600) as fragmento "
+                "from docs where id in (%s)" % ",".join("?" * len(ids)), ids).fetchall()
+        return {"documentos": [self._fila(f) for f in filas]}
+
+    def podar(self, fuente: str, pasada: str) -> int:
+        """Tras repasar una fuente ENTERA, borra lo que no se vio en esa pasada (lo que ya
+        no existe: un archivo borrado, un correo que se fue con su adjunto)."""
+        pasada = str(pasada or "").strip()
+        if not FUENTE_RE.match(fuente or "") or not pasada:
+            return 0
+        with self._lock:
+            cur = self._db.execute(
+                "delete from docs where fuente = ? and coalesce(json_extract(extra, '$.pasada'), '') != ?",
+                (fuente, pasada))
+            self._db.commit()
+            return cur.rowcount
 
     def buscar(self, consulta: str, fuentes=None, desde: str = "", hasta: str = "",
                limite: int = 10) -> dict:
@@ -246,12 +367,14 @@ class Indice:
         return d
 
     def estado(self) -> dict:
-        """Cuántos hay de cada fuente y el más reciente: de aquí sale por dónde sigue el
-        backend al alimentarlo (no hay que guardar ningún cursor en otro sitio)."""
+        """Cuántos hay de cada fuente, el más reciente y el más antiguo: de aquí sale por
+        dónde sigue el backend al alimentarlo, hacia delante y hacia atrás (no hay que
+        guardar ningún cursor en otro sitio)."""
         with self._lock:
-            filas = self._db.execute("select fuente, count(*) as n, max(fecha) as ultimo "
-                                     "from docs group by fuente").fetchall()
-        return {f["fuente"]: {"n": f["n"], "ultimo": f["ultimo"]} for f in filas}
+            filas = self._db.execute("select fuente, count(*) as n, max(fecha) as ultimo, "
+                                     "min(fecha) as primero from docs group by fuente").fetchall()
+        return {f["fuente"]: {"n": f["n"], "ultimo": f["ultimo"], "primero": f["primero"]}
+                for f in filas}
 
     def olvidar(self, fuente: str = "", ids=None) -> int:
         """Borra una fuente entera o unos ids. Devuelve cuántos."""

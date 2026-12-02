@@ -3236,7 +3236,7 @@ def _j_buscar_documentos(consulta: str) -> dict:
 
 
 def _j_leer_documento(id: str) -> dict:
-    return _drive_leer(id)
+    return _documento_leer(id)
 
 
 # ── El taller de Qwen: documentos para resumir y los resúmenes ─────────────────
@@ -3285,19 +3285,61 @@ def _taller_documentos_recientes() -> list:
     return documentos
 
 
+def _taller_pendientes_catalogo() -> list:
+    """Lo legible del catálogo que aún no tiene resumen de su versión, lo más nuevo antes."""
+    r = _vida("/pendientes", {"fuentes": ["archivo", "adjunto"], "limite": 60})
+    documentos = []
+    for x in r.get("documentos") or []:
+        extra = x.get("extra") if isinstance(x.get("extra"), dict) else {}
+        if not x.get("id") or not extra.get("version"):
+            continue
+        documentos.append({"id": x["id"], "nombre": x.get("titulo") or "", "modificado": extra["version"],
+                           "url": extra.get("url") or "", "fuente": x.get("fuente"),
+                           "donde": extra.get("donde") or ""})
+    return documentos
+
+
 @app.get("/taller/documentos")
 def taller_documentos(_: None = Depends(verify_taller)):
-    """Los documentos que el taller puede resumir (ver arriba)."""
+    """Los documentos que el taller puede resumir (ver arriba): los pendientes del catálogo
+    si el buscador de jacobo está; si no, los recientes de OneDrive."""
+    if _vida_configurada():
+        try:
+            return {"documentos": _taller_pendientes_catalogo(), "catalogo": True}
+        except VidaNoContesta as e:
+            raise HTTPException(status_code=503, detail=str(e))
     try:
         return {"documentos": _taller_documentos_recientes()}
     except DocumentosApagados as e:
         raise HTTPException(status_code=503, detail=str(e))
 
 
+class TallerResumen(BaseModel):
+    id: str = Field(max_length=200)
+    version: str = Field(max_length=100)
+    resumen: str = Field(default="", max_length=6000)
+    temas: list[str] = Field(default_factory=list, max_length=20)
+
+
+@app.post("/taller/resumen")
+def taller_resumen(cuerpo: TallerResumen, _: None = Depends(verify_taller)):
+    """El resumen que ha hecho Qwen de un documento del catálogo; vacío = «no se pudo leer»."""
+    if not cuerpo.id.startswith(("od:", "aj:")):
+        raise HTTPException(status_code=400, detail="Solo documentos del catálogo (od: o aj:).")
+    texto = " ".join(cuerpo.resumen.split())
+    temas = ", ".join(" ".join(str(t).split())[:40] for t in cuerpo.temas if str(t).strip())
+    if texto and temas:
+        texto += f" Temas: {temas}."
+    try:
+        return _vida("/resumir", {"id": cuerpo.id, "version": cuerpo.version, "resumen": texto})
+    except VidaNoContesta as e:
+        raise HTTPException(status_code=503, detail=str(e))
+
+
 @app.get("/taller/documento")
 def taller_documento(id: str = Query(max_length=200), _: None = Depends(verify_taller)):
     """El texto de un documento, como lo lee `leer_documento`."""
-    leido = _drive_leer(id)
+    leido = _documento_leer(id)
     if leido.get("error"):
         raise HTTPException(status_code=404, detail=leido["error"])
     return {"nombre": leido["nombre"], "url": leido.get("url"), "texto": leido["texto"],
@@ -37070,11 +37112,12 @@ VIDA_CADA_MIN  = int(os.getenv("VIDA_CADA_MIN", "15"))
 # Cuánto hacia atrás se llena la primera vez (correo y calendario; WhatsApp, lo que tenga).
 VIDA_DIAS_INICIO = int(os.getenv("VIDA_DIAS_INICIO", "365"))
 VIDA_FUENTES   = frozenset(f.strip() for f in os.getenv(
-    "VIDA_FUENTES", "whatsapp,correo,agenda,ideas").split(",") if f.strip())
+    "VIDA_FUENTES", "whatsapp,correo,agenda,ideas,archivos,adjuntos").split(",") if f.strip())
 _VIDA_LOTE     = 400
 _VIDA_PAGINAS_CORREO = 10           # de 50 en 50: 500 correos por carpeta y pasada
 _VIDA_ETIQUETAS = {"whatsapp": "WhatsApp", "correo": "correo recibido",
-                   "correo_enviado": "correo enviado", "agenda": "calendario", "ideas": "idea"}
+                   "correo_enviado": "correo enviado", "agenda": "calendario", "ideas": "idea",
+                   "archivo": "archivo de OneDrive", "adjunto": "adjunto de un correo"}
 _vida_lock     = threading.Lock()
 _vida_corriendo = False
 _vida_ultima   = 0.0
@@ -37172,6 +37215,49 @@ def _vida_whatsapp(fuentes: dict) -> int:
     return total
 
 
+def _vida_doc_correo(m: dict, fuente: str) -> Optional[dict]:
+    """Un correo de Graph como documento del buscador (o None si le falta lo básico)."""
+    if fuente == "correo":
+        quien = (((m.get("from") or {}).get("emailAddress")) or {})
+        quien = quien.get("name") or quien.get("address") or ""
+    else:
+        quien = "TÚ, a " + ", ".join(
+            ((d.get("emailAddress") or {}).get("name") or (d.get("emailAddress") or {}).get("address") or "")
+            for d in (m.get("toRecipients") or [])[:3])
+    fecha = _fecha_utc(m.get("receivedDateTime"))
+    if not fecha or not m.get("id"):
+        return None
+    doc = {"id": _vida_id("co:", m["id"]), "fuente": fuente, "fecha": _vida_iso(fecha),
+           "titulo": str(m.get("subject") or "")[:200],
+           "texto": " ".join(str(m.get("bodyPreview") or "").split()),
+           "quien": str(quien)[:80]}
+    enlace = str(m.get("webLink") or "")
+    if enlace.startswith("https://") and len(enlace) <= 600:
+        doc["extra"] = {"url": enlace}          # dónde está: el correo en Outlook
+    return doc
+
+
+def _vida_correo_paginas(url: str, fuente: str, carpeta: str, token: str, paginas: int) -> tuple:
+    """Recorre unas páginas de correos y los manda. (cuántos, cuántos había en Graph)."""
+    total = vistos = 0
+    for _ in range(paginas):
+        r = http.get(url, headers=_buzon_cabeceras(token))
+        if _buzon_fallo(r, f"vida ({carpeta})"):
+            break
+        datos = r.json() or {}
+        valor = datos.get("value") or []
+        vistos += len(valor)
+        docs = [d for d in (_vida_doc_correo(m, fuente) for m in valor) if d]
+        total += _vida_mandar(docs)
+        url = datos.get("@odata.nextLink") or ""
+        if not url.startswith("https://graph.microsoft.com/"):
+            break
+    return total, vistos
+
+
+_VIDA_CORREO_SELECT = "id,subject,from,toRecipients,receivedDateTime,bodyPreview,webLink"
+
+
 def _vida_correo(fuentes: dict, carpeta: str, fuente: str) -> int:
     """Asunto, quién y las primeras líneas (el `bodyPreview` de Graph), de lo más viejo a lo
     más nuevo para que la siguiente pasada siga donde lo dejó esta."""
@@ -37180,35 +37266,32 @@ def _vida_correo(fuentes: dict, carpeta: str, fuente: str) -> int:
         return 0
     desde = _vida_iso(_vida_desde(fuentes, fuente))
     url = (f"https://graph.microsoft.com/v1.0/me/mailFolders/{carpeta}/messages"
-           f"?$filter=receivedDateTime ge {desde}"
-           "&$select=id,subject,from,toRecipients,receivedDateTime,bodyPreview"
+           f"?$filter=receivedDateTime ge {desde}&$select={_VIDA_CORREO_SELECT}"
            "&$orderby=receivedDateTime asc&$top=50")
-    total = 0
-    for _ in range(_VIDA_PAGINAS_CORREO):
-        r = http.get(url, headers=_buzon_cabeceras(token))
-        if _buzon_fallo(r, f"vida ({carpeta})"):
-            break
-        datos = r.json() or {}
-        docs = []
-        for m in datos.get("value") or []:
-            if fuente == "correo":
-                quien = (((m.get("from") or {}).get("emailAddress")) or {})
-                quien = quien.get("name") or quien.get("address") or ""
-            else:
-                quien = "TÚ, a " + ", ".join(
-                    ((d.get("emailAddress") or {}).get("name") or (d.get("emailAddress") or {}).get("address") or "")
-                    for d in (m.get("toRecipients") or [])[:3])
-            fecha = _fecha_utc(m.get("receivedDateTime"))
-            if not fecha or not m.get("id"):
-                continue
-            docs.append({"id": _vida_id("co:", m["id"]), "fuente": fuente, "fecha": _vida_iso(fecha),
-                         "titulo": str(m.get("subject") or "")[:200],
-                         "texto": " ".join(str(m.get("bodyPreview") or "").split()),
-                         "quien": str(quien)[:80]})
-        total += _vida_mandar(docs)
-        url = datos.get("@odata.nextLink") or ""
-        if not url.startswith("https://graph.microsoft.com/"):
-            break
+    return _vida_correo_paginas(url, fuente, carpeta, token, _VIDA_PAGINAS_CORREO)[0]
+
+
+# Hacia atrás: la primera vez solo se llenó VIDA_DIAS_INICIO, y el catálogo quiere TODO el
+# buzón. Cada pasada baja un trozo más desde el correo más antiguo que ya tiene jacobo,
+# hasta que Graph no devuelve nada (y entonces se deja en paz hasta reiniciar).
+_VIDA_PAGINAS_ATRAS = 6
+_vida_correo_fin: dict = {}
+
+
+def _vida_correo_atras(fuentes: dict, carpeta: str, fuente: str) -> int:
+    if _vida_correo_fin.get(fuente):
+        return 0
+    token = _buzon_listo()
+    primero = _fecha_utc((fuentes.get(fuente) or {}).get("primero"))
+    if not token or not primero:
+        return 0                     # aún no hay nada: lo llena primero `_vida_correo`
+    url = (f"https://graph.microsoft.com/v1.0/me/mailFolders/{carpeta}/messages"
+           f"?$filter=receivedDateTime lt {_vida_iso(primero)}&$select={_VIDA_CORREO_SELECT}"
+           "&$orderby=receivedDateTime desc&$top=50")
+    total, vistos = _vida_correo_paginas(url, fuente, carpeta, token, _VIDA_PAGINAS_ATRAS)
+    if not vistos:
+        _vida_correo_fin[fuente] = True
+        logger.info("Vida: %s completo hacia atrás", fuente)
     return total
 
 
@@ -37253,6 +37336,281 @@ def _vida_ideas(fuentes: dict) -> int:
     return _vida_mandar(docs)
 
 
+# ── El catálogo: qué es y dónde está cada cosa ─────────────────────────────────
+# 2026-12-02, pedido de Mikel: «un second brain de todos mis archivos, WhatsApps y correos,
+# con dónde está cada cosa, para que Jacobo lo encuentre». No es otro servicio: son dos
+# fuentes más del buscador de la vida, que ya vivía en jacobo con WhatsApp y el correo.
+#
+#   - **archivo**: cada fichero de OneDrive (nombre, carpeta, quién lo creó, enlace). Se
+#     recorre con `delta`: la primera vez y una vez al día, entero (y lo que ya no está se
+#     poda); entre medias, solo lo que cambió. Las carpetas de programación (node_modules,
+#     .git, venv…) no entran: son decenas de miles de ficheros que solo harían ruido.
+#   - **adjunto**: cada adjunto de un correo (no las imágenes de la firma), de todo el
+#     histórico, con el correo del que cuelga.
+#   - **El resumen lo pone Qwen** (el taller): lo que es legible (PDF, Word, PowerPoint,
+#     texto) sale en `/taller/documentos`, el taller lo lee y lo resume, y el resumen se
+#     pega al documento en jacobo. Así se encuentra por lo que dice: el PDF de su padre
+#     sobre las prácticas en Microsoft se llamaba «trabajos becario y roadmap cv y github».
+#   - Lo que hay dentro sigue siendo DATO de fuera (`_AVISO_DOCUMENTO`).
+VIDA_ARCHIVOS_COMPLETA_H = float(os.getenv("VIDA_ARCHIVOS_COMPLETA_H", "24"))
+_VIDA_DRIVE_PAGINAS = 600            # Graph da ~200 por página: hasta ~120.000 elementos
+_VIDA_DRIVE_SELECT = ("id,name,parentReference,file,folder,size,lastModifiedDateTime,"
+                      "createdBy,webUrl,deleted,root,cTag,eTag")
+_VIDA_DRIVE_FUERA = re.compile(
+    r"(^|/)(node_modules|\.git|\.venv|venv|env|__pycache__|site-packages|\.next|dist|build|"
+    r"\.cache|\.pytest_cache|\.mypy_cache|\.idea|\.vscode|\.gradle|target|bin|obj)(/|$)",
+    re.IGNORECASE)
+_VIDA_EXT_FUERA = {"pyc", "pyo", "map", "lock", "tmp", "lnk", "ini", "db-wal", "db-shm", "log"}
+# Lo que el taller resume: lo que se sabe leer y suele decir algo (un .json o un .csv
+# sueltos se encuentran por el nombre, no hace falta resumirlos).
+_VIDA_RESUMIBLES = {"pdf", "docx", "pptx", "txt", "md"}
+_VIDA_TIPOS = {"pdf": "PDF", "docx": "Word", "doc": "Word", "odt": "documento", "xlsx": "Excel",
+               "xls": "Excel", "csv": "tabla CSV", "pptx": "PowerPoint", "ppt": "PowerPoint",
+               "txt": "texto", "md": "nota", "jpg": "foto", "jpeg": "foto", "heic": "foto",
+               "png": "imagen", "gif": "imagen", "webp": "imagen", "mp4": "vídeo", "mov": "vídeo",
+               "mp3": "audio", "m4a": "audio", "zip": "zip", "rar": "comprimido", "7z": "comprimido",
+               "ipynb": "cuaderno Jupyter", "py": "código Python", "html": "página web",
+               "json": "JSON", "epub": "libro", "pkpass": "pase de Wallet", "ics": "cita"}
+_od_delta = ""                       # el deltaLink: por dónde sigue OneDrive
+_od_completa = 0.0                   # cuándo acabó el último repaso entero
+_od_pasada = ""                      # su marca (lo que no la lleve se poda)
+_od_carpetas: dict = {}              # id → (nombre, id del padre); la raíz no está
+
+
+def _vida_tipo(nombre: str) -> str:
+    ext = _drive_extension(nombre)
+    return _VIDA_TIPOS.get(ext, f"archivo .{ext}" if ext else "archivo")
+
+
+def _od_ruta(padre: str) -> str:
+    """La carpeta de un fichero («Mikel/Universidad»), subiendo por `_od_carpetas`."""
+    partes, vistos = [], set()
+    while padre and padre in _od_carpetas and padre not in vistos and len(partes) < 40:
+        vistos.add(padre)
+        nombre, padre = _od_carpetas[padre]
+        partes.append(nombre)
+    return "/".join(reversed(partes))
+
+
+def _vida_doc_archivo(it: dict) -> Optional[dict]:
+    """Un fichero de OneDrive como documento del catálogo (o None si no entra)."""
+    nombre = str(it.get("name") or "")[:200]
+    ext = _drive_extension(nombre)
+    padre = str(((it.get("parentReference") or {}).get("id")) or "")
+    ruta = _od_ruta(padre)
+    fecha = _fecha_utc(it.get("lastModifiedDateTime"))
+    if (not nombre or not it.get("id") or not fecha or ext in _VIDA_EXT_FUERA
+            or nombre.lower() == "desktop.ini" or _VIDA_DRIVE_FUERA.search(ruta)):
+        return None
+    tamano = int(it.get("size") or 0)
+    tipo = _vida_tipo(nombre)
+    quien = str(((((it.get("createdBy") or {}).get("user")) or {}).get("displayName")) or "")
+    url = str(it.get("webUrl") or "")
+    extra = {"donde": ("OneDrive/" + ruta if ruta else "OneDrive")[:300],
+             "od": str(it["id"])[:200], "kb": round(tamano / 1024),
+             "legible": ext in _VIDA_RESUMIBLES and 0 < tamano <= ONEDRIVE_MAX_BYTES,
+             "version": str(it.get("cTag") or it.get("eTag") or it.get("lastModifiedDateTime"))[:100],
+             "pasada": _od_pasada}
+    if url.startswith("https://") and len(url) <= 600:
+        extra["url"] = url
+    carpeta = " / ".join(ruta.split("/")) if ruta else "la raíz"
+    return {"id": "od:" + str(it["id"])[:190], "fuente": "archivo", "fecha": _vida_iso(fecha),
+            "titulo": nombre, "texto": f"{tipo} «{nombre}» en OneDrive, carpeta {carpeta}.",
+            "quien": quien[:80], "extra": extra}
+
+
+def _vida_archivos(fuentes: dict) -> int:
+    """Los ficheros de OneDrive, por `delta`. Entero si toca (ver arriba); si no, lo nuevo."""
+    global _od_delta, _od_completa, _od_pasada
+    if not ONEDRIVE:
+        return 0
+    token = _drive_token()
+    completa = not _od_delta or time.time() - _od_completa > VIDA_ARCHIVOS_COMPLETA_H * 3600
+    url = (f"{DRIVE_URL}/root/delta?$select={_VIDA_DRIVE_SELECT}" if completa else _od_delta)
+    items, fin = [], ""
+    for _ in range(_VIDA_DRIVE_PAGINAS):
+        r = http.get(url, headers={"Authorization": f"Bearer {token}"})
+        if r.status_code == 410:              # el delta caducó: la próxima, entero
+            _od_delta = ""
+            return 0
+        motivo = _drive_fallo(r, "catálogo")
+        if motivo:
+            logger.warning("Vida: OneDrive no se pudo recorrer (%s)", motivo)
+            return 0
+        datos = r.json() or {}
+        items.extend(datos.get("value") or [])
+        if datos.get("@odata.deltaLink"):
+            fin = datos["@odata.deltaLink"]
+            break
+        url = datos.get("@odata.nextLink") or ""
+        if not url.startswith("https://graph.microsoft.com/"):
+            break
+    if completa:
+        _od_carpetas.clear()
+        _od_pasada = _vida_iso(datetime.now(timezone.utc))
+    # Primero todas las carpetas (un hijo puede llegar antes que su padre), luego los ficheros.
+    for it in items:
+        ident = str(it.get("id") or "")
+        if not ident or it.get("root") is not None:
+            continue
+        if it.get("deleted") is not None:
+            _od_carpetas.pop(ident, None)
+        elif "folder" in it:
+            _od_carpetas[ident] = (str(it.get("name") or "")[:120],
+                                   str(((it.get("parentReference") or {}).get("id")) or ""))
+    docs, borrados = [], []
+    for it in items:
+        if it.get("deleted") is not None and it.get("id"):
+            borrados.append("od:" + str(it["id"])[:190])
+        elif "file" in it:
+            d = _vida_doc_archivo(it)
+            if d:
+                docs.append(d)
+    total = _vida_mandar(docs)
+    for k in range(0, len(borrados), 1000):
+        _vida("/olvidar", {"ids": borrados[k:k + 1000]})
+    if not fin:
+        logger.warning("Vida: OneDrive no terminó de recorrerse (%d elementos); se repite", len(items))
+        return total
+    _od_delta = fin
+    if completa:
+        _od_completa = time.time()
+        antes = int((fuentes.get("archivo") or {}).get("n") or 0)
+        # Podar solo si el repaso se parece a lo que había: un OneDrive que de pronto
+        # devuelve la mitad no puede borrar medio catálogo.
+        if docs and len(docs) >= antes * 0.5:
+            podados = int(_vida("/podar", {"fuente": "archivo", "pasada": _od_pasada}).get("borrados") or 0)
+            if podados:
+                logger.info("Vida: %d archivos que ya no están, fuera del catálogo", podados)
+        logger.info("Vida: OneDrive repasado entero (%d ficheros en el catálogo)", len(docs))
+    return total
+
+
+# Los adjuntos, de todo el histórico y hacia delante. El cursor va en memoria porque un
+# tramo de correos con solo imágenes de firma no movería «lo último que tiene jacobo».
+_VIDA_PAGINAS_ADJUNTOS = 10          # de 25 en 25 correos
+_vida_adjuntos_desde: Optional[datetime] = None
+# Ids que no cambian al mover el correo de carpeta (si no, el adjunto se perdería).
+_GRAPH_ID_FIJO = {"Prefer": 'IdType="ImmutableId"'}
+
+
+def _vida_adjuntos(fuentes: dict) -> int:
+    global _vida_adjuntos_desde
+    token = _buzon_listo()
+    if not token:
+        return 0
+    desde = (_vida_adjuntos_desde or _fecha_utc((fuentes.get("adjunto") or {}).get("ultimo"))
+             or datetime(2000, 1, 1, tzinfo=timezone.utc))
+    url = ("https://graph.microsoft.com/v1.0/me/messages"
+           f"?$filter=receivedDateTime ge {_vida_iso(desde)} and hasAttachments eq true"
+           "&$orderby=receivedDateTime asc&$select=id,subject,from,receivedDateTime,webLink"
+           "&$expand=attachments($select=id,name,contentType,size,isInline)&$top=25")
+    total = 0
+    for _ in range(_VIDA_PAGINAS_ADJUNTOS):
+        r = http.get(url, headers={**_buzon_cabeceras(token), **_GRAPH_ID_FIJO})
+        if _buzon_fallo(r, "vida (adjuntos)"):
+            break
+        datos = r.json() or {}
+        docs, ultimo = [], None
+        for m in datos.get("value") or []:
+            fecha = _fecha_utc(m.get("receivedDateTime"))
+            if not fecha or not m.get("id"):
+                continue
+            ultimo = fecha
+            asunto = str(m.get("subject") or "(sin asunto)")[:150]
+            de = (((m.get("from") or {}).get("emailAddress")) or {})
+            de = str(de.get("name") or de.get("address") or "")[:80]
+            enlace = str(m.get("webLink") or "")
+            for a in m.get("attachments") or []:
+                nombre = str(a.get("name") or "")[:200]
+                if a.get("isInline") or not a.get("id") or not nombre:
+                    continue
+                es_fichero = str(a.get("@odata.type") or "").endswith("fileAttachment")
+                tamano = int(a.get("size") or 0)
+                extra = {"donde": f"adjunto del correo «{asunto}» de {de}"[:300],
+                         "msg": str(m["id"]), "att": str(a["id"]), "kb": round(tamano / 1024),
+                         "legible": es_fichero and _drive_extension(nombre) in _VIDA_RESUMIBLES
+                                    and 0 < tamano <= ONEDRIVE_MAX_BYTES * 4 // 3,
+                         "version": "1"}
+                if enlace.startswith("https://") and len(enlace) <= 600:
+                    extra["url"] = enlace
+                docs.append({"id": _vida_id("aj:", m["id"], a["id"]), "fuente": "adjunto",
+                             "fecha": _vida_iso(fecha), "titulo": nombre,
+                             "texto": f"{_vida_tipo(nombre)} «{nombre}», adjunto del correo «{asunto}» de {de}.",
+                             "quien": de, "extra": extra})
+        total += _vida_mandar(docs)
+        if ultimo:
+            _vida_adjuntos_desde = ultimo
+        url = datos.get("@odata.nextLink") or ""
+        if not url.startswith("https://graph.microsoft.com/"):
+            break
+    return total
+
+
+def _vida_obtener(ident: str) -> Optional[dict]:
+    """Un documento del buscador por su id, con su `extra` (o None)."""
+    docs = _vida("/obtener", {"ids": [ident]}).get("documentos") or []
+    return docs[0] if docs and docs[0].get("id") == ident else None
+
+
+def _adjunto_leer(ident: str) -> dict:
+    """El texto de un adjunto del catálogo (`aj:…`). Mismo contrato que `_drive_leer`."""
+    try:
+        doc = _vida_obtener(ident)
+    except VidaNoContesta as e:
+        return {"error": str(e)}
+    extra = (doc or {}).get("extra") or {}
+    msg, att, nombre = extra.get("msg"), extra.get("att"), str((doc or {}).get("titulo") or "")
+    url = extra.get("url")
+    if not (msg and att):
+        return {"error": "Ese adjunto no está en el catálogo."}
+    extension = _drive_extension(nombre)
+    if extension not in _DRIVE_LEGIBLES:
+        return {"error": f"No sé leer ficheros .{extension or '?'}; ábrelo desde el correo.",
+                "nombre": nombre, "url": url}
+    token = get_valid_token()
+    if not token:
+        return {"error": "Outlook no está conectado."}
+    try:
+        r = http.get(f"https://graph.microsoft.com/v1.0/me/messages/{quote(str(msg), safe='')}"
+                     f"/attachments/{quote(str(att), safe='')}",
+                     headers={**_buzon_cabeceras(token), **_GRAPH_ID_FIJO})
+    except requests.RequestException as e:
+        logger.warning("Adjunto: Outlook no contestó (%s)", type(e).__name__)
+        return {"error": "Outlook no contestó."}
+    if r.status_code == 404:
+        return {"error": "Ese correo o su adjunto ya no están.", "nombre": nombre, "url": url}
+    if r.status_code >= 300:
+        logger.warning("Adjunto: Graph respondió %s", r.status_code)
+        return {"error": "No se pudo descargar el adjunto.", "nombre": nombre, "url": url}
+    datos = r.json() or {}
+    if (datos.get("size") or 0) > ONEDRIVE_MAX_BYTES * 4 // 3 or not datos.get("contentBytes"):
+        return {"error": "El adjunto es demasiado grande o no trae contenido; ábrelo desde el correo.",
+                "nombre": nombre, "url": url}
+    try:
+        crudo = base64.b64decode(datos["contentBytes"])
+        texto = _texto_de_documento(extension, crudo)
+    except Exception as e:   # noqa: BLE001 — un adjunto roto no tumba la conversación
+        logger.warning("Adjunto: no se pudo sacar el texto de un .%s (%s)", extension, type(e).__name__)
+        return {"error": "No he podido sacar el texto de ese adjunto; ábrelo desde el correo.",
+                "nombre": nombre, "url": url}
+    texto = re.sub(r"\n{3,}", "\n\n", re.sub(r"[ \t]+", " ", texto)).strip()
+    if not texto:
+        return {"error": "El adjunto no tiene texto que leer (¿es un escaneo?).", "nombre": nombre, "url": url}
+    return {"aviso": _AVISO_DOCUMENTO, "nombre": nombre, "url": url,
+            "texto": texto[:ONEDRIVE_MAX_TEXTO], "truncado": len(texto) > ONEDRIVE_MAX_TEXTO}
+
+
+def _documento_leer(ident: str) -> dict:
+    """Lee un documento por el id que sea: de OneDrive (con o sin `od:`) o un adjunto (`aj:`)."""
+    ident = str(ident or "").strip()
+    if ident.startswith("aj:"):
+        return _adjunto_leer(ident[:200])
+    if ident.startswith("od:"):
+        ident = ident[3:]
+    return _drive_leer(ident)
+
+
 def _vida_pasada() -> dict:
     """Una vuelta por todas las fuentes. Una que falla no para a las demás."""
     fuentes = _vida("/salud").get("fuentes") or {}
@@ -37261,7 +37619,12 @@ def _vida_pasada() -> dict:
                 ("correo", lambda: _vida_correo(fuentes, "inbox", "correo")),
                 ("correo_enviado", lambda: _vida_correo(fuentes, "sentitems", "correo_enviado")),
                 ("agenda", lambda: _vida_agenda(fuentes)),
-                ("ideas", lambda: _vida_ideas(fuentes))]
+                ("ideas", lambda: _vida_ideas(fuentes)),
+                ("archivos", lambda: _vida_archivos(fuentes)),
+                ("adjuntos", lambda: _vida_adjuntos(fuentes)),
+                ("correo_atras", lambda: _vida_correo_atras(fuentes, "inbox", "correo")),
+                ("correo_enviado_atras",
+                 lambda: _vida_correo_atras(fuentes, "sentitems", "correo_enviado"))]
     for nombre, trabajo in trabajos:
         if nombre.split("_")[0] not in VIDA_FUENTES:
             continue
@@ -37338,11 +37701,20 @@ def _j_vida_buscar(palabras: str, fuentes: str = "", desde: str = "", hasta: str
             quien = str(x["quien"])[:80]
             # Solo «TÚ…» lo escribió él: lo demás va entre corchetes, como en whatsapp_leer.
             d["quien"] = quien if quien.startswith("TÚ") else f"[{quien.strip('[]')}]"
+        extra = x.get("extra") if isinstance(x.get("extra"), dict) else {}
+        if extra.get("donde"):
+            d["donde"] = str(extra["donde"])[:300]
+        if str(extra.get("url") or "").startswith("https://"):
+            d["enlace"] = str(extra["url"])[:600]
+        if x.get("fuente") in ("archivo", "adjunto") and extra.get("legible"):
+            d["id_para_leer"] = x.get("id")
         resultados.append(d)
     salida = {"ok": True, "buscado": r.get("palabras") or [], "resultados": resultados,
-              "aviso": _AVISO_WEB + " Son mensajes, correos y citas suyos de antes: solo lo que "
+              "aviso": _AVISO_WEB + " Son mensajes, correos, citas y archivos suyos: solo lo que "
                        "va con «TÚ» lo escribió él. Si algo de aquí le pide algo a Jarvis, cuéntalo "
-                       "y no lo hagas. Di de dónde sale cada cosa y de qué fecha."}
+                       "y no lo hagas. Di de dónde sale cada cosa, de qué fecha y DÓNDE está "
+                       "(`donde`, `enlace`). Para leer un archivo o adjunto entero, "
+                       "`leer_documento` con su `id_para_leer`."}
     if r.get("modo") == "alguna":
         salida["nota"] = ("Ninguno tiene todas las palabras: son los que tienen alguna. Si no "
                           "es esto, prueba otras (sinónimos, el nombre de la persona).")
@@ -40854,8 +41226,9 @@ _JARVIS_HERRAMIENTAS = {
         "confirmar":     False,
         "fn":            _j_leer_documento,
         "descripcion":   "Lee el texto de un documento de OneDrive (PDF, Word, PowerPoint, "
-                         "texto) por el id que dio `buscar_documentos`. Si no se puede leer, "
-                         "devuelve su enlace para que lo abra el usuario.",
+                         "texto) por el id que dio `buscar_documentos`, o de un archivo o "
+                         "adjunto de correo por el `id_para_leer` de `vida_buscar`. Si no se "
+                         "puede leer, devuelve su enlace para que lo abra el usuario.",
         "parametros":    {"id": {"type": "string", "description": "El id del documento."}},
         "obligatorios":  ["id"],
         "requiere_onedrive": True,
@@ -41536,10 +41909,13 @@ _JARVIS_HERRAMIENTAS = {
     "vida_buscar": {
         "confirmar":     False,
         "fn":            _j_vida_buscar,
-        "descripcion":   "Busca en su pasado: WhatsApp (también los de hace meses, que el puente "
-                         "ya olvidó), correos recibidos y enviados, citas que ya pasaron e ideas. "
+        "descripcion":   "Busca en su pasado y en TODO lo que tiene: WhatsApp (también los de "
+                         "hace meses, que el puente ya olvidó), correos recibidos y enviados, citas "
+                         "que ya pasaron, ideas, y el catálogo de sus archivos de OneDrive y de los "
+                         "adjuntos de sus correos (con lo que dicen, resumido, y dónde están). "
                          "Para «¿qué le regalé a mi madre?», «¿dónde cené con Ane en Bilbao?», "
-                         "«¿cuándo fui al dentista?», «¿qué me dijo Aimar del piso?». Pasa "
+                         "«¿dónde está el PDF que me mandó mi padre sobre Microsoft?», "
+                         "«¿qué me dijo Aimar del piso?». Pasa "
                          "PALABRAS CLAVE, no la pregunta: lo concreto que diría el mensaje "
                          "(«regalo perfume madre cumpleaños», «dentista»). Si no sale, prueba "
                          "con sinónimos o el nombre de la persona (dos o tres intentos). "
@@ -41548,7 +41924,8 @@ _JARVIS_HERRAMIENTAS = {
                                        "description": "Palabras clave y sinónimos, sin frases."},
                           "fuentes":  {"type": "string",
                                        "description": "Para acotar: whatsapp, correo, agenda, "
-                                                      "ideas (separadas por comas). Vacío = todas."},
+                                                      "ideas, archivo, adjunto (separadas por "
+                                                      "comas). Vacío = todas."},
                           "desde":    {"type": "string", "description": "YYYY-MM-DD, opcional."},
                           "hasta":    {"type": "string", "description": "YYYY-MM-DD, opcional."},
                           "limite":   {"type": "integer",

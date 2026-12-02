@@ -81,6 +81,9 @@ def cliente(timeout: float | None = None):
 NUCLEO = (
     "agenda", "clima", "buscar_en_internet", "casa_leer",
     "casa_ordenar", "guardar_idea", "whatsapp_chats", "estado_pc",
+    # El catálogo (2026-12-02): «¿dónde está…?» es justo lo que Jacobo tiene que encontrar
+    # a la primera, sin pasar por buscar_herramientas.
+    "vida_buscar",
 )
 
 

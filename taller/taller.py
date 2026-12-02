@@ -178,10 +178,21 @@ class Commits:
 
 
 # ── 2. Documentos ─────────────────────────────────────────────────────────────
-def _backend(ruta: str):
-    peticion = urllib.request.Request(BACKEND + ruta, headers={"Authorization": f"Bearer {TALLER_TOKEN}"})
+def _backend(ruta: str, cuerpo: dict | None = None):
+    cabeceras = {"Authorization": f"Bearer {TALLER_TOKEN}"}
+    datos = None
+    if cuerpo is not None:
+        datos = json.dumps(cuerpo, ensure_ascii=False).encode("utf-8")
+        cabeceras["Content-Type"] = "application/json"
+    peticion = urllib.request.Request(BACKEND + ruta, data=datos, headers=cabeceras)
     with urllib.request.urlopen(peticion, timeout=120) as r:
         return json.loads(r.read().decode("utf-8"))
+
+
+def _es_del_catalogo(ident: str) -> bool:
+    """Los ids del catálogo (archivos `od:` y adjuntos `aj:`): su resumen vuelve al backend,
+    que lo pega al documento en el buscador de jacobo."""
+    return str(ident or "").startswith(("od:", "aj:"))
 
 
 RESUMIR = (
@@ -202,7 +213,9 @@ class Documentos:
     def hay_trabajo(self) -> bool:
         if not (BACKEND and TALLER_TOKEN):
             return False
-        if time.time() - self.pedida > 3600:
+        # Con el catálogo hay cientos pendientes: en cuanto se acaba la lista, otra (cada
+        # 5 min como mucho); sin trabajo, cada hora.
+        if time.time() - self.pedida > (300 if not self.lista else 3600):
             self.pedida = time.time()
             try:
                 self.lista = _backend("/taller/documentos").get("documentos", [])
@@ -222,6 +235,10 @@ class Documentos:
         except OSError as e:
             log.warning("documento %s: %s", doc.get("nombre"), e)
             self.e.d["documentos"][doc["id"]] = doc.get("modificado")
+            # Un 404 es «no se puede leer» (escaneo, contraseña, ya no está): se apunta en el
+            # catálogo para que no vuelva a salir. Un fallo de red no: se reintentará.
+            if getattr(e, "code", None) == 404:
+                self._al_catalogo(doc, "", [])
             return
         texto = (leido.get("texto") or "").strip()
         if texto:
@@ -239,8 +256,21 @@ class Documentos:
                 "fecha": datetime.now().isoformat(timespec="seconds")}, ensure_ascii=False, indent=1), encoding="utf-8")
             self.e.contar("documentos", tokens=m["leidos"] + m["escritos"])
             log.info("documento resumido: %s (%s s)", doc["nombre"], m["segundos"])
+            self._al_catalogo(doc, resumen.strip(), [t.strip() for t in temas.split(",") if t.strip()])
+        else:
+            self._al_catalogo(doc, "", [])
         self.e.d["documentos"][doc["id"]] = doc.get("modificado")
         self.e.guardar()
+
+    @staticmethod
+    def _al_catalogo(doc: dict, resumen: str, temas: list):
+        if not _es_del_catalogo(doc.get("id")) or not doc.get("modificado"):
+            return
+        try:
+            _backend("/taller/resumen", {"id": doc["id"], "version": doc["modificado"],
+                                         "resumen": resumen[:6000], "temas": temas[:20]})
+        except OSError as e:
+            log.warning("resumen al catálogo (%s): %s", doc.get("nombre"), e)
 
 
 # ── 3. Tests ──────────────────────────────────────────────────────────────────
