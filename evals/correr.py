@@ -155,6 +155,65 @@ def _pedir(main, cliente, modelo, sistema, esquema, peticion, reintentos=4):
             "segundos": 0, "tokens_entrada": None, "tokens_salida": None}
 
 
+def _pedir_jacobo(main, jacobo, cliente, modelo, sistema, esquema, esquema_entero,
+                  peticion, rondas=4):
+    """Lo mismo que `_pedir`, pero para el Qwen de jacobo (`--motor jacobo`).
+
+    Qwen solo ve un núcleo de herramientas más `buscar_herramientas` y
+    `usar_herramienta`, así que su primera vuelta suele ser BUSCAR. Lo que se mide es la
+    primera herramienta de verdad que pide: se le contestan las búsquedas igual que en
+    `_jarvis_turno_bruto` y `usar_herramienta` se desenvuelve. Un nombre inventado cuenta
+    como lo que es, un fallo. Va por la ranura de fondo (no la 0): la tirada no puede
+    borrarle la caché al chat.
+    """
+    mensajes = [
+        {"role": "system", "content": sistema},
+        {"role": "user",   "content": jacobo.con_hora(peticion, main._jarvis_ahora())},
+    ]
+    parametros = jacobo.parametros(main.JACOBO_MAX_TOKENS, jacobo.JACOBO_RANURA_FONDO)
+    t0, buscadas = time.monotonic(), []
+    try:
+        for _ in range(rondas):
+            eleccion = cliente.chat.completions.create(
+                model=modelo, messages=mensajes, tools=esquema, **parametros).choices[0]
+            llamadas = eleccion.message.tool_calls or []
+            if not llamadas:
+                return {"pedidas": [], "texto": (eleccion.message.content or "").strip(),
+                        "segundos": round(time.monotonic() - t0, 2), "buscadas": buscadas,
+                        "tokens_entrada": None, "tokens_salida": None}
+            reales = []
+            for c in llamadas:
+                try:
+                    argumentos = json.loads(c.function.arguments or "{}")
+                except json.JSONDecodeError:
+                    argumentos = {}
+                if c.function.name != jacobo.META_BUSCAR:
+                    reales.append(jacobo.desenvolver(c.function.name, argumentos)[0])
+            if reales:
+                return {"pedidas": reales, "texto": "", "buscadas": buscadas,
+                        "segundos": round(time.monotonic() - t0, 2),
+                        "tokens_entrada": None, "tokens_salida": None}
+            mensajes.append({"role": "assistant", "content": eleccion.message.content or "",
+                             "tool_calls": [{"id": c.id, "type": "function",
+                                             "function": {"name": c.function.name,
+                                                          "arguments": c.function.arguments}}
+                                            for c in llamadas]})
+            for c in llamadas:
+                try:
+                    consulta = str(json.loads(c.function.arguments or "{}").get("consulta", ""))
+                except (json.JSONDecodeError, AttributeError):
+                    consulta = ""
+                buscadas.append(consulta)
+                mensajes.append({"role": "tool", "tool_call_id": c.id, "content": json.dumps(
+                    jacobo.buscar(esquema_entero, consulta, 8), ensure_ascii=False)[:6000]})
+        return {"pedidas": [], "texto": "(solo buscó)", "buscadas": buscadas,
+                "segundos": round(time.monotonic() - t0, 2),
+                "tokens_entrada": None, "tokens_salida": None}
+    except Exception as e:                               # noqa: BLE001
+        return {"error": f"{type(e).__name__}: {e}", "pedidas": [], "texto": "",
+                "segundos": 0, "tokens_entrada": None, "tokens_salida": None}
+
+
 def _juzgar(caso, pedidas):
     """Acierto/fallo de un caso, y por qué.
 
@@ -173,14 +232,15 @@ def _juzgar(caso, pedidas):
     return False, ("no pidió ninguna herramienta" if not pedidas else "")
 
 
-def _correr_modelo(main, cliente, modelo, casos, sistema, esquema, hilos):
+def _correr_modelo(main, cliente, modelo, casos, sistema, esquema, hilos, pedir=None):
     """Todos los casos contra un modelo. En paralelo: son llamadas independientes y en
     serie una tirada de 60 casos se va a varios minutos."""
     resultados = [None] * len(casos)
 
     def _uno(i):
         caso = casos[i]
-        r    = _pedir(main, cliente, modelo, sistema, esquema, caso["peticion"])
+        r    = (pedir or (lambda pet: _pedir(main, cliente, modelo, sistema, esquema, pet)))(
+            caso["peticion"])
         fallo_api  = r.get("error") or ""
         ok, motivo = (False, "") if fallo_api else _juzgar(caso, r["pedidas"])
         resultados[i] = {
@@ -199,6 +259,7 @@ def _correr_modelo(main, cliente, modelo, casos, sistema, esquema, hilos):
             "segundos": r["segundos"],
             "tokens_entrada": r["tokens_entrada"],
             "tokens_salida":  r["tokens_salida"],
+            "buscadas": r.get("buscadas", []),
         }
         marca = "  ok  " if ok else ("  sin medir" if fallo_api else "  FALLO ")
         print(marca, caso["id"], flush=True)
@@ -277,6 +338,9 @@ def main_cli(argv=None) -> int:
     # tirada se come el límite de tokens por minuto de la cuenta a los pocos segundos,
     # y lo que devuelve entonces son 429, no medidas.
     p.add_argument("--hilos", type=int, default=3)
+    # El Qwen de casa en vez de OpenAI: núcleo + buscar/usar, como en el chat de Jacobo.
+    # Gratis, así que se puede correr cada noche (ver docs/EVALS.md).
+    p.add_argument("--motor", choices=["openai", "jacobo"], default="openai")
     args = p.parse_args(argv)
 
     # La consola de Windows no es UTF-8 por defecto y aquí todo va con acentos: sin esto
@@ -295,7 +359,13 @@ def main_cli(argv=None) -> int:
     import main as backend_main                          # noqa: E402  (tras el entorno)
     _aislar_de_la_red(backend_main)
 
-    if not backend_main.OPENAI_API_KEY:
+    con_jacobo = args.motor == "jacobo"
+    if con_jacobo:
+        import jacobo                                    # noqa: E402  (tras el entorno)
+        if not jacobo.configurado():
+            print("Faltan JACOBO_URL y JACOBO_CLAVE.", file=sys.stderr)
+            return 2
+    elif not backend_main.OPENAI_API_KEY:
         print("Falta OPENAI_API_KEY: estas evals llaman a la API real.", file=sys.stderr)
         return 2
 
@@ -308,16 +378,23 @@ def main_cli(argv=None) -> int:
         return 2
     umbral = args.umbral if args.umbral is not None else float(datos.get("umbral", 0.85))
 
-    modelos = args.modelos or list(dict.fromkeys(
-        [backend_main.JARVIS_MODEL, backend_main.JARVIS_MODEL_ACCION]))
-
     sistema = backend_main._jarvis_sistema()
     esquema = backend_main._jarvis_esquema()
-    cliente = backend_main.get_openai_client()
+    if con_jacobo:
+        # Una sola ranura para la tirada: en paralelo solo esperarían turno.
+        modelos, args.hilos = [jacobo.JACOBO_MODELO], 1
+        sistema += backend_main.JACOBO_NOTA_SISTEMA
+        esquema_entero, esquema = esquema, jacobo.esquema_nucleo(esquema)
+        cliente = jacobo.cliente()
+    else:
+        modelos = args.modelos or list(dict.fromkeys(
+            [backend_main.JARVIS_MODEL, backend_main.JARVIS_MODEL_ACCION]))
+        esquema_entero = esquema
+        cliente = backend_main.get_openai_client()
 
     # Una herramienta que ningún caso cubre no está medida, y el catálogo crece más
     # deprisa que los casos. Se avisa, no se falla: el aviso es para quien la añadió.
-    anunciadas = {h["function"]["name"] for h in esquema}
+    anunciadas = {h["function"]["name"] for h in esquema_entero}
     cubiertas  = {n for c in datos["casos"]
                   for n in (c.get("espera", []) + c.get("espera_todas", []))}
     sin_caso   = sorted(anunciadas - cubiertas)
@@ -332,6 +409,7 @@ def main_cli(argv=None) -> int:
         "fecha":   datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "casos":   len(casos),
         "herramientas_en_esquema": len(esquema),
+        "motor":   args.motor,
         "herramientas_sin_caso":   sin_caso,
         "umbral":  umbral,
         "modelos": {},
@@ -339,8 +417,13 @@ def main_cli(argv=None) -> int:
     salidas, suspensos = [], []
     for modelo in modelos:
         print(f"— {modelo} —", flush=True)
+        pedir = None
+        if con_jacobo:
+            def pedir(peticion, modelo=modelo):
+                return _pedir_jacobo(backend_main, jacobo, cliente, modelo, sistema,
+                                     esquema, esquema_entero, peticion)
         resultados = _correr_modelo(backend_main, cliente, modelo, casos,
-                                    sistema, esquema, args.hilos)
+                                    sistema, esquema, args.hilos, pedir)
         medidos  = _medidos(resultados)
         aciertos = sum(1 for r in medidos if r["acierto"])
         ratio    = _ratio(resultados)
