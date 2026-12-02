@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, fireEvent, waitFor, cleanup } from "@testing-library/react";
 import JacoboChat from "../../src/components/jacobo/JacoboChat";
+import { ventanaHistorial } from "../../src/components/jacobo/ventanaHistorial";
 
 beforeEach(() => {
   localStorage.clear();
@@ -185,5 +186,34 @@ describe("JacoboChat", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Cerrar Jacobo" }));
     expect(onSalir).toHaveBeenCalled();
+  });
+});
+
+describe("ventanaHistorial", () => {
+  const conversacion = (n) =>
+    Array.from({ length: n }, (_, i) => ({ rol: i % 2 ? "assistant" : "user", texto: `m${i}` }));
+
+  it("manda el texto tal como se envió (con la hora) si lo hay", () => {
+    const h = ventanaHistorial([{ rol: "user", texto: "hola", enviado: "[Ahora…]\nhola" },
+                                { rol: "aviso", texto: "x" }]);
+    expect(h).toEqual([{ rol: "user", texto: "[Ahora…]\nhola" }]);
+  });
+
+  it("nunca pasa de 10 y el principio no se mueve en cada turno", () => {
+    const inicios = [];
+    for (let n = 2; n <= 40; n += 2) {
+      const h = ventanaHistorial(conversacion(n));
+      expect(h.length).toBeLessThanOrEqual(10);
+      inicios.push(h[0].texto);
+    }
+    // 20 turnos: el inicio cambia como mucho una vez cada 3 turnos.
+    const cambios = inicios.filter((t, i) => i > 0 && t !== inicios[i - 1]).length;
+    expect(cambios).toBeLessThanOrEqual(7);
+  });
+
+  it("el turno siguiente contiene al anterior mientras no salta el corte", () => {
+    const a = ventanaHistorial(conversacion(12));
+    const b = ventanaHistorial(conversacion(14));
+    expect(b.slice(0, a.length)).toEqual(a);
   });
 });

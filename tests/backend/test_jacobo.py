@@ -370,3 +370,13 @@ def test_cliente_fondo_usage_none(monkeypatch):
     r = cf.chat.completions.create(**kw)
     assert cf.ultimo_motor == "jacobo"
     assert r.usage is None
+
+
+def test_con_hora_y_sin_hora_van_y_vuelven():
+    ahora = "Ahora son las 15:00 del 2026-12-02 (miércoles), zona horaria Europe/Madrid."
+    enviado = jacobo.con_hora("hola\n[otra línea]", ahora)
+    assert enviado == f"[{ahora}]\nhola\n[otra línea]"
+    assert jacobo.sin_hora(enviado) == "hola\n[otra línea]"
+    assert jacobo.sin_hora("[nota] sin hora") == "[nota] sin hora"
+    assert jacobo.sin_hora(None) == ""
+

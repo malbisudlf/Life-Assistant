@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from "react";
 import { API, apiFetch, jsonHeaders, authHeaders } from "../../lib/api";
+import { ventanaHistorial } from "./ventanaHistorial";
 
 const CLAVE = "la_jacobo_chat";
 
@@ -76,10 +77,7 @@ export default function JacoboChat({ onSalir }) {
     if (!limpio || pensando) return;
 
     const nuevo = { rol: "user", texto: limpio };
-    const historial = mensajes
-      .filter(m => m.rol === "user" || m.rol === "assistant")
-      .slice(-10)
-      .map(m => ({ rol: m.rol, texto: m.texto.slice(0, 2000) }));
+    const historial = ventanaHistorial(mensajes);
 
     setMensajes(prev => [...prev, nuevo]);
     setTexto("");
@@ -96,7 +94,12 @@ export default function JacoboChat({ onSalir }) {
         setMensajes(prev => {
           const nuevos = [{ rol: "assistant", texto: json.respuesta || "(sin respuesta)", herramientas: json.herramientas || [] }];
           if (json.motor_aviso) nuevos.push({ rol: "aviso", texto: json.motor_aviso });
-          return [...prev, ...nuevos];
+          // El texto tal como llegó al modelo (con la hora delante): es el que tiene que
+          // volver en el historial para que jacobo reaproveche lo ya leído.
+          const antes = json.mensaje_enviado
+            ? prev.map(m => (m === nuevo ? { ...m, enviado: json.mensaje_enviado } : m))
+            : prev;
+          return [...antes, ...nuevos];
         });
         setPendiente(json.pendiente || null);
       } else {

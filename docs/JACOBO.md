@@ -29,11 +29,24 @@ Qwen ve ~8 herramientas (`jacobo.NUCLEO`) más `buscar_herramientas` y `usar_her
 
 ## La caché y las ranuras
 
-llama.cpp guarda la caché del prompt por ranura:
+llama.cpp guarda la caché del prompt por ranura, y jacobo tiene solo dos (con MTP no
+caben más: ver abajo):
 
-- El chat usa siempre `JACOBO_RANURA_CHAT` (0)
-- El fondo usa `JACOBO_RANURA_FONDO` (3)
-- La cuadrilla de programación usa la 1-3
+- El chat usa siempre `JACOBO_RANURA_CHAT` (0), y **nadie más la toca**.
+- Todo lo demás va fijado a la 1: el fondo (`JACOBO_RANURA_FONDO`), la cartelera, opencode
+  y la cuadrilla de programación.
+
+Por qué importa: con este modelo (híbrido, con estado recurrente) la caché no se puede
+recortar a un punto cualquiera, solo volver a uno de los pocos puntos guardados. Si otra
+petición entra en la ranura del chat, la borra, y el mensaje siguiente relee el prompt
+entero (~3.500 tokens, ~16 s) y además espera su turno. Medido el 2026-12-02: con la
+cartelera usando la ranura 0, un mensaje tardó 202 s. Con la ranura para él solo, el
+segundo turno relee unas decenas de tokens. Ni mover la hora al final ni `--cache-ram`
+cambian esto: lo único que funciona es no compartir la ranura.
+
+El servidor va con MTP (decodificación especulativa) y 2 ranuras: 31-37 t/s con una
+petición sola y ~42 en total con dos, frente a 28 y ~30 sin MTP con 4 ranuras. Con 4
+ranuras el MTP no tiene memoria para sus puntos de guardado y va más lento que sin él.
 
 El modo pensar va apagado (`enable_thinking: false`).
 
@@ -69,7 +82,7 @@ Contesta OpenAI y la respuesta lo dice (`motor_aviso`).
 | `JACOBO_CLAVE` | La clave de ese servidor |
 | `JACOBO_MODELO` | El modelo que sirve (qwen3.8-27b) |
 | `JACOBO_RANURA_CHAT` | Ranura de llama.cpp reservada al chat (0) |
-| `JACOBO_RANURA_FONDO` | Ranura para las tareas de fondo (3) |
+| `JACOBO_RANURA_FONDO` | Ranura para las tareas de fondo (1, la de todo lo que no es el chat) |
 | `JACOBO_FONDO` | 1 = las tareas de fondo prueban jacobo antes que OpenAI |
 | `JACOBO_TIMEOUT` | Segundos de espera del chat (300) |
 | `JACOBO_TIMEOUT_FONDO` | Segundos de espera de las tareas de fondo (180) |
