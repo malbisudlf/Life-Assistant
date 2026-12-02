@@ -187,3 +187,47 @@ def test_herramienta_registrada():
     """La herramienta resumenes_buscar está registrada en _JARVIS_HERRAMIENTAS."""
     assert "resumenes_buscar" in main._JARVIS_HERRAMIENTAS
     assert main._JARVIS_HERRAMIENTAS["resumenes_buscar"]["fn"] is main._j_resumenes_buscar
+
+
+# ─── POST /taller/revision: lo grave de un commit, a la zona dev sin aviso ───
+
+_REVISION = {"repo": "malbisudlf/Life-Assistant", "sha": "af268c4b925a",
+             "titulo": "jarvis: la voz en directo",
+             "hallazgos": [{"fichero": "backend/main.py", "linea": 41913,
+                            "problema": "Inserta en una posición que puede no ser la buena.",
+                            "por_que": "Si cambia el orden de los argumentos."}]}
+
+
+def test_revision_exige_token(client, monkeypatch, mock_requests):
+    monkeypatch.setattr(main, "TALLER_TOKEN", "tok")
+    r = client.post("/taller/revision", json=_REVISION, headers=_cabecera("otro"))
+    assert r.status_code == 401
+    assert mock_requests.called("POST", "/rest/v1/ideas_dev") == []
+
+
+def test_revision_crea_una_idea_del_area_taller(client, monkeypatch, mock_requests):
+    monkeypatch.setattr(main, "TALLER_TOKEN", "tok")
+    mock_requests.add("GET", "/rest/v1/ideas_dev", FakeResponse([]))
+    mock_requests.add("POST", "/rest/v1/ideas_dev", FakeResponse([], 201))
+    r = client.post("/taller/revision", json=_REVISION, headers=_cabecera("tok"))
+    assert r.status_code == 200 and r.json() == {"ok": True}
+    (_, _, kwargs), = mock_requests.called("POST", "/rest/v1/ideas_dev")
+    fila = kwargs["json"][0]
+    assert fila["area"] == "taller" and fila["estado"] == "pendiente"
+    assert "jarvis: la voz en directo" in fila["titulo"]
+    assert "SIN VERIFICAR" in fila["porque"] and "backend/main.py:41913" in fila["porque"]
+    assert fila["por_donde"].startswith("malbisudlf/Life-Assistant@af268c4")
+
+
+def test_revision_repetida_no_duplica(client, monkeypatch, mock_requests):
+    monkeypatch.setattr(main, "TALLER_TOKEN", "tok")
+    mock_requests.add("GET", "/rest/v1/ideas_dev", FakeResponse([{"id": "x"}]))
+    r = client.post("/taller/revision", json=_REVISION, headers=_cabecera("tok"))
+    assert r.json() == {"ok": True, "repetida": True}
+    assert mock_requests.called("POST", "/rest/v1/ideas_dev") == []
+
+
+def test_revision_sin_hallazgos_o_sha_raro_es_422(client, monkeypatch, mock_requests):
+    monkeypatch.setattr(main, "TALLER_TOKEN", "tok")
+    for malo in ({**_REVISION, "hallazgos": []}, {**_REVISION, "sha": "../x"}):
+        assert client.post("/taller/revision", json=malo, headers=_cabecera("tok")).status_code == 422

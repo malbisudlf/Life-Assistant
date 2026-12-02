@@ -196,23 +196,10 @@ def leer_revision(texto: str) -> dict:
     return {"resumen": resumen, "hallazgos": hallazgos}
 
 
-def aviso_telegram(repo: str, sha: str, titulo: str, revision: dict) -> str | None:
-    """Genera un aviso corto para Telegram si hay hallazgos de gravedad alta."""
-    altas = [h for h in revision.get("hallazgos", []) if h.get("gravedad") == "alta"]
-    if not altas:
-        return None
-
-    lineas = [f"Revisión de Qwen: posible fallo en {repo} ({sha[:7]})"]
-    lineas.append(f"«{titulo}»")
-
-    for h in altas[:5]:
-        fichero = h.get("fichero", "")
-        linea = h.get("linea")
-        problema = h.get("problema", "")
-        if linea is not None:
-            lineas.append(f"• {fichero}:{linea} — {problema}")
-        else:
-            lineas.append(f"• {fichero} — {problema}")
-
-    lineas.append("(Revisión automática: puede equivocarse.)")
-    return "\n".join(lineas)
+def graves(revision: dict, maximo: int = 5) -> list[dict]:
+    """Los hallazgos de gravedad alta, como los pide `POST /taller/revision` del backend
+    (la zona dev): antes iban a Telegram, uno por commit, y saturaban."""
+    return [{"fichero": str(h.get("fichero") or "")[:300], "linea": h.get("linea"),
+             "problema": str(h.get("problema") or "")[:600], "por_que": str(h.get("por_que") or "")[:1200]}
+            for h in revision.get("hallazgos", [])
+            if h.get("gravedad") == "alta" and str(h.get("problema") or "").strip()][:maximo]

@@ -3,8 +3,9 @@
 Un bucle que corre en caja (contenedor `taller`, ver README.md) y mantiene ocupada la
 ranura 1 de jacobo con trabajo útil, en este orden de prioridad:
 
-1. **Commits**: revisa cada commit nuevo de los repositorios de `TALLER_REPOS` y avisa por
-   Telegram si ve un fallo grave (`revision.py`).
+1. **Commits**: revisa cada commit nuevo de los repositorios de `TALLER_REPOS` y, si ve un
+   fallo grave en uno reciente, lo apunta en la zona dev del dashboard (Ideas, área
+   «taller»), sin aviso al móvil (`revision.py`, `POST /taller/revision`).
 2. **Documentos**: resume los documentos recientes de OneDrive (los pide al backend) para
    que Jacobo pueda buscar en ellos (`resumenes_buscar`).
 3. **Tests**: escribe tests para funciones que no tienen, los pasa y, si van, los deja en
@@ -13,7 +14,8 @@ ranura 1 de jacobo con trabajo útil, en este orden de prioridad:
    (`evals/correr.py --motor jacobo`) y propone el mejor (`variantes.py`).
 
 Cede el paso: antes de cada petición espera a que el chat de Jacobo esté libre
-(`qwen.esperar_turno`). Con jacobo apagado, duerme. Cada noche manda un resumen del día.
+(`qwen.esperar_turno`). Con jacobo apagado, duerme. Cada noche manda un resumen del día, en
+silencio (Telegram sin sonido), como todo lo que manda.
 Nada de lo que hace llega a producción solo: avisa, propone o deja ramas locales.
 """
 from __future__ import annotations
@@ -26,6 +28,7 @@ import subprocess
 import sys
 import time
 import traceback
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime
@@ -50,6 +53,9 @@ TELEGRAM_CHAT = os.environ.get("TELEGRAM_CHAT_ID", "")
 HORA_RESUMEN = os.environ.get("TALLER_RESUMEN", "21:30")
 COMMITS_ATRAS = int(os.environ.get("TALLER_COMMITS_ATRAS", "30"))
 SONDEO_S = int(os.environ.get("TALLER_SONDEO_S", "600"))
+# Solo los commits de los últimos días van a la zona dev: el atraso (los 30 últimos al
+# arrancar) se revisa igual y queda en revisiones/, pero no llena la lista de golpe.
+HALLAZGOS_DIAS = float(os.environ.get("TALLER_HALLAZGOS_DIAS", "3"))
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                     handlers=[logging.StreamHandler(sys.stdout)])
@@ -68,7 +74,7 @@ class Estado:
             self.d = {}
         for clave, vacio in (("revisados", {}), ("pendientes", {}), ("probadas", []),
                              ("documentos", {}), ("variantes", {}), ("dia", {}),
-                             ("avisado_mejora", "")):
+                             ("avisado_mejora", ""), ("por_subir", [])):
             self.d.setdefault(clave, vacio)
 
     def guardar(self):
@@ -88,10 +94,13 @@ class Estado:
 
 
 def telegram(texto: str) -> None:
+    """Siempre en silencio (`disable_notification`): el 2026-12-02 un aviso por commit le
+    saturaba a Mikel. Lo del taller se mira cuando se quiere, no suena."""
     if not (TELEGRAM_TOKEN and TELEGRAM_CHAT):
         log.info("Telegram sin configurar: %s", texto[:200])
         return
-    datos = urllib.parse.urlencode({"chat_id": TELEGRAM_CHAT, "text": texto[:4000]}).encode()
+    datos = urllib.parse.urlencode({"chat_id": TELEGRAM_CHAT, "text": texto[:4000],
+                                    "disable_notification": "true"}).encode()
     try:
         urllib.request.urlopen(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage", datos, timeout=15)
     except OSError as e:
@@ -167,14 +176,48 @@ class Commits:
         carpeta = DATOS / "revisiones" / repo.replace("/", "_")
         carpeta.mkdir(parents=True, exist_ok=True)
         (carpeta / f"{sha[:12]}.json").write_text(json.dumps(rev, ensure_ascii=False, indent=1), encoding="utf-8")
-        aviso = revision.aviso_telegram(repo, sha, titulo, rev)
-        if aviso:
-            telegram(aviso)
+        graves = revision.graves(rev)
+        if graves and reciente(info.get("commit", {}).get("author", {}).get("date"), HALLAZGOS_DIAS):
+            self.e.d["por_subir"].append({"repo": repo, "sha": sha, "titulo": titulo, "hallazgos": graves})
+            self.e.contar("graves")
         self.e.d["pendientes"][repo].pop(0)
         self.e.d["revisados"].setdefault(repo, []).append(sha)
         self.e.d["revisados"][repo] = self.e.d["revisados"][repo][-500:]
         self.e.contar("commits", tokens=m["leidos"] + m["escritos"])
         log.info("commit %s %s: %d hallazgos (%s s)", repo, sha[:7], len(rev["hallazgos"]), m["segundos"])
+
+
+def reciente(fecha_iso: str | None, dias: float, ahora: datetime | None = None) -> bool:
+    """Si el commit es de los últimos `dias` días. Sin fecha legible, no (atraso)."""
+    try:
+        fecha = datetime.fromisoformat(str(fecha_iso).replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    ahora = ahora or datetime.now(fecha.tzinfo)
+    return (ahora - fecha).total_seconds() <= dias * 86400
+
+
+def subir_hallazgos(estado: Estado, enviar=None) -> int:
+    """Lleva a la zona dev lo grave pendiente. Si el backend no lo acepta todavía (sin
+    desplegar, caído, sin token), se queda en la cola y se reintenta en la vuelta
+    siguiente; si lo rechaza por mal formado (otro 4xx), se tira. Devuelve cuántos subió."""
+    enviar = enviar or (lambda c: _backend("/taller/revision", c))
+    subidos = 0
+    while estado.d["por_subir"]:
+        cuerpo = estado.d["por_subir"][0]
+        try:
+            enviar(cuerpo)
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 404) or e.code >= 500:
+                break
+            log.warning("la zona dev rechaza %s (%s): lo tiro", str(cuerpo.get("sha", ""))[:7], e.code)
+        except OSError:
+            break
+        else:
+            subidos += 1
+        estado.d["por_subir"].pop(0)
+        estado.guardar()
+    return subidos
 
 
 # ── 2. Documentos ─────────────────────────────────────────────────────────────
@@ -448,7 +491,9 @@ def resumen_del_dia(estado: Estado) -> None:
     d = estado.d["dia"].get(hoy, {})
     mejor = max(estado.d["variantes"].items(), key=lambda kv: kv[1].get("porcentaje", 0), default=(None, {}))
     telegram("Taller de Qwen, hoy:\n"
-             f"• {d.get('commits', 0)} commits revisados\n"
+             f"• {d.get('commits', 0)} commits revisados"
+             + (f", {d['graves']} con algo grave (en la zona dev: Ideas, área «taller»)" if d.get("graves") else "")
+             + "\n"
              f"• {d.get('documentos', 0)} documentos resumidos\n"
              f"• {d.get('tests', 0)} funciones con tests nuevos ({d.get('tests_fallidos', 0)} sin éxito)\n"
              f"• {d.get('examenes', 0)} exámenes de núcleos"
@@ -467,6 +512,8 @@ def main() -> int:
     while True:
         try:
             resumen_del_dia(estado)
+            if BACKEND and TALLER_TOKEN:
+                subir_hallazgos(estado)
             qwen.ranuras()                       # ¿jacobo despierto?
             hecho = False
             for t in trabajos:

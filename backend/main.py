@@ -3346,6 +3346,52 @@ def taller_documento(id: str = Query(max_length=200), _: None = Depends(verify_t
             "truncado": leido.get("truncado", False)}
 
 
+class TallerHallazgo(BaseModel):
+    fichero:  str           = Field(default="", max_length=300)
+    linea:    Optional[int] = Field(default=None, ge=0)
+    problema: str           = Field(min_length=1, max_length=600)
+    por_que:  str           = Field(default="", max_length=1200)
+
+
+class TallerRevision(BaseModel):
+    repo:      str                  = Field(min_length=1, max_length=120)
+    sha:       str                  = Field(pattern=r"^[0-9a-f]{7,40}$")
+    titulo:    str                  = Field(default="", max_length=200)
+    hallazgos: list[TallerHallazgo] = Field(min_length=1, max_length=5)
+
+
+@app.post("/taller/revision")
+def taller_revision(cuerpo: TallerRevision, _: None = Depends(verify_taller)):
+    """Lo grave que vio Qwen en un commit, a la lista de la zona dev (área «taller»): una
+    idea por commit y sin aviso al móvil. Antes iba cada una a Telegram, y el 2026-12-02,
+    repasando el atraso de commits viejos, mandó 9 en 35 minutos, falsos los 11 que se
+    comprobaron. Aquí se miran cuando se quiera. Repetir el mismo commit no la duplica."""
+    donde = f"{cuerpo.repo}@{cuerpo.sha[:7]}"
+    r = http.get(f"{IDEAS_DEV_URL}?por_donde=like.{quote(donde, safe='')}*&select=id",
+                 headers=supabase_headers())
+    if r.status_code >= 300:
+        raise _supabase_error(r)
+    if r.json():
+        return {"ok": True, "repetida": True}
+    lineas = []
+    for h in cuerpo.hallazgos:
+        sitio = f"{h.fichero}:{h.linea}" if h.linea is not None else h.fichero
+        lineas.append(f"• {sitio}: {' '.join(h.problema.split())}"
+                      + (f" {' '.join(h.por_que.split())}" if h.por_que.strip() else ""))
+    fila = {
+        "titulo":    f"Qwen ve un posible fallo en «{' '.join(cuerpo.titulo.split())[:120] or donde}»",
+        "porque":    ("Revisión automática del taller, SIN VERIFICAR (suele equivocarse):\n"
+                      + "\n".join(lineas))[:2000],
+        "por_donde": f"{donde} " + ", ".join(sorted({h.fichero for h in cuerpo.hallazgos if h.fichero}))[:1900],
+        "area":      "taller",
+        "estado":    "pendiente",
+    }
+    r = http.post(IDEAS_DEV_URL, headers={**supabase_headers(), "Prefer": "return=minimal"}, json=[fila])
+    if r.status_code >= 300:
+        raise _supabase_error(r)
+    return {"ok": True}
+
+
 def _taller_resumenes() -> list:
     if not TALLER_RESUMENES_DIR:
         return []

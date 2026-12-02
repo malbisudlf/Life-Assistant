@@ -6,7 +6,7 @@ from revision import (
     recortar_diff,
     mensajes_revision,
     leer_revision,
-    aviso_telegram,
+    graves,
 )
 
 
@@ -181,63 +181,25 @@ def test_leer_revision_sin_json():
     assert resultado["error"] == "respuesta no válida"
 
 
-# ─── aviso_telegram ───────────────────────────────────────────────────────────
+# ─── graves ───────────────────────────────────────────────────────────────────
 
-def test_aviso_telegram_con_altas():
-    revision = {
-        "resumen": "X",
-        "hallazgos": [
-            {"gravedad": "alta", "fichero": "a.py", "linea": 10, "problema": "Fallo 1", "por_que": "Por"},
-            {"gravedad": "media", "fichero": "b.py", "linea": 20, "problema": "Fallo 2", "por_que": "Por"},
-        ],
-    }
-    aviso = aviso_telegram("mi/repo", "abcdef123", "Título commit", revision)
-    assert aviso is not None
-    assert "Revisión de Qwen: posible fallo en mi/repo (abcdef1)" in aviso
-    assert "«Título commit»" in aviso
-    assert "• a.py:10 — Fallo 1" in aviso
-    assert "b.py" not in aviso  # solo altas
-    assert "(Revisión automática: puede equivocarse.)" in aviso
+def test_graves_solo_las_altas():
+    revision = {"hallazgos": [
+        {"gravedad": "alta", "fichero": "a.py", "linea": 10, "problema": "Fallo 1", "por_que": "Por"},
+        {"gravedad": "media", "fichero": "b.py", "linea": 20, "problema": "Fallo 2", "por_que": "Por"},
+    ]}
+    assert graves(revision) == [{"fichero": "a.py", "linea": 10, "problema": "Fallo 1", "por_que": "Por"}]
 
 
-def test_aviso_telegram_sin_altas():
-    revision = {
-        "resumen": "X",
-        "hallazgos": [
-            {"gravedad": "media", "fichero": "a.py", "linea": 10, "problema": "Fallo", "por_que": "Por"},
-        ],
-    }
-    aviso = aviso_telegram("mi/repo", "abcdef123", "Título", revision)
-    assert aviso is None
+def test_graves_sin_altas_o_vacia():
+    assert graves({"hallazgos": [{"gravedad": "media", "problema": "x"}]}) == []
+    assert graves({"hallazgos": []}) == []
+    assert graves({}) == []
 
 
-def test_aviso_telegram_linea_none():
-    revision = {
-        "resumen": "X",
-        "hallazgos": [
-            {"gravedad": "alta", "fichero": "a.py", "linea": None, "problema": "Fallo", "por_que": "Por"},
-        ],
-    }
-    aviso = aviso_telegram("r", "abc1234", "T", revision)
-    assert aviso is not None
-    assert "• a.py — Fallo" in aviso
-    assert "a.py:None" not in aviso
-
-
-def test_aviso_telegram_maximo_5():
-    hallazgos = [
-        {"gravedad": "alta", "fichero": f"f{i}.py", "linea": i, "problema": f"F{i}", "por_que": "Por"}
-        for i in range(10)
-    ]
-    revision = {"resumen": "X", "hallazgos": hallazgos}
-    aviso = aviso_telegram("r", "abc1234", "T", revision)
-    assert aviso is not None
-    # Debe haber exactamente 5 líneas de hallazgos (empiezan con "• ").
-    lineas_hallazgo = [l for l in aviso.splitlines() if l.startswith("• ")]
-    assert len(lineas_hallazgo) == 5
-
-
-def test_aviso_telegram_vacio():
-    revision = {"resumen": "X", "hallazgos": []}
-    aviso = aviso_telegram("r", "abc1234", "T", revision)
-    assert aviso is None
+def test_graves_como_mucho_5_y_sin_problema_no_cuenta():
+    hallazgos = [{"gravedad": "alta", "fichero": f"f{i}.py", "linea": i, "problema": f"F{i}"} for i in range(10)]
+    hallazgos.insert(0, {"gravedad": "alta", "fichero": "vacio.py", "problema": "  "})
+    sale = graves({"hallazgos": hallazgos})
+    assert len(sale) == 5 and sale[0]["fichero"] == "f0.py"
+    assert sale[0]["por_que"] == "" and sale[0]["linea"] == 0
