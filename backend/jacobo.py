@@ -317,6 +317,23 @@ class ClienteFondo:
         return respuesta
 
 
+# ── El esfuerzo: cuánto piensa Qwen ───────────────────────────────────────────
+# «rápido» es lo de siempre (sin modo pensar). «pensar» y «a fondo» encienden su modo
+# pensar; lo pensado cuenta como salida, así que el techo sube con él.
+ESFUERZOS = {"rapido": 0, "pensar": 4096, "a_fondo": 16384}
+
+
+def con_esfuerzo(parametros: dict, esfuerzo: str) -> dict:
+    """Los parámetros de `parametros()` con el modo pensar encendido si el esfuerzo lo pide."""
+    tope = ESFUERZOS.get(esfuerzo or "", 0)
+    if not tope:
+        return parametros
+    extra = dict(parametros.get("extra_body") or {})
+    extra["chat_template_kwargs"] = {"enable_thinking": True}
+    return {**parametros, "max_tokens": max(int(parametros.get("max_tokens") or 0), tope),
+            "extra_body": extra}
+
+
 # ── La hora, dentro del mensaje ───────────────────────────────────────────────
 # Ver `_jarvis_turno_bruto`: con la hora en un mensaje aparte, cada turno se releía entero.
 _HORA_RE = re.compile(r"\A\[Ahora son las [^\]\n]*\]\n")
