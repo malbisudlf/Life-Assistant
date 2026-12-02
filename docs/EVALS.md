@@ -12,6 +12,7 @@ herramienta funciona — eso ya lo cubren `tests/backend` y el E2E.
 |---|---|
 | `evals/casos.json` | Los casos: petición en lenguaje natural → herramienta(s) aceptable(s). Y el umbral por defecto |
 | `evals/correr.py` | El runner. Importa `backend/main.py` para sacar el esquema real |
+| `evals/noche_jacobo.sh` | El examen de cada noche del Qwen de jacobo, en caja (ver abajo) |
 | `.github/workflows/evals-jarvis.yml` | **Solo a mano** (`workflow_dispatch`). Ni en cada push ni por cron: cuesta dinero |
 | `evals/resultados.json` | La salida de la última tirada. Ignorado por git — el histórico vive en los artefactos del workflow |
 
@@ -163,3 +164,20 @@ esta eval no lo hace.
   servidor, que es donde vive el fallo original de `add_issue_comment`. Para eso haría
   falta hablar con un servidor MCP real, y entonces la tirada dejaría de ser
   autocontenida.
+
+### Jacobo: el mismo examen, cada noche y gratis
+
+`python evals/correr.py --motor jacobo` corre los mismos casos contra el Qwen de jacobo
+(ver `docs/JACOBO.md`), tal como piensa en su chat: con el núcleo de herramientas más
+`buscar_herramientas` y `usar_herramienta`. Como su primera vuelta suele ser BUSCAR, el
+runner le contesta las búsquedas igual que el bucle de producción y puntúa **la primera
+herramienta de verdad que pide** (desenvolviendo `usar_herramienta`); un nombre inventado
+cuenta como fallo. Va de uno en uno y por la ranura de fondo (`JACOBO_RANURA_FONDO`), para
+no borrarle la caché al chat. Necesita `JACOBO_URL` y `JACOBO_CLAVE`, no `OPENAI_API_KEY`.
+
+Como no cuesta dinero, corre **cada noche** en caja con `evals/noche_jacobo.sh` (crontab
+de caja, 23:40: termina antes de que jacobo se apague a las 00:30). Deja el detalle en
+`~/evals-jacobo/AAAA-MM-DD.{json,txt}`, una línea por noche en `historial.tsv` (fecha,
+commit, aciertos, total, %, mediana de segundos), y avisa por Telegram si baja del umbral
+o pierde 5 puntos o más frente a la noche anterior. Así cada cambio en el prompt, el núcleo
+o el modelo del servidor se ve en la cifra del día siguiente.
