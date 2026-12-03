@@ -481,6 +481,8 @@ class TestJarvisDespachador:
         # Y la investigación de noche, sin el servicio del chat de caja.
         monkeypatch.setattr(main, "JARVIS_CLAUDE_URL", "http://172.17.0.1:3340")
         monkeypatch.setattr(main, "JARVIS_CLAUDE_TOKEN", "x" * 32)
+        # Y las misiones, que nacen apagadas.
+        monkeypatch.setattr(main, "MISIONES", True)
         esquema = main._jarvis_esquema()
         nombres = {h["function"]["name"] for h in esquema}
         # Todas menos las internas, que solo ejecuta un botón y no se anuncian a ningún modelo.
