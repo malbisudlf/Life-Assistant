@@ -55,7 +55,7 @@ Graba audio → Whisper transcribe → GPT-4o-mini extrae título, categoría y 
 Registro de prendas con foto, precio y moneda, y conteo/total acumulado por divisa.
 
 ### Jarvis — el asistente
-Chat (texto y voz) que consulta y actúa sobre el resto del dashboard con más de 50 herramientas: calendario, salud, entrenamiento, hogar, PC, memoria de hechos duraderos, cliente MCP con lista blanca del usuario y búsqueda web con defensas contra SSRF e inyección de prompt. Reparte el trabajo entre un modelo pequeño (decide si hace falta actuar) y uno grande (elige y ejecuta la herramienta), y pide confirmación explícita antes de tocar el calendario, conectar un servidor MCP nuevo o abrir una cerradura.
+Chat (texto y voz) que consulta y actúa sobre el resto del dashboard con más de 150 herramientas: calendario, salud, entrenamiento, hogar, PC, memoria de hechos duraderos, cliente MCP con lista blanca del usuario y búsqueda web con defensas contra SSRF e inyección de prompt. Reparte el trabajo entre un modelo pequeño (decide si hace falta actuar) y uno grande (elige y ejecuta la herramienta), y pide confirmación explícita antes de tocar el calendario, conectar un servidor MCP nuevo o abrir una cerradura.
 
 ### Lo proactivo
 El sistema también habla sin que se le pregunte: avisa de la hora de salida con tráfico real, de que dos citas no dejan tiempo para moverse entre ellas, de que toca ponerse el reloj antes de dormir, de huecos libres para entrenar o de una posible bajada de forma. Los avisos compiten por un presupuesto diario, aprenden de si se marcan útiles o no, y no repiten la misma situación dos veces.
@@ -109,7 +109,7 @@ El dashboard muestra la barra de progreso en tiempo real con las etapas del agen
 Browser (React 19 + Vite, Vercel)
     │  JWT en localStorage + REST
     ▼
-backend/main.py (FastAPI, en `caja` tras Cloudflare Tunnel — un solo fichero, ~31.000 líneas)
+backend/main.py (FastAPI, en `caja` tras Cloudflare Tunnel — un solo fichero, ~46.700 líneas)
     ├── Microsoft Graph API   ─── Calendario Outlook (tokens OAuth en Supabase)
     ├── Google Maps API       ─── Hora de salida con tráfico real
     ├── Open-Meteo            ─── Clima
@@ -221,11 +221,11 @@ repositorio.
 ```
 ├── src/
 │   ├── components/
-│   │   └── Dashboard.jsx      # UI completa (~10.300 líneas)
+│   │   └── Dashboard.jsx      # UI completa (~10.800 líneas)
 │   └── lib/
 │       └── helpers.js         # Lógica pura del frontend, testeada aparte
 ├── backend/
-│   └── main.py                # API FastAPI, un solo fichero (~31.000 líneas, ~150 endpoints)
+│   └── main.py                # API FastAPI, un solo fichero (~46.700 líneas, ~175 endpoints)
 ├── agent/
 │   └── agent.py                # Agente PC autónomo (solo funciona en Windows real)
 ├── supabase/
