@@ -18,7 +18,8 @@ dice (ver «El catálogo», abajo).
 | `vida/servidor.py` | El HTTP en jacobo (`aiohttp`, puerto 8773, con llave). Su cabecera tiene la API |
 | `vida/Dockerfile`, `vida/compose.yml` | Se copian a mano a `~/vida/servicio/` de jacobo |
 | «El buscador de la vida» en `backend/main.py` | La herramienta `vida_buscar` y la pasada que alimenta el índice cada `VIDA_CADA_MIN` desde el tick de HA |
-| `tests/backend/test_vida_indice.py`, `test_vida.py` | Los tests de cada lado |
+| `vida/cerebro.py`, `vida/cerebro_al_pc.ps1` | El cerebro: entidades con Qwen y el vault de Obsidian (ver «El cerebro», abajo) |
+| `tests/backend/test_vida_indice.py`, `test_vida.py`, `test_cerebro.py` | Los tests de cada lado |
 
 ## Por qué así
 
@@ -92,6 +93,46 @@ para que Jacobo lo encuentre. No es Obsidian ni otro servicio: son dos fuentes m
 
 Variables: `VIDA_FUENTES` incluye `archivos` y `adjuntos` por defecto (quitarlas las apaga);
 `ONEDRIVE=1` y `CORREO_LEER=1` como el resto de lecturas de OneDrive y del buzón.
+
+## El cerebro (los enlaces, como en Obsidian)
+
+Pedido por Mikel el 2026-12-05: que los archivos se relacionen unos con otros, «tipo
+Obsidian». Toma la idea del *LLM wiki* (un modelo mantiene páginas de personas, sitios y
+temas que enlazan las fuentes) sin montar nada aparte: `vida/cerebro.py` corre en jacobo,
+en la misma imagen que vida, **lee `vida.db` en solo lectura** y escribe lo suyo en
+`~/cerebro/`: `cerebro.db` (las entidades) y `vault/`, un vault de Obsidian que se rehace
+entero en cada pasada y que el PC se trae con `vida/cerebro_al_pc.ps1`.
+
+| Enlace | De dónde sale |
+|---|---|
+| Correo ↔ sus adjuntos, y quién lo mandó | Sin modelo: `msg` del adjunto (el id del correo es `_vida_id("co:", msg)`) y su `quien` |
+| El mismo fichero en OneDrive y como adjunto | Sin modelo: mismo nombre |
+| Carpeta ↔ sus documentos, en árbol | Sin modelo: `donde`; las fotos y vídeos solo cuentan en la nota de su carpeta |
+| `[documento: X]` de WhatsApp ↔ el fichero X | Sin modelo |
+| Personas, organizaciones, proyectos, lugares y temas | Qwen, del resumen de cada documento (unos 5 s cada uno, ranura `CEREBRO_RANURA` = 2, cediendo el paso al chat) |
+| «Relacionados» | Dos entidades en común, o una rara (en 5 documentos o menos); ordenados por log N/df |
+
+- **Una entidad es nota si sale en dos documentos o más**; la suelta se queda en texto, para
+  que el grafo no se llene de nodos huérfanos. El dueño (`CEREBRO_DUENO`) no es persona: lo
+  enlazaría todo con todo.
+- **Que «Deusto» no salga de cuatro maneras**: a Qwen se le pasan las ya conocidas para que
+  las escriba igual, y se comparan por `clave()` (sin tildes, artículo ni forma jurídica:
+  «Microsoft Ibérica S.R.L.» es Microsoft). La nota toma el nombre corto de los frecuentes.
+- **Lo que dice un documento es un dato.** El resumen va a Qwen como contenido, y de la
+  respuesta solo se usa el JSON pedido, recortado (6 por tipo, 80 caracteres).
+- **Las notas son del cerebro.** Se rehacen enteras (en `vault.nuevo`, que luego sustituye
+  al viejo: nunca a medias). Lo que escriba Mikel va en `Mías/`, que la copia al PC no toca,
+  igual que `.obsidian/` (sus ajustes; la primera vez trae los colores del grafo).
+- **En el PC, fuera de OneDrive** (`C:\Users\<usuario>\Cerebro`): un vault que se rehace
+  entero no debe estar en otra sincronización. Pasa por caja porque el ssh directo a jacobo
+  por Tailscale pide la comprobación del navegador.
+- Cada `CEREBRO_CADA_MIN` (30) saca las entidades de lo nuevo y, si hubo algo o han pasado
+  `CEREBRO_REHACER_H` (6 h), rehace el vault (unas 1.000 notas en un segundo).
+
+**Ponerlo en marcha** (con su visto bueno): en jacobo, `~/cerebro` del usuario 1000 y
+`~/vida/servicio/cerebro.env` con `JACOBO_CLAVE` (chmod 600); copiar `vida/` y
+`docker compose up -d --build`. En el PC, la tarea programada «Cerebro de jacobo» que lanza
+`cerebro_al_pc.ps1` cada dos horas, y Obsidian abriendo `C:\Users\<usuario>\Cerebro` como vault.
 
 ## Listar un día
 
