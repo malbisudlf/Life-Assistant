@@ -34,8 +34,9 @@ el taller. Lo que dice un documento es un DATO: el resumen va a Qwen como conten
 respuesta solo se usa si es el JSON pedido.
 
 Uso: `python3 cerebro.py` (el servicio: extrae y rehace el vault cada `CEREBRO_CADA_MIN`),
-`python3 cerebro.py extraer [n]`, `python3 cerebro.py generar` o `python3 cerebro.py examen [n]`
-(el examen de la búsqueda, `examen.py`; el servicio lo pasa solo de madrugada).
+`python3 cerebro.py extraer [n]`, `python3 cerebro.py generar` `python3 cerebro.py examen [n]` o `python3 cerebro.py cronica [n]`
+(el examen de la búsqueda, `examen.py`, que el servicio pasa solo de madrugada; la crónica,
+`cronica.py`, la escribe en cada pasada).
 """
 
 import json
@@ -52,6 +53,7 @@ import urllib.request
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 
+import cronica
 import examen
 from indice import plano
 
@@ -340,6 +342,8 @@ def documentos(vida: sqlite3.Connection) -> list:
             extra = {}
         if not isinstance(extra, dict) or SECRETO_RE.search(f"{extra.get('donde', '')}/{f['titulo']}"):
             continue
+        if extension(f["titulo"]) in FOTOS:
+            continue                      # una foto descrita no es nota (son 25.000): la crónica las cuenta
         salida.append({"id": f["id"], "fuente": f["fuente"], "fecha": f["fecha"],
                        "titulo": f["titulo"] or "", "quien": f["quien"] or "",
                        "extra": extra,
@@ -816,6 +820,8 @@ def construir(vida, cer: Cerebro) -> dict:
             cuerpo += [f"- {enlace(d['nota'])}" for d in sorted(correos_carpeta[ruta], key=lambda d: d["fecha"], reverse=True)]
         notas[f"Carpetas del correo/{nota}.md"] = "\n".join(cuerpo) + "\n"
 
+    cron = cronica.Cronica(cer.db)
+    notas.update(cron.notas(docs, nombres))
     notas["Inicio.md"] = _inicio(docs, hubs, df, nota_carpeta, por_msg, cer, nota_buzon)
     return notas
 
@@ -838,6 +844,11 @@ def _inicio(docs, hubs, df, nota_carpeta, por_msg, cer, nota_buzon=None) -> str:
             cuerpo.append(f"## {carpeta}")
             cuerpo.append(" · ".join(f"{enlace(hubs[k])} ({df[k]})" for k in top))
             cuerpo.append("")
+    anos = cronica.Cronica(cer.db).anos_con_nota()
+    if anos:
+        cuerpo.append("## Crónica")
+        cuerpo.append(" · ".join(f"[[Crónica {a}|{a}]]" for a in anos))
+        cuerpo.append("")
     raices = sorted({r.split("/")[0] + ("/" + r.split("/")[1] if "/" in r else "") for r in nota_carpeta})
     if raices:
         cuerpo.append("## Carpetas")
@@ -894,7 +905,11 @@ def _una_pasada(cer: Cerebro, destino: str, ultima: float) -> float:
     vida = abrir_vida()
     try:
         hechos = extraer(vida, cer)
-        if hechos or time.time() - ultima > REHACER_H * 3600 or not os.path.exists(destino):
+        capitulos = cronica.Cronica(cer.db).actualizar(vida, documentos(vida), qwen)
+        if capitulos:
+            log.info("crónica: %d capítulos nuevos, %d en vida", capitulos,
+                     cronica.indexar(cronica.Cronica(cer.db)))
+        if hechos or capitulos or time.time() - ultima > REHACER_H * 3600 or not os.path.exists(destino):
             inicio = time.time()
             n = generar(vida, cer, destino)
             log.info("vault: %d notas (%.1f s)", n, time.time() - inicio)
@@ -915,6 +930,12 @@ def principal():
     if orden == "extraer":
         vida = abrir_vida()
         print(extraer(vida, cer, int(sys.argv[2]) if len(sys.argv) > 2 else 0))
+        return
+    if orden == "cronica":
+        vida = abrir_vida()
+        cron = cronica.Cronica(cer.db)
+        print(cron.actualizar(vida, documentos(vida), qwen, int(sys.argv[2]) if len(sys.argv) > 2 else 0),
+              cronica.indexar(cron))
         return
     if orden == "examen":
         vida = abrir_vida()
