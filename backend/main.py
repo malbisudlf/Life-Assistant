@@ -31,7 +31,7 @@ from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from email.message import EmailMessage
 from email.utils import parsedate_to_datetime
-from urllib.parse import quote, urlsplit, urljoin, parse_qs, parse_qsl, urlencode
+from urllib.parse import quote, unquote, urlsplit, urljoin, parse_qs, parse_qsl, urlencode
 from http.client import RemoteDisconnected as _RemoteDisconnected
 # urllib3 viene con requests (no es una dependencia más): hace falta para saber si una
 # orden a Home Assistant llegó a salir (`_ha_no_llego`).
@@ -3094,7 +3094,7 @@ def _drive_carpeta(item: dict) -> str | None:
     ruta = str(((item.get("parentReference") or {}).get("path")) or "")
     if "root:" not in ruta:
         return None
-    return ruta.split("root:", 1)[1].strip("/") or "/"
+    return unquote(ruta.split("root:", 1)[1].strip("/")) or "/"
 
 
 def _drive_item(item: dict) -> dict:
@@ -3132,7 +3132,8 @@ def _drive_buscar(consulta: str) -> list:
     if motivo:
         raise DocumentosApagados(motivo)
     items = [i for i in (r.json() or {}).get("value") or [] if "file" in i and i.get("id")
-             and not _es_secreto(_drive_carpeta(i), i.get("name"))]
+             and not _es_secreto(_drive_carpeta(i), i.get("name"))
+             and not _VIDA_DRIVE_FUERA.search(_drive_carpeta(i) or "")]
     return [_drive_item(i) for i in items[:DRIVE_RESULTADOS]]
 
 
@@ -3296,14 +3297,53 @@ def _drive_leer(id_doc: str) -> dict:
     }
 
 
+def _documentos_del_catalogo(consulta: str) -> list:
+    """Los ficheros que el catálogo de jacobo encuentra (por nombre, carpeta y lo que dicen,
+    resumido), en la forma de `_drive_item`. Pasó el 2026-12-06: Jacobo usó la búsqueda en
+    vivo de OneDrive con «curriculum», salieron los Europass de Asier y contestó que Mikel no
+    tenía CV, con dos en `Documentos/CV` que el catálogo sí tenía."""
+    if not _vida_configurada():
+        return []
+    try:
+        r = _vida("/buscar", {"consulta": str(consulta or "")[:200], "fuentes": ["archivo"],
+                              "limite": DRIVE_RESULTADOS})
+    except VidaNoContesta:
+        return []
+    salida = []
+    for x in r.get("resultados") or []:
+        extra = x.get("extra") if isinstance(x.get("extra"), dict) else {}
+        nombre, donde = str(x.get("titulo") or "")[:200], str(extra.get("donde") or "")
+        if not extra.get("od") or _es_secreto(donde, nombre):
+            continue
+        fecha = _fecha_utc(x.get("fecha"))
+        d = {"id": str(extra["od"]), "nombre": nombre,
+             "carpeta": donde.split("/", 1)[1] if "/" in donde else None,
+             "modificado": fecha.astimezone(LOCAL_TZ).date().isoformat() if fecha else None,
+             "tamano_kb": int(extra.get("kb") or 0),
+             "legible": _drive_extension(nombre) in _DRIVE_LEGIBLES,
+             "url": extra.get("url")}
+        if x.get("fragmento"):
+            d["que_dice"] = str(x["fragmento"])[:300]
+        salida.append(d)
+    return salida
+
+
 def _j_buscar_documentos(consulta: str) -> dict:
+    catalogo = _documentos_del_catalogo(consulta)
     try:
         encontrados = _drive_buscar(consulta)
     except (DocumentosApagados, ValueError) as e:
-        return {"error": str(e)}
+        if not catalogo:
+            return {"error": str(e)}
+        encontrados = []
     except requests.RequestException as e:
         logger.warning("OneDrive: la búsqueda no contestó (%s)", type(e).__name__)
-        return {"error": "OneDrive no contestó."}
+        if not catalogo:
+            return {"error": "OneDrive no contestó."}
+        encontrados = []
+    # Primero lo del catálogo (sabe lo que dicen); luego lo que OneDrive añada.
+    vistos = {d["id"] for d in catalogo}
+    encontrados = (catalogo + [d for d in encontrados if d["id"] not in vistos])[:DRIVE_RESULTADOS + 5]
     if not encontrados:
         return {"documentos": [], "nota": "OneDrive no encuentra nada con esa búsqueda."}
     # Los nombres de fichero también son texto de fuera (un documento compartido lo
@@ -41460,9 +41500,12 @@ _JARVIS_HERRAMIENTAS = {
     "buscar_documentos": {
         "confirmar":     False,
         "fn":            _j_buscar_documentos,
-        "descripcion":   "Busca en los documentos de OneDrive del usuario, por nombre y por lo "
-                         "que dicen dentro: contratos, pólizas, facturas, apuntes. Devuelve los "
-                         "ficheros con su id; para saber qué dice uno, `leer_documento`.",
+        "descripcion":   "Busca en los documentos de OneDrive del usuario, por nombre, carpeta y "
+                         "lo que dicen dentro: contratos, pólizas, facturas, apuntes, su CV. Mira "
+                         "el catálogo de jacobo y OneDrive en vivo. Pasa la palabra que llevaría "
+                         "el nombre del fichero («cv», «póliza coche»), no una frase; si no sale, "
+                         "prueba otra (dos o tres intentos) antes de decir que no existe. Devuelve "
+                         "los ficheros con su id; para saber qué dice uno, `leer_documento`.",
         "parametros":    {"consulta": {"type": "string",
                                        "description": "Qué buscar, en pocas palabras (p. ej. 'póliza coche')."}},
         "obligatorios":  ["consulta"],

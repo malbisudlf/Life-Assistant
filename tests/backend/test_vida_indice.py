@@ -178,3 +178,14 @@ class TestCatalogo:
         i = Indice()
         i.guardar([_doc("1", "a", fecha="2020-01-01"), _doc("2", "b", fecha="2026-01-01")])
         assert i.estado()["whatsapp"]["primero"] == "2020-01-01"
+
+
+def test_un_sinonimo_que_no_sale_no_esconde_lo_demas():
+    """«cv curriculum»: el PDF del CV no dice «currículum», y tiene que salir igual."""
+    i = Indice()
+    i.guardar([_archivo("od:1", "Mikel_Albisu_CV.pdf"), _archivo("od:2", "CV_latex.pdf"),
+               _doc("a", "Actualizar el currículum y el CV", fuente="agenda")])
+    r = i.buscar("cv curriculum")
+    assert r["modo"] == "todas+alguna"
+    assert r["resultados"][0]["id"] == "a"                     # el que tiene las dos, primero
+    assert {x["id"] for x in r["resultados"]} == {"a", "od:1", "od:2"}

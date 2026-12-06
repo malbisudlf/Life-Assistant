@@ -118,3 +118,39 @@ class TestCorreos:
         m = {"id": "M1", "subject": "Billetes a Bangkok", "receivedDateTime": "2026-04-14T10:00:00Z",
              "bodyPreview": "adjunto", "from": {"emailAddress": {"name": "Thai"}}}
         assert main._vida_doc_correo(m, "correo")["titulo"] == "Billetes a Bangkok"
+
+
+class TestBuscarConCatalogo:
+    def _catalogo(self, monkeypatch, resultados):
+        monkeypatch.setattr(main, "_vida_configurada", lambda: True)
+        pedidos = []
+        monkeypatch.setattr(main, "_vida", lambda ruta, cuerpo=None: pedidos.append((ruta, cuerpo))
+                            or {"resultados": resultados})
+        return pedidos
+
+    def test_lo_del_catalogo_primero_y_sin_repetir(self, encendido, mock_requests, monkeypatch):
+        pedidos = self._catalogo(monkeypatch, [
+            {"id": "od:F!9", "fuente": "archivo", "fecha": "2026-09-08T18:52:00Z", "titulo": "Mikel_Albisu_CV.pdf",
+             "fragmento": "estudiante de Ingeniería…",
+             "extra": {"od": "F!9", "donde": "OneDrive/Documents/Documentos/CV", "kb": 345, "url": "https://od/cv"}},
+            {"id": "od:K", "fuente": "archivo", "fecha": "2026-09-08T18:52:00Z", "titulo": "OpenAI.txt",
+             "extra": {"od": "K", "donde": "OneDrive/Proyectos/API keys"}}])
+        mock_requests.add("GET", "/root/search", FakeResponse({"value": [
+            {"id": "F!9", "name": "Mikel_Albisu_CV.pdf", "file": {}, "size": 10},
+            {"id": "J!1", "name": "CV.js", "file": {}, "size": 10,
+             "parentReference": {"path": "/drive/root:/Proyectos/app/node_modules/caniuse-lite"}},
+            {"id": "F!2", "name": "CV_latex.pdf", "file": {}, "size": 10,
+             "parentReference": {"path": "/drive/root:/Documents/Mis%20cosas/CV"}}]}))
+        r = main._j_buscar_documentos("cv")
+        assert [d["id"] for d in r["documentos"]] == ["F!9", "F!2"]
+        assert r["documentos"][0]["carpeta"] == "Documents/Documentos/CV"
+        assert r["documentos"][0]["que_dice"].startswith("estudiante")
+        assert r["documentos"][1]["carpeta"] == "Documents/Mis cosas/CV"
+        assert pedidos[0][1]["fuentes"] == ["archivo"]
+
+    def test_si_onedrive_falla_queda_el_catalogo(self, encendido, mock_requests, monkeypatch):
+        self._catalogo(monkeypatch, [
+            {"id": "od:F!9", "fuente": "archivo", "fecha": "2026-09-08T18:52:00Z", "titulo": "Mikel_Albisu_CV.pdf",
+             "extra": {"od": "F!9", "donde": "OneDrive/Documents/Documentos/CV"}}])
+        mock_requests.add("GET", "/root/search", FakeResponse({}, status_code=503))
+        assert [d["id"] for d in main._j_buscar_documentos("cv")["documentos"]] == ["F!9"]

@@ -290,9 +290,10 @@ class Indice:
 
     def buscar(self, consulta: str, fuentes=None, desde: str = "", hasta: str = "",
                limite: int = 10) -> dict:
-        """Lo que más se parece, primero. Primero con TODAS las palabras; si no sale nada,
-        con cualquiera (y lo dice, `modo`), porque una palabra de más no puede dejar a
-        Jarvis creyendo que no existe."""
+        """Lo que más se parece, primero. Primero lo que tiene TODAS las palabras y, si no
+        llena el límite, lo que tiene alguna (y lo dice, `modo`): una palabra de más, o un
+        sinónimo que el documento no usa («cv curriculum» y el PDF del CV no dice
+        «currículum»), no puede dejar a Jarvis creyendo que no existe."""
         lista = palabras(consulta)
         if not lista:
             return {"modo": "", "palabras": [], "resultados": []}
@@ -317,14 +318,17 @@ class Indice:
                "bm25(docs_fts, 2.0, 1.0, 1.5) as rango "
                "from docs_fts join docs d on d.rowid = docs_fts.rowid "
                f"where docs_fts match ?{donde} order by rango limit ?")
-        for modo, todas in (("todas", True), ("alguna", False)):
-            if modo == "alguna" and len(lista) < 2:
-                break
-            with self._lock:
-                filas = self._db.execute(sql, [consulta_fts(lista, todas), *params, limite]).fetchall()
-            if filas:
-                return {"modo": modo, "palabras": lista, "resultados": [self._fila(f) for f in filas]}
-        return {"modo": "", "palabras": lista, "resultados": []}
+        with self._lock:
+            filas = self._db.execute(sql, [consulta_fts(lista, True), *params, limite]).fetchall()
+            modo = "todas" if filas else ""
+            if len(filas) < limite and len(lista) >= 2:
+                vistos = {f["id"] for f in filas}
+                mas = [f for f in self._db.execute(sql, [consulta_fts(lista, False), *params, limite]).fetchall()
+                       if f["id"] not in vistos]
+                if mas:
+                    modo = "todas+alguna" if filas else "alguna"
+                    filas = filas + mas[:limite - len(filas)]
+        return {"modo": modo, "palabras": lista, "resultados": [self._fila(f) for f in filas]}
 
     def listar(self, desde: str, hasta: str, fuentes=None, limite: int = 200) -> dict:
         """Lo que pasó entre dos instantes (ISO en UTC, `desde` incluido y `hasta` no), por
