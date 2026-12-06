@@ -18329,6 +18329,8 @@ def ha_alarma_tick(request: Request, token: str = ""):
     _frigate_vig_lanzar()
     # El buscador de la vida: cada VIDA_CADA_MIN, lo nuevo de cada fuente a jacobo.
     _vida_lanzar()
+    # Las fotos de OneDrive, descritas por el modelo de visión de jacobo.
+    _fotos_lanzar()
     # Las investigaciones de la noche que ya están: por Telegram, de mañana.
     _investigar_lanzar()
     if not _alarma_hay_que_mirar():
@@ -37316,7 +37318,9 @@ _VIDA_LOTE     = 400
 _VIDA_PAGINAS_CORREO = 10           # de 50 en 50: 500 correos por carpeta y pasada
 _VIDA_ETIQUETAS = {"whatsapp": "WhatsApp", "correo": "correo recibido",
                    "correo_enviado": "correo enviado", "agenda": "calendario", "ideas": "idea",
-                   "archivo": "archivo de OneDrive", "adjunto": "adjunto de un correo"}
+                   "archivo": "archivo de OneDrive", "adjunto": "adjunto de un correo",
+                   "cronica": "crónica de su vida (lo que pasó ese mes o ese año)",
+                   "foto": "foto (descrita por un modelo de visión)"}
 _vida_lock     = threading.Lock()
 _vida_corriendo = False
 _vida_ultima   = 0.0
@@ -38002,6 +38006,127 @@ def _vida_lanzar() -> None:
         logger.warning("Vida: no se pudo lanzar la pasada (%s)", type(e).__name__)
         with _vida_lock:
             _vida_corriendo = False
+
+
+# ── Las fotos, descritas ──────────────────────────────────────────────────────────
+# Pedido por Mikel el 2026-12-06 (la idea 5): sus ~25.000 fotos de OneDrive solo se
+# encontraban por el nombre («IMG_4512.jpg»). Un modelo de visión pequeño en la RX 580 de
+# jacobo (`VISION_URL`, llama.cpp con Vulkan, Gemma 4 E2B) mira la miniatura que da Graph
+# y la describe; la descripción va al catálogo como el resumen de la foto, así
+# `vida_buscar` y `buscar_documentos` la encuentran por lo que se ve («la playa con Ane»).
+# Ni contraseñas ni números: se le pide que no los copie y lo que lo parezca no se guarda.
+VISION_URL       = os.getenv("VISION_URL", "").strip().rstrip("/")
+VISION_CLAVE     = os.getenv("VISION_CLAVE", "")
+VISION_MODELO    = os.getenv("VISION_MODELO", "gemma-4-e2b")
+FOTOS_CADA_MIN   = int(os.getenv("FOTOS_CADA_MIN", "10"))
+FOTOS_TANDA      = int(os.getenv("FOTOS_TANDA", "40"))
+FOTOS_MAX_BYTES  = 3 * 1024 * 1024
+_FOTOS_FUERA = re.compile(r"(^|/)(cache|caches|thumbnails?|icons?|sprites?|textures?|assets|"
+                          r"juegos|aplicaciones|appdata|emojis?|stickers?)(/|$)", re.I)
+_FOTOS_PROMPT = (
+    "Describe esta foto del archivo personal de Mikel, en español de España, para poder "
+    "encontrarla luego buscando por palabras. Dos o tres frases: qué se ve, dónde parece "
+    "(interior o exterior, playa, montaña, ciudad, casa, clase…), cuántas personas hay y qué "
+    "hacen, los objetos o animales importantes y el texto grande que se lea (un cartel, un "
+    "título). Si es una captura de pantalla o un documento, di de qué aplicación o de qué tipo "
+    "de documento es y de qué trata, SIN copiar contraseñas, códigos, números de tarjeta, de "
+    "cuenta o de documento, ni direcciones. No supongas quién es nadie. Después, una línea "
+    "«Etiquetas:» con 5 a 10 palabras clave.")
+_fotos_lock = threading.Lock()
+_fotos_corriendo = False
+_fotos_ultima = 0.0
+
+
+def _foto_describir(imagen: bytes, nombre: str, donde: str, fecha: str) -> str:
+    """Lo que el modelo de visión ve en la foto ("" si no contesta algo útil)."""
+    import base64
+    contexto = f"Fichero «{nombre}», carpeta «{donde}», fecha {fecha[:10]}."
+    cuerpo = {"model": VISION_MODELO, "max_tokens": 220, "temperature": 0.2,
+              "messages": [{"role": "user", "content": [
+                  {"type": "text", "text": f"{_FOTOS_PROMPT}\n\n{contexto}"},
+                  {"type": "image_url", "image_url": {
+                      "url": "data:image/jpeg;base64," + base64.b64encode(imagen).decode()}}]}]}
+    r = requests.post(f"{VISION_URL}/chat/completions", json=cuerpo, timeout=120,
+                      headers={"Authorization": f"Bearer {VISION_CLAVE}"})
+    if r.status_code >= 300:
+        raise VidaNoContesta(f"el modelo de visión devolvió {r.status_code}")
+    texto = (((r.json().get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+    return " ".join(str(texto).split())[:1200]
+
+
+def _fotos_tanda() -> int:
+    """Describe una tanda de fotos sin descripción, las más nuevas antes. Cuántas."""
+    r = _vida("/pendientes", {"fuentes": ["archivo"], "limite": FOTOS_TANDA, "fotos": True})
+    hechas = 0
+    for x in r.get("documentos") or []:
+        extra = x.get("extra") if isinstance(x.get("extra"), dict) else {}
+        version, od = str(extra.get("version") or ""), str(extra.get("od") or "")
+        if not version:
+            continue
+        nombre, donde = str(x.get("titulo") or ""), str(extra.get("donde") or "")
+        resumen = ""
+        if od and not _FOTOS_FUERA.search(donde) and not _es_secreto(donde, nombre):
+            try:
+                g = http.get(f"{DRIVE_URL}/items/{quote(od, safe='!')}/thumbnails/0/large/content",
+                             headers={"Authorization": f"Bearer {_drive_token()}"}, stream=True)
+                imagen = _descarga_acotada(g, FOTOS_MAX_BYTES) if g.status_code < 300 else None
+                if g.status_code >= 300:
+                    g.close()
+            except requests.RequestException as e:
+                logger.warning("Fotos: OneDrive no contestó (%s)", type(e).__name__)
+                return hechas
+            if g.status_code in (401, 429) or g.status_code >= 500:
+                logger.warning("Fotos: OneDrive %s; se sigue luego", g.status_code)
+                return hechas
+            if imagen:
+                try:
+                    descripcion = _foto_describir(imagen, nombre, donde, str(x.get("fecha") or ""))
+                except (requests.RequestException, ValueError) as e:
+                    logger.warning("Fotos: el modelo de visión no contestó (%s)", type(e).__name__)
+                    return hechas
+                if descripcion and not _texto_con_secreto(descripcion):
+                    resumen = "Foto: " + descripcion
+        # Vacío también cuenta: «esta versión ya se intentó» (sin miniatura, de un juego…).
+        _vida("/resumir", {"id": x["id"], "version": version, "resumen": resumen})
+        hechas += 1
+    return hechas
+
+
+def _fotos_hilo() -> None:
+    global _fotos_corriendo
+    total, inicio = 0, time.time()
+    try:
+        while time.time() - inicio < 50 * 60:          # una hora como mucho por vuelta
+            n = _fotos_tanda()
+            total += n
+            if n < FOTOS_TANDA:
+                break
+    except (VidaNoContesta, DocumentosApagados) as e:
+        logger.warning("Fotos: %s", e)
+    except Exception as e:   # noqa: BLE001
+        logger.warning("Fotos: la tanda falló (%s)", type(e).__name__)
+    finally:
+        if total:
+            logger.info("Fotos: %d descritas (%.0f s)", total, time.time() - inicio)
+        with _fotos_lock:
+            _fotos_corriendo = False
+
+
+def _fotos_lanzar() -> None:
+    """Del tick de HA: cada FOTOS_CADA_MIN, una vuelta de fotos en su hilo."""
+    global _fotos_corriendo, _fotos_ultima
+    if not (VISION_URL and _vida_configurada() and ONEDRIVE):
+        return
+    with _fotos_lock:
+        if _fotos_corriendo or time.time() - _fotos_ultima < FOTOS_CADA_MIN * 60:
+            return
+        _fotos_corriendo, _fotos_ultima = True, time.time()
+    try:
+        threading.Thread(target=_fotos_hilo, daemon=True, name="fotos").start()
+    except Exception as e:   # noqa: BLE001
+        logger.warning("Fotos: no se pudo lanzar (%s)", type(e).__name__)
+        with _fotos_lock:
+            _fotos_corriendo = False
 
 
 def _j_vida_buscar(palabras: str, fuentes: str = "", desde: str = "", hasta: str = "",
@@ -42253,7 +42378,10 @@ _JARVIS_HERRAMIENTAS = {
                          "adjuntos de sus correos (con lo que dicen, resumido, y dónde están). "
                          "Para «¿qué le regalé a mi madre?», «¿dónde cené con Ane en Bilbao?», "
                          "«¿dónde está el PDF que me mandó mi padre sobre Microsoft?», "
-                         "«¿qué me dijo Aimar del piso?». Pasa "
+                         "«¿qué me dijo Aimar del piso?». También la crónica de su vida (un "
+                         "capítulo por mes y por año, escrito a partir de todo eso: «¿qué hice "
+                         "en la primavera de 2023?», fuente cronica) y sus fotos descritas "
+                         "(«fotos en la playa con Ane», fuente foto). Pasa "
                          "PALABRAS CLAVE, no la pregunta: lo concreto que diría el mensaje "
                          "(«regalo perfume madre cumpleaños», «dentista»). Si no sale, prueba "
                          "con sinónimos o el nombre de la persona (dos o tres intentos). "
@@ -42262,8 +42390,8 @@ _JARVIS_HERRAMIENTAS = {
                                        "description": "Palabras clave y sinónimos, sin frases."},
                           "fuentes":  {"type": "string",
                                        "description": "Para acotar: whatsapp, correo, agenda, "
-                                                      "ideas, archivo, adjunto (separadas por "
-                                                      "comas). Vacío = todas."},
+                                                      "ideas, archivo, adjunto, cronica, foto "
+                                                      "(separadas por comas). Vacío = todas."},
                           "desde":    {"type": "string", "description": "YYYY-MM-DD, opcional."},
                           "hasta":    {"type": "string", "description": "YYYY-MM-DD, opcional."},
                           "limite":   {"type": "integer",

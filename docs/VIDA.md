@@ -115,6 +115,27 @@ para que Jacobo lo encuentre. No es Obsidian ni otro servicio: son dos fuentes m
 Variables: `VIDA_FUENTES` incluye `archivos` y `adjuntos` por defecto (quitarlas las apaga);
 `ONEDRIVE=1` y `CORREO_LEER=1` como el resto de lecturas de OneDrive y del buzón.
 
+## Las fotos, descritas (2026-12-06)
+
+Las ~25.000 fotos del catálogo solo se encontraban por el nombre. El backend (hilo
+«fotos», cada `FOTOS_CADA_MIN`) pide a vida las que no tienen descripción de su versión
+(`/pendientes` con `fotos: true`, por extensión: jpg, jpeg, png, heic, webp), baja la
+miniatura grande de Graph (`/items/{id}/thumbnails/0/large/content`) y se la da al modelo
+de visión de jacobo (`VISION_URL`: llama.cpp con Vulkan en la RX 580, Gemma 4 E2B de
+ggml-org, `~/vision`). La descripción («Foto: … Etiquetas: …») se guarda como el resumen
+de la foto: así la encuentran `vida_buscar` y `buscar_documentos` por lo que se ve. Se le
+pide que no copie contraseñas, códigos ni números; si la descripción lo parece
+(`_texto_con_secreto`), no se guarda. Las carpetas de juegos, cachés, iconos y texturas no
+se describen. Un resumen vacío marca «ya se intentó» (sin miniatura, carpeta fuera).
+El cerebro no hace notas de las fotos: la crónica cuenta lo que se ve en ellas.
+
+## WhatsApp y correos con contraseñas (2026-12-06)
+
+Un WhatsApp o la vista previa de un correo con una clave con forma de clave (OpenAI,
+Google, GitHub, Slack, un JWT), o con «contraseña/pin/clave/código de acceso…» junto a algo
+que parece la contraseña (6 o más caracteres con algún dígito o símbolo), no entra en el
+índice (`_texto_con_secreto`). Los que ya estaban se purgaron el mismo día.
+
 ## Listar un día
 
 `POST /listar {desde, hasta, fuentes?, limite?}` (ISO en UTC; `hasta` no entra) devuelve lo

@@ -36,6 +36,7 @@ TEXTO_MAX   = 4000
 QUIEN_MAX   = 80
 EXTRA_MAX   = 2000
 LIMITE_MAX  = 40
+FOTOS_EXT   = ("jpg", "jpeg", "png", "heic", "webp")   # las que el modelo de visión describe
 LISTAR_MAX  = 400
 RESUMEN_MAX = 2500
 PENDIENTES_MAX = 200
@@ -243,12 +244,15 @@ class Indice:
             self._db.commit()
         return {"guardado": True, "aplicado": aplicado}
 
-    def pendientes(self, fuentes, limite: int = 50, sin: str = "") -> dict:
+    def pendientes(self, fuentes, limite: int = 50, sin: str = "", fotos: bool = False) -> dict:
         """Los documentos legibles sin resumen de su versión actual, los más nuevos antes.
 
         Con `sin` (una marca, p. ej. «Se busca como:»), en cambio, los que ya tienen resumen
         de su versión pero sin esa marca, con el resumen en `fragmento`: lo que el taller
-        completa sin volver a leer el documento."""
+        completa sin volver a leer el documento.
+
+        Con `fotos`, las fotos (por extensión, que no son «legibles») sin descripción de su
+        versión: las que describe el modelo de visión."""
         fuentes = [f for f in (fuentes or []) if FUENTE_RE.match(str(f))]
         if not fuentes:
             return {"documentos": [], "total": 0}
@@ -264,8 +268,11 @@ class Indice:
         else:
             falta = "(r.id is null or r.version is not json_extract(d.extra, '$.version'))"
             params, fragmento = list(fuentes), "''"
-        donde = ("d.fuente in (%s) and json_extract(d.extra, '$.legible') = 1 and "
-                 % ",".join("?" * len(fuentes))) + falta
+        if fotos:
+            cual = "(" + " or ".join(f"lower(d.titulo) like '%.{e}'" for e in FOTOS_EXT) + ")"
+        else:
+            cual = "json_extract(d.extra, '$.legible') = 1"
+        donde = ("d.fuente in (%s) and %s and " % (",".join("?" * len(fuentes)), cual)) + falta
         base = "from docs d left join resumenes r on r.id = d.id where " + donde
         with self._lock:
             total = self._db.execute("select count(*) " + base, params).fetchone()[0]

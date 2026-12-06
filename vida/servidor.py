@@ -138,7 +138,7 @@ async def pendientes(request):
     datos = await _json(request)
     fuentes = datos.get("fuentes") if isinstance(datos.get("fuentes"), list) else None
     r = await asyncio.to_thread(request.app["indice"].pendientes, fuentes, datos.get("limite") or 50,
-                                str(datos.get("sin") or ""))
+                                str(datos.get("sin") or ""), bool(datos.get("fotos")))
     log.info("pendientes: %d de %d", len(r["documentos"]), r["total"])
     return web.json_response(r)
 
