@@ -20,7 +20,7 @@ class Montaje:
     def __init__(self, monkeypatch, vision="Una playa con palmeras y dos personas. Etiquetas: playa."):
         self.indice = Indice()
         self.vision, self.miniaturas, self.pedidos = vision, [], []
-        monkeypatch.setattr(main, "VISION_URL", "http://jacobo:8096/v1")
+        monkeypatch.setattr(main, "VISION_URL", "http://jacobo:8097/v1")
         monkeypatch.setattr(main, "_drive_token", lambda: "t")
         monkeypatch.setattr(main, "_vida", self._vida)
         monkeypatch.setattr(main.http, "get", self._get)
@@ -51,6 +51,7 @@ def test_describe_y_se_encuentra_por_lo_que_se_ve(monkeypatch):
     assert len(m.miniaturas) == 1 and "/items/OD1/thumbnails/0/large/content" in m.miniaturas[0]
     imagen = m.pedidos[0]["messages"][0]["content"][1]["image_url"]["url"]
     assert imagen.startswith("data:image/jpeg;base64,")
+    assert m.pedidos[0]["chat_template_kwargs"] == {"enable_thinking": False}
     assert "Tailandia" in m.pedidos[0]["messages"][0]["content"][0]["text"]
     r = m.indice.buscar("playa palmeras")
     assert [x["titulo"] for x in r["resultados"]] == ["IMG_4512.jpg"]

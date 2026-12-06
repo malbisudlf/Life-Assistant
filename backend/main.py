@@ -38041,7 +38041,9 @@ def _foto_describir(imagen: bytes, nombre: str, donde: str, fecha: str) -> str:
     """Lo que el modelo de visión ve en la foto ("" si no contesta algo útil)."""
     import base64
     contexto = f"Fichero «{nombre}», carpeta «{donde}», fecha {fecha[:10]}."
+    # Sin pensar: Gemma 4 piensa por defecto y se come los tokens (y el contenido sale vacío).
     cuerpo = {"model": VISION_MODELO, "max_tokens": 220, "temperature": 0.2,
+              "chat_template_kwargs": {"enable_thinking": False},
               "messages": [{"role": "user", "content": [
                   {"type": "text", "text": f"{_FOTOS_PROMPT}\n\n{contexto}"},
                   {"type": "image_url", "image_url": {
