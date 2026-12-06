@@ -154,3 +154,18 @@ class TestBuscarConCatalogo:
              "extra": {"od": "F!9", "donde": "OneDrive/Documents/Documentos/CV"}}])
         mock_requests.add("GET", "/root/search", FakeResponse({}, status_code=503))
         assert [d["id"] for d in main._j_buscar_documentos("cv")["documentos"]] == ["F!9"]
+
+
+class TestTextoConSecreto:
+    @pytest.mark.parametrize("texto", [
+        "la contraseña del wifi es Casa_2024!", "Pin: 4821a9", "password: hunter22",
+        "toma la clave sk-abcdefghijklmnopqrstuv", "el token ghp_abcdefghijklmnopqrstuvwxyz12",
+        "clave de la puerta 7781#A"])
+    def test_fuera(self, texto):
+        assert main._texto_con_secreto(texto)
+
+    @pytest.mark.parametrize("texto", [
+        "no me acuerdo de la contraseña, luego te la paso", "la clave es llegar pronto.", "Contraseña cambiada, ya puedes entrar.",
+        "quedamos a las 18:30 en el bar", "el pin de la tarjeta lo tiene mamá", ""])
+    def test_dentro(self, texto):
+        assert not main._texto_con_secreto(texto)

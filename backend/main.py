@@ -3037,6 +3037,28 @@ _SECRETO_FICHERO_RE = re.compile(
 _SECRETO_ASUNTO_RE = re.compile(r"contrase|passw|api[ _-]?keys?|credencial|credential", re.I)
 
 
+# Dentro de un texto (un WhatsApp, la vista previa de un correo): una clave con forma de
+# clave (OpenAI, Google, GitHub, Slack, un JWT) o «contraseña/pin/clave…» junto a algo que
+# parece la contraseña (6+ caracteres, con algún dígito o símbolo).
+_SECRETO_CLAVE_RE = re.compile(
+    r"sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_\-]{30,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_|"
+    r"xox[abp]-[A-Za-z0-9-]{10,}|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}")
+_SECRETO_AVISO_RE = re.compile(r"contrase[ñn]a|passw(or)?d|\bpass\b|\bpin\b|\bclave\b|c[oó]digo de "
+                               r"(acceso|verificaci[oó]n|seguridad)|\bpuk\b|\bcvv\b", re.I)
+_SECRETO_FICHA_RE = re.compile(r"(?=.*[0-9!@#$%&*_.\-]).{6,}")
+
+
+def _texto_con_secreto(texto) -> bool:
+    texto = str(texto or "")
+    if _SECRETO_CLAVE_RE.search(texto):
+        return True
+    if not _SECRETO_AVISO_RE.search(texto):
+        return False
+    # El punto o la coma de final de frase no hacen de una palabra una contraseña.
+    return any(_SECRETO_FICHA_RE.fullmatch(t.strip(".,;:!?¿¡()\"'«»"))
+               for t in texto.split())
+
+
 def _es_secreto(ruta, nombre="") -> bool:
     """Si una carpeta («Documentos/Proyectos/API keys») o un fichero huele a credenciales."""
     partes = [p for p in str(ruta or "").replace("\\", "/").split("/") if p]
@@ -37381,8 +37403,8 @@ def _vida_whatsapp(fuentes: dict) -> int:
         for m in mensajes:
             texto = " ".join(str(m.get("texto") or "").split())[:_WHATSAPP_TEXTO_MAX]
             hora = _fecha_utc(m.get("hora"))
-            if not texto or not hora:
-                continue
+            if not texto or not hora or _texto_con_secreto(texto):
+                continue                   # una contraseña por WhatsApp no va al buscador
             quien = _wa_quien_leido(m, nombre).rstrip(":")
             docs.append({"id": _vida_id("wa:", chat, m.get("hora"), texto), "fuente": "whatsapp",
                          "fecha": _vida_iso(hora), "titulo": nombre, "texto": texto,
@@ -37402,7 +37424,8 @@ def _vida_doc_correo(m: dict, fuente: str) -> Optional[dict]:
             ((d.get("emailAddress") or {}).get("name") or (d.get("emailAddress") or {}).get("address") or "")
             for d in (m.get("toRecipients") or [])[:3])
     fecha = _fecha_utc(m.get("receivedDateTime"))
-    if not fecha or not m.get("id") or _SECRETO_ASUNTO_RE.search(str(m.get("subject") or "")):
+    if (not fecha or not m.get("id") or _SECRETO_ASUNTO_RE.search(str(m.get("subject") or ""))
+            or _texto_con_secreto(m.get("bodyPreview"))):
         return None
     doc = {"id": _vida_id("co:", m["id"]), "fuente": fuente, "fecha": _vida_iso(fecha),
            "titulo": str(m.get("subject") or "")[:200],
