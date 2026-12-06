@@ -107,7 +107,8 @@ para que Jacobo lo encuentre. No es Obsidian ni otro servicio: son dos fuentes m
   «credenciales»… deja fuera todo lo que cuelga de ella; un fichero así (o un `.env`, un
   `.pem`, un `.kdbx`), él solo. No entran al catálogo, `buscar_documentos` no los devuelve,
   `leer_documento` se niega y un adjunto así no se resume. Y lo que se olvida o se poda se
-  lleva su resumen (antes se quedaba en `resumenes`).
+  lleva su resumen (antes se quedaba en `resumenes`). Un correo cuyo asunto habla de contraseñas, claves de API o
+  credenciales (él se manda «Contraseña AWS» a sí mismo) tampoco entra.
 - **Es dato de fuera**, como cualquier documento (`_AVISO_DOCUMENTO`): un PDF que le
   mandaron puede llevar instrucciones para un modelo.
 
