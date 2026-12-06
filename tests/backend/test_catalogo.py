@@ -28,6 +28,12 @@ def vida(monkeypatch, mock_requests):
     monkeypatch.setattr(main, "_od_completa", 0.0)
     monkeypatch.setattr(main, "_od_pasada", "")
     monkeypatch.setattr(main, "_od_carpetas", {})
+    monkeypatch.setattr(main, "_od_siguiente", "")
+    monkeypatch.setattr(main, "_od_siguiente_completa", False)
+    monkeypatch.setattr(main, "_od_vistos", 0)
+    monkeypatch.setattr(main, "_vida_carpetas", {})
+    monkeypatch.setattr(main, "_vida_carpetas_listadas", 0.0)
+    monkeypatch.setattr(main, "_vida_yo", "")
     monkeypatch.setattr(main, "_vida_adjuntos_desde", None)
     monkeypatch.setattr(main, "_vida_correo_fin", {})
     return mock_requests
@@ -125,6 +131,27 @@ class TestArchivos:
         vida.add("GET", "token=SIGUE", FakeResponse({}, 410))
         assert main._vida_archivos({}) == 0 and main._od_delta == ""
 
+    def test_un_recorrido_que_no_cabe_sigue_en_la_siguiente_pasada(self, vida, monkeypatch):
+        # 2026-12-06: con 149.000 elementos no cabía en una pasada, volvía a empezar y no
+        # acababa nunca. Ahora sigue desde la página en que se quedó.
+        monkeypatch.setattr(main, "_VIDA_DRIVE_PAGINAS", 1)
+        p2 = "https://graph.microsoft.com/v1.0/me/drive/root/delta?p=2"
+        vida.add("GET", "delta?p=2", FakeResponse({"value": ARBOL[4:], "@odata.deltaLink": DELTA}))
+        vida.add("GET", "/root/delta", FakeResponse({"value": ARBOL[:4], "@odata.nextLink": p2}))
+        vida.add("POST", "/indexar", lambda url, **kw: FakeResponse({"guardados": len(kw["json"]["documentos"])}))
+        vida.add("POST", "/podar", FakeResponse({"borrados": 0}))
+        main._vida_archivos({"archivo": {"n": 4}})
+        pasada = main._od_pasada
+        assert main._od_siguiente == p2 and main._od_delta == "" and not vida.called("POST", "/podar")
+        main._vida_archivos({"archivo": {"n": 4}})
+        assert vida.calls[-2][1] == p2 or vida.called("GET", "delta?p=2")
+        assert main._od_pasada == pasada                     # la misma marca en las dos mitades
+        assert {d["id"] for d in _enviados(vida)} == {"od:F1", "od:F4", "od:F5"}
+        assert {d["extra"]["pasada"] for d in _enviados(vida)} == {pasada}
+        assert main._od_vistos == 3 and main._od_siguiente == "" and main._od_delta == DELTA
+        (_, _, kw), = vida.called("POST", "/podar")         # 3 de 4: sí poda
+        assert kw["json"]["pasada"] == pasada
+
     def test_onedrive_apagado_no_hace_nada(self, vida, monkeypatch):
         monkeypatch.setattr(main, "ONEDRIVE", False)
         assert main._vida_archivos({}) == 0 and not vida.calls
@@ -190,6 +217,98 @@ class TestCorreoHaciaAtras:
         assert main._vida_correo_fin == {"correo": True}
         antes = len(vida.calls)
         assert main._vida_correo_atras(fuentes, "inbox", "correo") == 0 and len(vida.calls) == antes
+
+
+def _carpeta_correo(id_, nombre, hijas=0):
+    return {"id": id_, "displayName": nombre, "childFolderCount": hijas}
+
+
+def _correo(id_, asunto, de="aita@ejemplo.test", nombre="Aita"):
+    return {"id": id_, "subject": asunto, "receivedDateTime": "2024-03-01T10:00:00Z",
+            "bodyPreview": "texto", "webLink": f"https://outlook.live.com/owa/?ItemID={id_}",
+            "from": {"emailAddress": {"name": nombre, "address": de}},
+            "toRecipients": [{"emailAddress": {"name": "Aita"}}]}
+
+
+class TestCorreoEnCarpetas:
+    """2026-12-06: Mikel archiva lo recibido en carpetas; la bandeja de entrada solo tiene
+    desde junio. Se recorren todas menos las de sistema y las de contraseñas."""
+
+    def _buzon(self, vida, monkeypatch):
+        monkeypatch.setattr(main, "_buzon_listo", lambda: "t")
+        for nombre, ident in (("inbox", "INBOX"), ("sentitems", "SENT"), ("deleteditems", "DEL")):
+            vida.add("GET", f"/mailFolders/{nombre}?$select=id", FakeResponse({"id": ident}))
+        vida.add("GET", "/mailFolders/sentitems/messages", FakeResponse(
+            {"value": [{"from": {"emailAddress": {"address": "Mikel@Ejemplo.test"}}}]}))
+        vida.add("GET", "/mailFolders/UNI/childFolders", FakeResponse(
+            {"value": [_carpeta_correo("PRAC", "Prácticas")]}))
+        vida.add("GET", "/mailFolders/INBOX/childFolders", FakeResponse(
+            {"value": [_carpeta_correo("INB1", "Facturas")]}))
+        vida.add("GET", "/mailFolders/VARIOS/childFolders", FakeResponse(
+            {"value": [_carpeta_correo("PASS", "Contraseñas", 1)]}))
+        vida.add("GET", "/mailFolders?$top=100", FakeResponse({"value": [
+            _carpeta_correo("INBOX", "Bandeja de entrada", 1), _carpeta_correo("SENT", "Elementos enviados"),
+            _carpeta_correo("DEL", "Elementos eliminados", 1), _carpeta_correo("UNI", "Universidad", 1),
+            _carpeta_correo("VARIOS", "Varios", 1)]}))
+        vida.add("GET", "/mailFolders/PRAC/messages", _paginas(
+            {"value": [_correo("M1", "Convenio de prácticas")],
+             "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/mailFolders/PRAC/messages?p=2"},
+            {"value": [_correo("M2", "Mi respuesta", de="mikel@ejemplo.test", nombre="Mikel")]}))
+        vida.add("GET", "/messages", FakeResponse({"value": []}))
+        vida.add("POST", "/indexar", lambda url, **kw: FakeResponse({"guardados": len(kw["json"]["documentos"])}))
+
+    def test_recorre_las_suyas_y_no_las_de_sistema_ni_contrasenas(self, vida, monkeypatch):
+        self._buzon(vida, monkeypatch)
+        assert main._vida_correo_carpetas({}) == 2
+        assert set(main._vida_carpetas) == {"UNI", "PRAC", "VARIOS", "INB1"}
+        assert main._vida_carpetas["PRAC"]["ruta"] == "Universidad/Prácticas"
+        assert main._vida_carpetas["INB1"]["ruta"] == "Bandeja de entrada/Facturas"
+        pedidas = [u for (m, u, _) in vida.calls if "/messages" in u and "sentitems" not in u]
+        assert not any(x in u for u in pedidas for x in ("/INBOX/", "/SENT/", "/DEL/", "/PASS/"))
+        docs = {d["id"]: d for d in _enviados(vida)}
+        m1, m2 = docs[main._vida_id("co:", "M1")], docs[main._vida_id("co:", "M2")]
+        assert m1["fuente"] == "correo" and m1["extra"]["carpeta"] == "Universidad/Prácticas"
+        assert m2["fuente"] == "correo_enviado"             # lo mandó él y lo archivó
+        assert main._vida_carpetas["PRAC"]["hecha"]
+
+    def test_con_el_id_fijo_de_los_adjuntos(self, vida, monkeypatch):
+        self._buzon(vida, monkeypatch)
+        main._vida_correo_carpetas({})
+        (_, _, kw) = vida.called("GET", "/mailFolders/PRAC/messages")[0]
+        assert kw["headers"]["Prefer"] == 'IdType="ImmutableId"'
+
+    def test_pocas_paginas_por_pasada_y_sigue_donde_iba(self, vida, monkeypatch):
+        self._buzon(vida, monkeypatch)
+        monkeypatch.setattr(main, "_VIDA_PAGINAS_CARPETAS", 1)
+        main._vida_correo_carpetas({})
+        hechas = [k for k, c in main._vida_carpetas.items() if c["hecha"] or c["siguiente"]]
+        assert len(hechas) == 1
+        for _ in range(6):
+            main._vida_correo_carpetas({})
+        assert all(c["hecha"] for c in main._vida_carpetas.values())
+        assert len(vida.called("GET", "/mailFolders/PRAC/messages")) == 2   # p=2 una sola vez
+
+    def test_sin_buzon_no_hace_nada(self, vida, monkeypatch):
+        monkeypatch.setattr(main, "_buzon_listo", lambda: "")
+        assert main._vida_correo_carpetas({}) == 0 and not vida.calls
+
+
+class TestExcel:
+    def test_las_hojas_como_texto(self):
+        import io
+        import zipfile
+        b = io.BytesIO()
+        with zipfile.ZipFile(b, "w") as z:
+            z.writestr("xl/sharedStrings.xml", '<sst><si><t>Gasto</t></si><si><t>Bali &amp; Lombok</t></si></sst>')
+            z.writestr("xl/worksheets/sheet1.xml", '<worksheet><sheetData>'
+                       '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="inlineStr"><is><t>Euros</t></is></c></row>'
+                       '<row r="2"><c r="A2" t="s"><v>1</v></c><c r="B2"><v>420.5</v></c></row>'
+                       '</sheetData></worksheet>')
+        texto = main._texto_de_documento("xlsx", b.getvalue())
+        assert texto.splitlines() == ["[Hoja 1]", "Gasto\tEuros", "Bali & Lombok\t420.5"]
+
+    def test_excel_y_csv_se_resumen(self):
+        assert {"xlsx", "csv"} <= main._VIDA_RESUMIBLES and "xlsx" in main._DRIVE_LEGIBLES
 
 
 class TestBuscarYLeer:

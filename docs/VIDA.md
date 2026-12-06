@@ -75,10 +75,24 @@ para que Jacobo lo encuentre. No es Obsidian ni otro servicio: son dos fuentes m
 - **Cómo se recorre.** OneDrive por `delta`: entero al arrancar y cada
   `VIDA_ARCHIVOS_COMPLETA_H` (24 h), y lo que no se vio en un repaso entero se poda
   (`/podar`; nunca si el repaso trae menos de la mitad de lo que había). Entre medias, solo
-  lo que cambió, y lo borrado se olvida. Los adjuntos van hacia delante desde el año 2000,
+  lo que cambió, y lo borrado se olvida. Un recorrido no tiene por qué caber en una pasada
+  (son ~149.000 elementos y cada pasada lee como mucho `_VIDA_DRIVE_PAGINAS` páginas): el
+  `nextLink` se guarda y la siguiente sigue desde ahí («OneDrive a medias» en el log); la
+  poda solo se hace al llegar al final. Antes del 2026-12-06 no había cursor y el recorrido
+  volvía a empezar en cada pasada, así que no terminaba nunca y el delta no se guardaba:
+  OneDrive estuvo congelado del 29/11 al 06/12. Los adjuntos van hacia delante desde el año 2000,
   de 250 correos en 250 por pasada; el correo normal, además, se rellena **hacia atrás**
   desde el más antiguo que hay (`primero` en `/salud`) hasta que Graph no da más.
-- **El resumen lo pone Qwen.** Lo legible (PDF, Word, PowerPoint, texto, markdown, hasta
+- **Las carpetas del buzón.** Mikel archiva lo recibido en carpetas suyas (Universidad,
+  Viajes, Revolut…), así que la bandeja de entrada solo llega a junio. Cada pasada lee hasta
+  `_VIDA_PAGINAS_CARPETAS` páginas de 50 de esas carpetas, con un cursor por carpeta, y las
+  vuelve a listar cada `_VIDA_CARPETAS_CADA_H` (24 h). Entran como `correo` (o
+  `correo_enviado` si lo mandó él) con `extra.carpeta` («Viajes/Tailandia»), y con el mismo
+  id que daría la bandeja (ids inmutables), así que no se duplican. No se leen la bandeja ni
+  Enviados (ya van aparte, pero sí sus subcarpetas), ni las de sistema (borradores,
+  eliminados, no deseado…), ni ninguna carpeta que se llame «contraseñas»/«password», con
+  todo lo que cuelgue de ella.
+- **El resumen lo pone Qwen.** Lo legible (PDF, Word, PowerPoint, Excel, CSV, texto, markdown, hasta
   `ONEDRIVE_MAX_BYTES`) queda pendiente (`/pendientes`). El taller lo pide por
   `GET /taller/documentos`, lo lee por `GET /taller/documento` y devuelve el resumen por
   `POST /taller/resumen`; jacobo lo guarda aparte por `id` y `version` (el `cTag` de
