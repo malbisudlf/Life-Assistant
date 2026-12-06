@@ -9508,8 +9508,9 @@ export default function Dashboard() {
             <div style={s.clock} className="clock">{hh}:{mm}</div>
             <div style={s.date}>{dateStr}</div>
           </div>
-          <div style={{ display: "flex", alignItems: "flex-end", gap: 12 }}>
-            <div className="header-controls" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <div style={{ display: "flex", alignItems: "flex-end", gap: 12, minWidth: 0 }}>
+            {/* En móvil no caben todos en una fila: pasan a otra en vez de desbordar. */}
+            <div className="header-controls" style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", justifyContent: "flex-end" }}>
               {/* La zona dev, en una esquinita y sin llamar la atención: se entra a
                   diario mientras se desarrolla y nunca durante el uso normal. */}
               <button onClick={() => setZonaDev(true)} title="Zona de desarrollo" aria-label="Zona de desarrollo" style={{
@@ -10793,7 +10794,7 @@ export default function Dashboard() {
 const s = {
   dashboard: { display: "flex", flexDirection: "column", minHeight: "100vh", padding: 20, gap: 16, background: "var(--bg)" },
   headerBloque: { display: "flex", flexDirection: "column", gap: 12, paddingBottom: 16, borderBottom: "0.5px solid var(--border)", minWidth: 0 },
-  header: { display: "flex", justifyContent: "space-between", alignItems: "flex-end" },
+  header: { display: "flex", justifyContent: "space-between", alignItems: "flex-end", gap: 12 },
   clock: { fontFamily: "'DM Mono', monospace", fontSize: 56, fontWeight: 400, letterSpacing: -2, color: "var(--text)", lineHeight: 1 },
   date: { fontSize: 15, color: "var(--muted)", marginTop: 4, letterSpacing: "0.05em", textTransform: "uppercase" },
   card: { background: "var(--surface)", border: "0.5px solid var(--border)", borderRadius: 12, padding: "16px 20px", boxSizing: "border-box", width: "100%" },
