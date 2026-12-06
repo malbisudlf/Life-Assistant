@@ -3032,6 +3032,11 @@ _SECRETO_FICHERO_RE = re.compile(
     r"(^|[^a-z])tokens?([^a-z]|$)|(^|[^a-z])secrets?([^a-z]|$)|^\.env(\.|$)|\.(pem|key|p12|pfx|kdbx)$", re.I)
 
 
+# Un correo con asunto así (Mikel se manda a sí mismo «Contraseña AWS», «Contraseña
+# PayPal»…) no entra en el catálogo: su vista previa ES la contraseña.
+_SECRETO_ASUNTO_RE = re.compile(r"contrase|passw|api[ _-]?keys?|credencial|credential", re.I)
+
+
 def _es_secreto(ruta, nombre="") -> bool:
     """Si una carpeta («Documentos/Proyectos/API keys») o un fichero huele a credenciales."""
     partes = [p for p in str(ruta or "").replace("\\", "/").split("/") if p]
@@ -37342,7 +37347,7 @@ def _vida_doc_correo(m: dict, fuente: str) -> Optional[dict]:
             ((d.get("emailAddress") or {}).get("name") or (d.get("emailAddress") or {}).get("address") or "")
             for d in (m.get("toRecipients") or [])[:3])
     fecha = _fecha_utc(m.get("receivedDateTime"))
-    if not fecha or not m.get("id"):
+    if not fecha or not m.get("id") or _SECRETO_ASUNTO_RE.search(str(m.get("subject") or "")):
         return None
     doc = {"id": _vida_id("co:", m["id"]), "fuente": fuente, "fecha": _vida_iso(fecha),
            "titulo": str(m.get("subject") or "")[:200],

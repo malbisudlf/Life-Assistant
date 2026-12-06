@@ -104,3 +104,17 @@ class TestOlvidarEsEntero:
         i = self._con_resumen()
         assert i.podar("archivo", "P2") == 1
         assert self._resumenes(i) == {"od:2"}
+
+
+class TestCorreos:
+    @pytest.mark.parametrize("asunto", ["Contraseña AWS", "Contraseña keypass CAF", "Mi password",
+                                        "API key de Gemini", "Credenciales del servidor"])
+    def test_un_correo_de_contrasenas_no_entra(self, asunto):
+        m = {"id": "M1", "subject": asunto, "receivedDateTime": "2026-04-14T10:00:00Z",
+             "bodyPreview": "la de siempre", "toRecipients": []}
+        assert main._vida_doc_correo(m, "correo_enviado") is None
+
+    def test_uno_normal_si(self):
+        m = {"id": "M1", "subject": "Billetes a Bangkok", "receivedDateTime": "2026-04-14T10:00:00Z",
+             "bodyPreview": "adjunto", "from": {"emailAddress": {"name": "Thai"}}}
+        assert main._vida_doc_correo(m, "correo")["titulo"] == "Billetes a Bangkok"
