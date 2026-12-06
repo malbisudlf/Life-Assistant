@@ -1,0 +1,106 @@
+"""Claves y contraseñas fuera del catálogo y de `leer_documento` (2026-12-06).
+
+La carpeta «Proyectos/API keys» de OneDrive estaba indexada y Qwen había copiado las claves
+en sus resúmenes: ni el catálogo, ni la búsqueda, ni la lectura deben tocar algo así, y lo
+olvidado tiene que irse con su resumen.
+"""
+import os
+import sys
+
+import pytest
+
+import main
+from conftest import FakeResponse
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "vida"))
+
+from indice import Indice  # noqa: E402
+
+
+class TestEsSecreto:
+    @pytest.mark.parametrize("ruta,nombre", [
+        ("Documents/Documentos/Proyectos/API keys", "OpenAI.txt"),
+        ("Varios/Contraseñas", "bancos.docx"),
+        ("Proyectos/secrets", "x.txt"),
+        ("Proyectos", "Life_Assistant_Github_Token.txt"),
+        ("Proyectos", "HA long lived token Fly.io.txt"),
+        ("Proyectos", "Gemini api key.txt"),
+        ("Proyectos", "Client_secret_OpenCode.json"),
+        ("Proyectos/app", ".env"),
+        ("Proyectos/app", ".env.local"),
+        ("Varios", "claves.kdbx"),
+    ])
+    def test_huele_a_claves(self, ruta, nombre):
+        assert main._es_secreto(ruta, nombre)
+
+    @pytest.mark.parametrize("ruta,nombre", [
+        ("Universidad/NLP", "Tokenization.pdf"),
+        ("Universidad/NLP", "Tokenizers y embeddings.pptx"),
+        ("Mikel", "Mikel - trabajos becario y roadmap cv y github v2.pdf"),
+        ("Documentos/Seguros", "Póliza coche.pdf"),
+        ("Proyectos/env-tools", "README.md"),
+    ])
+    def test_lo_normal_no(self, ruta, nombre):
+        assert not main._es_secreto(ruta, nombre)
+
+
+class TestCatalogo:
+    def test_ni_la_carpeta_ni_lo_que_cuelga_entran(self, monkeypatch):
+        monkeypatch.setattr(main, "_od_carpetas", {"P": ("Proyectos", ""), "K": ("API keys", "P"),
+                                                   "S": ("viejas", "K")})
+        it = lambda nombre, padre: {"id": "X!" + nombre, "name": nombre, "size": 100, "file": {},
+                                    "lastModifiedDateTime": "2026-01-01T00:00:00Z",
+                                    "parentReference": {"id": padre}}
+        assert main._vida_doc_archivo(it("OpenAI.txt", "K")) is None
+        assert main._vida_doc_archivo(it("antigua.txt", "S")) is None
+        assert main._vida_doc_archivo(it("Github_Token.txt", "P")) is None
+        assert main._vida_doc_archivo(it("notas.txt", "P"))["extra"]["legible"]
+
+
+@pytest.fixture
+def encendido(monkeypatch, graph_token):
+    monkeypatch.setattr(main, "ONEDRIVE", True)
+
+
+class TestBuscarYLeer:
+    def test_la_busqueda_no_los_devuelve(self, encendido, mock_requests):
+        mock_requests.add("GET", "/root/search", FakeResponse({"value": [
+            {"id": "F!1", "name": "OpenAI.txt", "file": {}, "size": 10,
+             "parentReference": {"path": "/drive/root:/Documents/Documentos/Proyectos/API keys"}},
+            {"id": "F!2", "name": "Mi token.txt", "file": {}, "size": 10},
+            {"id": "F!3", "name": "Notas.txt", "file": {}, "size": 10},
+        ]}))
+        assert [d["id"] for d in main._j_buscar_documentos("openai")["documentos"]] == ["F!3"]
+
+    def test_leer_uno_se_niega_sin_descargarlo(self, encendido, mock_requests):
+        mock_requests.add("GET", "/items/F!1?", FakeResponse({
+            "id": "F!1", "name": "OpenAI.txt", "size": 10, "file": {}, "webUrl": "https://od/x",
+            "parentReference": {"path": "/drive/root:/Documents/Documentos/Proyectos/API keys"}}))
+        r = main._j_leer_documento("od:F!1")
+        assert "claves" in r["error"] and "texto" not in r
+        assert mock_requests.called("GET", "/content") == []
+
+
+class TestOlvidarEsEntero:
+    def _con_resumen(self):
+        i = Indice()
+        i.guardar([{"id": "od:1", "fuente": "archivo", "fecha": "2026-01-01T00:00:00Z",
+                    "titulo": "OpenAI.txt", "texto": "texto", "extra": {"version": "v1", "pasada": "P1"}},
+                   {"id": "od:2", "fuente": "archivo", "fecha": "2026-01-01T00:00:00Z",
+                    "titulo": "Notas.txt", "texto": "texto", "extra": {"version": "v1", "pasada": "P2"}}])
+        i.resumir("od:1", "v1", "La clave es sk-loquesea")
+        i.resumir("od:2", "v1", "Unas notas")
+        return i
+
+    def _resumenes(self, i):
+        return {r[0] for r in i._db.execute("select id from resumenes")}
+
+    def test_olvidar_se_lleva_el_resumen(self):
+        i = self._con_resumen()
+        assert i.olvidar(ids=["od:1"]) == 1
+        assert self._resumenes(i) == {"od:2"}
+
+    def test_podar_tambien(self):
+        i = self._con_resumen()
+        assert i.podar("archivo", "P2") == 1
+        assert self._resumenes(i) == {"od:2"}

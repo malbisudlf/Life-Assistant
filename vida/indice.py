@@ -284,6 +284,7 @@ class Indice:
             cur = self._db.execute(
                 "delete from docs where fuente = ? and coalesce(json_extract(extra, '$.pasada'), '') != ?",
                 (fuente, pasada))
+            self._sin_huerfanos()
             self._db.commit()
             return cur.rowcount
 
@@ -386,5 +387,11 @@ class Indice:
                 cur = self._db.execute("delete from docs where fuente = ?", (fuente,))
             else:
                 return 0
+            self._sin_huerfanos()
             self._db.commit()
             return cur.rowcount
+
+    def _sin_huerfanos(self) -> None:
+        """El resumen de un documento que ya no está se va con él: puede llevar lo que el
+        documento decía, y lo olvidado tiene que olvidarse entero."""
+        self._db.execute("delete from resumenes where id not in (select id from docs)")
