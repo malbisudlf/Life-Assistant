@@ -1,4 +1,4 @@
-# El buscador de la vida en jacobo. Se copia a mano a ~/vida/servicio/ con su .env
+# El buscador de la vida y el cerebro en jacobo. Se copia a mano a ~/vida/servicio/ con su .env
 # (VIDA_TOKEN, chmod 600) y se levanta con `docker compose up -d --build`. El índice vive
 # en ~/vida/datos (crearla antes, del usuario 1000). Ver docs/VIDA.md.
 services:
@@ -27,6 +27,37 @@ services:
       timeout: 10s
       start_period: 20s
       retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+  # El cerebro (cerebro.py): entidades con Qwen y el vault de Obsidian en ~/cerebro/vault.
+  # Lee vida.db sin tocarla (la abre en solo lectura); su .env aparte, `cerebro.env`, con
+  # JACOBO_CLAVE (chmod 600). Red del host para llegar al Qwen de 127.0.0.1:8092; no escucha
+  # en ningún puerto. Ver docs/VIDA.md, «El cerebro».
+  cerebro:
+    image: vida:local
+    container_name: cerebro
+    restart: unless-stopped
+    command: ["python3", "cerebro.py"]
+    env_file: cerebro.env
+    environment:
+      VIDA_DB: /datos/vida.db
+      CEREBRO_DIR: /cerebro
+    user: "1000:1000"
+    read_only: true
+    network_mode: host
+    tmpfs:
+      - /tmp
+    volumes:
+      - ${HOME}/vida/datos:/datos
+      - ${HOME}/cerebro:/cerebro
+    depends_on:
+      - vida
+    cpus: 1
+    mem_limit: 384m
     logging:
       driver: json-file
       options:
