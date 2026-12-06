@@ -3401,17 +3401,32 @@ def _taller_documentos_recientes() -> list:
     return documentos
 
 
+# La línea con la que un resumen dice cómo lo buscaría Mikel («Se busca como: currículum,
+# hoja de vida, CV…»): el índice es por palabras, y sin ella «curriculum» no encontraba su
+# CV, que no la usa (2026-12-06). Los resúmenes de antes se completan sin releer el documento.
+TALLER_MARCA_BUSQUEDAS = "Se busca como:"
+
+
 def _taller_pendientes_catalogo() -> list:
-    """Lo legible del catálogo que aún no tiene resumen de su versión, lo más nuevo antes."""
+    """Lo legible del catálogo que aún no tiene resumen de su versión, lo más nuevo antes; si
+    no queda nada, los resúmenes sin «Se busca como», con el resumen (`resumen_actual`)."""
     r = _vida("/pendientes", {"fuentes": ["archivo", "adjunto"], "limite": 60})
+    completar = not (r.get("documentos") or [])
+    if completar:
+        r = _vida("/pendientes", {"fuentes": ["archivo", "adjunto"], "limite": 60,
+                                  "sin": TALLER_MARCA_BUSQUEDAS})
     documentos = []
     for x in r.get("documentos") or []:
         extra = x.get("extra") if isinstance(x.get("extra"), dict) else {}
         if not x.get("id") or not extra.get("version"):
             continue
-        documentos.append({"id": x["id"], "nombre": x.get("titulo") or "", "modificado": extra["version"],
-                           "url": extra.get("url") or "", "fuente": x.get("fuente"),
-                           "donde": extra.get("donde") or ""})
+        doc = {"id": x["id"], "nombre": x.get("titulo") or "", "modificado": extra["version"],
+               "url": extra.get("url") or "", "fuente": x.get("fuente"), "donde": extra.get("donde") or ""}
+        if completar:
+            if not x.get("fragmento"):
+                continue
+            doc["resumen_actual"] = str(x["fragmento"])
+        documentos.append(doc)
     return documentos
 
 
