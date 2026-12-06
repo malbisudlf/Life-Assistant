@@ -82,6 +82,9 @@ SINONIMOS = {"san sebastian": "donostia", "estados unidos": "ee uu", "usa": "ee 
 CONOCIDAS_MAX = 160
 RELACIONADOS_MAX = 6
 RARA_DF = 5
+# Por si algo con claves llegó al catálogo (el backend ya no lo manda): ni nota ni Qwen.
+SECRETO_RE = re.compile(r"api[ _-]?keys?|client[ _-]?secret|contrase|passwords?|credencial|credential|"
+                        r"(^|[^a-z])(tokens?|secrets?)([^a-z]|$)", re.I)
 CORREO_VERSION = "c1"            # cambiarla vuelve a pasar los correos por Qwen
 CORREO_FUERA = ("newsletters",)  # carpetas del buzón (por su primer tramo) que no son notas
 NOMBRE_MAX = 80
@@ -333,9 +336,11 @@ def documentos(vida: sqlite3.Connection) -> list:
             extra = json.loads(f["extra"] or "{}")
         except ValueError:
             extra = {}
+        if not isinstance(extra, dict) or SECRETO_RE.search(f"{extra.get('donde', '')}/{f['titulo']}"):
+            continue
         salida.append({"id": f["id"], "fuente": f["fuente"], "fecha": f["fecha"],
                        "titulo": f["titulo"] or "", "quien": f["quien"] or "",
-                       "extra": extra if isinstance(extra, dict) else {},
+                       "extra": extra,
                        "resumen": f["resumen"] or "", "version": f["version"] or ""})
     # Los correos archivados en sus carpetas: el «resumen» son sus primeras líneas.
     for f in vida.execute(
@@ -347,7 +352,7 @@ def documentos(vida: sqlite3.Connection) -> list:
         except ValueError:
             extra = {}
         carpeta = str(extra.get("carpeta") or "")
-        if plano(carpeta.split("/")[0]) in CORREO_FUERA:
+        if plano(carpeta.split("/")[0]) in CORREO_FUERA or SECRETO_RE.search(carpeta):
             continue
         extra["donde"] = "Correo › " + carpeta.replace("/", " › ")
         salida.append({"id": f["id"], "fuente": f["fuente"], "fecha": f["fecha"],

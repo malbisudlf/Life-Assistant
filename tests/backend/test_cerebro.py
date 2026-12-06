@@ -274,3 +274,13 @@ class TestCorreosArchivados:
         for ruta, texto in notas.items():
             for destino in re.findall(r"\[\[([^\]|]+)", texto):
                 assert destino in existentes, f"{ruta} enlaza a «{destino}», que no existe"
+
+
+def test_lo_que_huele_a_claves_no_es_nota():
+    def rellenar(i):
+        i.guardar([_doc("od:k", "OpenAI.txt", donde="OneDrive/Documents/Documentos/Proyectos/API keys"),
+                   _doc("od:t", "Github_Token.txt", donde="OneDrive/Proyectos")])
+        i.resumir("od:k", "v1", "Una clave de OpenAI.")
+        i.resumir("od:t", "v1", "Un token de GitHub.")
+    ids = {d["id"] for d in cerebro.documentos(_indice(rellenar))}
+    assert "od:k" not in ids and "od:t" not in ids and "od:1" in ids
