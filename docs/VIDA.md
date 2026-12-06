@@ -129,6 +129,16 @@ pide que no copie contraseñas, códigos ni números; si la descripción lo pare
 se describen. Un resumen vacío marca «ya se intentó» (sin miniatura, carpeta fuera).
 El cerebro no hace notas de las fotos: la crónica cuenta lo que se ve en ellas.
 
+## Fotos y documentos de WhatsApp (2026-12-06)
+
+El puente (HomeLab, `caja/whatsapp/medios.go`) describe las fotos que llegan de la agenda
+y de los grupos con el mismo modelo de visión (`PUENTE_VISION_URL`): el mensaje pasa de
+«[foto] pie» a «[foto: lo que se ve] pie», y así entra en el buscador como cualquier
+mensaje. De los documentos guarda solo la llave para bajarlos; el backend
+(`_vida_whatsapp_docs`) pide la lista (`/documentos`), baja cada uno legible a memoria
+(`/documento`), saca el texto y lo indexa como WhatsApp («[documento: X] lo que dice»),
+salvo si lleva una clave o «contraseña: X» (`_texto_largo_con_secreto`).
+
 ## WhatsApp y correos con contraseñas (2026-12-06)
 
 Un WhatsApp o la vista previa de un correo con una clave con forma de clave (OpenAI,

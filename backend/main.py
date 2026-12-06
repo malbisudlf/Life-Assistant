@@ -37418,6 +37418,75 @@ def _vida_whatsapp(fuentes: dict) -> int:
     return total
 
 
+# En un documento largo, «contraseña» y una fecha cualquiera no son una contraseña: aquí
+# solo cuenta la clave con forma de clave o «contraseña: X» (o pin, clave, código…).
+_SECRETO_ASIGNADO_RE = re.compile(
+    r"\b(contrase[ñn]a|passw(or)?d|pass|pin|clave|c[oó]digo|usuario y contrase[ñn]a)\b"
+    r"(\s+de\s+\w+)?\s*[:=]\s*\S{4,}", re.I)
+_vida_wa_docs_desde: Optional[datetime] = None
+
+
+def _texto_largo_con_secreto(texto) -> bool:
+    texto = str(texto or "")
+    return bool(_SECRETO_CLAVE_RE.search(texto) or _SECRETO_ASIGNADO_RE.search(texto))
+
+
+def _vida_whatsapp_docs(fuentes: dict) -> int:
+    """Los documentos que llegan por WhatsApp (de la agenda y de los grupos), con su texto:
+    el puente guarda la llave y los baja a memoria cuando se le piden (`/documento`). Lo
+    que no se sabe leer, pesa demasiado, se llama como un fichero de claves o lleva una
+    contraseña dentro no entra. Pedido por Mikel el 2026-12-06."""
+    global _vida_wa_docs_desde
+    desde = _vida_wa_docs_desde or (_vida_desde(fuentes, "whatsapp") - timedelta(days=30))
+    try:
+        lista = _whatsapp("GET", "/documentos", {"desde": _vida_iso(desde), "limite": 100}).get("documentos") or []
+        if not lista:
+            return 0
+        chats = {}
+        for x in _whatsapp("GET", "/chats", {"q": "", "limite": 50}).get("chats") or []:
+            chat = _wa_chat_valido(x.get("chat"))
+            if chat and (chat.endswith("@g.us") or x.get("en_agenda")):
+                chats[chat] = _wa_nombre_seguro(x, chat)
+    except WhatsappNoContesta:
+        return 0                      # un puente sin /documentos todavía, o parado
+    docs = []
+    for d in lista:
+        hora = _fecha_utc(d.get("hora"))
+        if not hora:
+            continue
+        chat, nombre = _wa_chat_valido(d.get("chat")), str(d.get("nombre") or "")[:200]
+        extension = _drive_extension(nombre)
+        if (chat in chats and extension in _DRIVE_LEGIBLES and not _es_secreto("", nombre)
+                and 0 < int(d.get("tam") or 0) <= ONEDRIVE_MAX_BYTES):
+            try:
+                r = http.get(f"{WHATSAPP_PUENTE_URL}/documento", params={"chat": chat, "id": d.get("id")},
+                             headers={"X-Auth-Token": WHATSAPP_PUENTE_TOKEN}, timeout=60, stream=True)
+            except requests.RequestException as e:
+                logger.warning("Vida: el puente no da un documento (%s)", type(e).__name__)
+                break
+            if r.status_code >= 500:
+                r.close()
+                break                 # se reintenta en la próxima pasada
+            datos = _descarga_acotada(r, ONEDRIVE_MAX_BYTES) if r.status_code < 300 else None
+            if r.status_code >= 300:
+                r.close()
+            texto = ""
+            if datos:
+                try:
+                    texto = " ".join(_texto_de_documento(extension, datos).split())
+                except Exception as e:   # noqa: BLE001 — un PDF roto no para a los demás
+                    logger.info("Vida: un documento de WhatsApp no se pudo leer (%s)", type(e).__name__)
+            if texto and not _texto_largo_con_secreto(texto):
+                autor = {"mio": d.get("mio"), "autor": d.get("autor")}
+                docs.append({"id": _vida_id("wd:", chat, d.get("id")), "fuente": "whatsapp",
+                             "fecha": _vida_iso(hora), "titulo": chats[chat],
+                             "texto": f"[documento: {nombre}] {texto}"[:3900],
+                             "quien": _wa_quien_leido(autor, chats[chat]).rstrip(":"),
+                             "extra": {"chat": chat, "documento": nombre}})
+        _vida_wa_docs_desde = hora
+    return _vida_mandar(docs)
+
+
 def _vida_doc_correo(m: dict, fuente: str) -> Optional[dict]:
     """Un correo de Graph como documento del buscador (o None si le falta lo básico)."""
     if fuente == "correo":
@@ -37954,6 +38023,7 @@ def _vida_pasada() -> dict:
     fuentes = _vida("/salud").get("fuentes") or {}
     hechos: dict = {}
     trabajos = [("whatsapp", lambda: _vida_whatsapp(fuentes) if _whatsapp_configurado() else 0),
+                ("whatsapp_docs", lambda: _vida_whatsapp_docs(fuentes) if _whatsapp_configurado() else 0),
                 ("correo", lambda: _vida_correo(fuentes, "inbox", "correo")),
                 ("correo_enviado", lambda: _vida_correo(fuentes, "sentitems", "correo_enviado")),
                 ("agenda", lambda: _vida_agenda(fuentes)),
