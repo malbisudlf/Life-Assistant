@@ -640,6 +640,11 @@ JACOBO_MAX_HISTORIAL = int(os.getenv("JACOBO_MAX_HISTORIAL", "40"))
 JACOBO_MAX_TEXTO     = int(os.getenv("JACOBO_MAX_TEXTO", "120000"))     # caracteres por mensaje
 JACOBO_MAX_CUERPO    = int(os.getenv("JACOBO_MAX_CUERPO", str(8 * 1024 * 1024)))
 JACOBO_MAX_ARCHIVO   = int(os.getenv("JACOBO_MAX_ARCHIVO", str(20 * 1024 * 1024)))
+# La sección Router (docs/ROUTER.md): el servicio `router/` de caja, fuera de Docker. Token
+# propio, solo de cabecera y fail-closed: sin él, la sección dice que falta y no hace nada.
+ROUTER_URL        = os.getenv("ROUTER_URL", "").strip().rstrip("/")
+ROUTER_TOKEN      = os.getenv("ROUTER_TOKEN", "")
+ROUTER_MAX_CUERPO = 1024 * 1024
 # Los modelos de OpenAI que ofrece el selector de la sección, además de los del entorno.
 JACOBO_MODELOS_OPENAI = os.getenv("JACOBO_MODELOS_OPENAI", "gpt-5-mini,gpt-6-luna")
 JACOBO_NOTA_SISTEMA  = (
@@ -1475,6 +1480,8 @@ def _tope_de_cuerpo(ruta: str) -> int:
         # y las imágenes del turno. Y el archivo tal cual, para sacarle el texto.
         "/jacobo/chat":          JACOBO_MAX_CUERPO,
         "/jacobo/extraer":       JACOBO_MAX_ARCHIVO + 64 * 1024,
+        # La sección Router: la petición (hasta 60.000 caracteres) y 12 turnos de historial.
+        "/router/trabajos":      ROUTER_MAX_CUERPO,
     }
     return max(excepciones.get(ruta, 0), MAX_BODY_BYTES)
 
@@ -45708,6 +45715,132 @@ def jacobo_modelos(credentials: HTTPAuthorizationCredentials = Depends(verify_to
     return {"jacobo": {"encendido": encendido, "modelos": en_jacobo},
             "openai": de_openai,
             "esfuerzos": ["rapido", "pensar", "a_fondo"]}
+
+
+# ── La sección Router: Haiku decide si lo hace Qwen o Opus de jefe ─────────────
+# El trabajo lo hace el servicio `router/` de caja (fuera de Docker, con la suscripción de
+# Claude Code iniciada allí). Aquí solo se valida, se reenvía y se retransmite. Cada
+# petición es un TRABAJO que vive en el router y no en esta conexión: un encargo de Opus
+# con la cuadrilla puede tardar media hora, y el navegador se vuelve a enganchar con
+# `desde` cuando vuelve. Ver docs/ROUTER.md.
+#
+# El router ejecuta trabajo sin lista blanca posible (lo que diga Opus, y las comprobaciones
+# de la cuadrilla), así que solo se llega a él con un JWT de usuario, que es justo lo que
+# este endpoint garantiza, y desde aquí con `ROUTER_TOKEN`. Ninguna herramienta de Jarvis
+# lo llama: lo propone un modelo, no lo aprueba nadie.
+_ROUTER_ID_RE = r"^[0-9a-f]{12}$"
+
+
+class RouterTurno(BaseModel):
+    rol:   Literal["user", "assistant"]
+    texto: str = Field(max_length=20000)
+
+
+class RouterIn(BaseModel):
+    texto:         str = Field(min_length=1, max_length=60000)
+    modo:          str = Field(default="auto", pattern=r"^(auto|qwen|opus)$")
+    proyecto:      str = Field(default="", pattern=r"^([A-Za-z0-9][A-Za-z0-9._-]{0,63})?$")
+    sesion_claude: str = Field(default="", pattern=r"^([0-9a-f-]{36})?$")
+    historial:     list[RouterTurno] = Field(default_factory=list, max_length=12)
+
+
+def _router(metodo: str, ruta: str, **kw):
+    """Una petición al router de caja. 503 si falta configurarlo; 502 si no contesta."""
+    if not (ROUTER_URL and ROUTER_TOKEN):
+        raise HTTPException(status_code=503, detail="El router no está configurado (ROUTER_URL y ROUTER_TOKEN)")
+    try:
+        r = getattr(http, metodo.lower())(f"{ROUTER_URL}{ruta}", headers={"Authorization": f"Bearer {ROUTER_TOKEN}"},
+                         timeout=kw.pop("timeout", 10), **kw)
+    except requests.RequestException as e:
+        logger.warning("Router: no contesta (%s)", type(e).__name__)
+        raise HTTPException(status_code=502, detail="El router de caja no contesta")
+    if r.status_code == 401:
+        r.close()
+        logger.error("Router: rechaza el token (¿ROUTER_TOKEN distinto en los dos lados?)")
+        raise HTTPException(status_code=502, detail="El router rechaza el token del backend")
+    return r
+
+
+def _router_json(r) -> dict:
+    try:
+        datos = r.json()
+    except ValueError:
+        datos = {}
+    if r.status_code >= 300:
+        # Los errores del router son frases propias y cortas («no conozco el proyecto…»).
+        raise HTTPException(status_code=r.status_code if r.status_code < 500 else 502,
+                            detail=str(datos.get("error") or f"el router respondió {r.status_code}")[:200])
+    return datos
+
+
+@app.post("/router/trabajos")
+def router_crear(body: RouterIn, request: Request,
+                 credentials: HTTPAuthorizationCredentials = Depends(verify_token)):
+    """Crea un trabajo en el router y devuelve su `id`; los eventos, en `/eventos`."""
+    _check_rate("jarvis", _client_ip(request), JARVIS_MAX_REQUESTS, JARVIS_WINDOW_SECONDS)
+    return _router_json(_router("POST", "/trabajos", json=body.model_dump()))
+
+
+@app.get("/router/trabajos")
+def router_lista(credentials: HTTPAuthorizationCredentials = Depends(verify_token)):
+    return _router_json(_router("GET", "/trabajos"))
+
+
+@app.get("/router/proyectos")
+def router_proyectos(credentials: HTTPAuthorizationCredentials = Depends(verify_token)):
+    return _router_json(_router("GET", "/proyectos"))
+
+
+@app.get("/router/estado")
+def router_estado(credentials: HTTPAuthorizationCredentials = Depends(verify_token)):
+    """Si el router contesta, si Qwen está encendido y cuántos trabajos hay en marcha. Nunca
+    falla: es lo que pinta el piloto de la sección."""
+    try:
+        return {"router": True, **_router_json(_router("GET", "/estado", timeout=6))}
+    except HTTPException as e:
+        return {"router": False, "detalle": e.detail}
+
+
+@app.post("/router/trabajos/{tid}/cancelar")
+def router_cancelar(tid: str = Path(..., pattern=_ROUTER_ID_RE),
+                    credentials: HTTPAuthorizationCredentials = Depends(verify_token)):
+    return _router_json(_router("POST", f"/trabajos/{tid}/cancelar", json={}))
+
+
+@app.get("/router/trabajos/{tid}/eventos")
+def router_eventos(tid: str = Path(..., pattern=_ROUTER_ID_RE),
+                   desde: int = Query(0, ge=0, le=1_000_000),
+                   credentials: HTTPAuthorizationCredentials = Depends(verify_token)):
+    """Los eventos del trabajo desde `desde`, retransmitidos (SSE) hasta que termine. Cada
+    uno lleva su `n`: el navegador que se corta vuelve con `desde = último n + 1`. El
+    router manda un latido cada 15 s; aquí sale como comentario SSE, que nadie pinta pero
+    que impide que el túnel corte la conexión por callada."""
+    r = _router("GET", f"/trabajos/{tid}/eventos", params={"desde": desde}, stream=True, timeout=(5, 90))
+    if r.status_code >= 300:
+        _router_json(r)
+
+    def eventos():
+        try:
+            for linea in r.iter_lines(decode_unicode=True):
+                try:
+                    ev = json.loads(linea) if linea else None
+                except ValueError:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                tipo = str(ev.get("tipo") or "")
+                if tipo == "latido":
+                    yield ": latido\n\n"
+                elif re.match(r"^[a-z_]{1,24}$", tipo):
+                    yield _sse(tipo, ev)
+        except requests.RequestException as e:
+            logger.warning("Router: se cortó la retransmisión de %s (%s)", tid, type(e).__name__)
+            yield _sse("corte", {"detalle": "Se ha cortado la conexión con el router."})
+        finally:
+            r.close()
+
+    return StreamingResponse(eventos(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 @app.post("/jarvis/ejecutar")

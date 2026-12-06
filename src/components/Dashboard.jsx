@@ -109,6 +109,12 @@ const JacoboChat = lazy(() =>
   import("./jacobo/JacoboChat").catch(() => ({ default: JarvisHUDSinCargar })),
 );
 
+// El router (docs/ROUTER.md): Haiku decide si lo hace Qwen o Opus de jefe con la
+// cuadrilla. A pantalla completa y en su propio chunk, como Jacobo.
+const RouterChat = lazy(() =>
+  import("./router/RouterChat").catch(() => ({ default: JarvisHUDSinCargar })),
+);
+
 function JarvisHUDSinCargar({ onSalir }) {
   return (
     <div style={{ position: "fixed", inset: 0, zIndex: 95, display: "grid", placeItems: "center", background: "#02060b", color: "#9fdcef", padding: 24, textAlign: "center" }}>
@@ -2502,6 +2508,7 @@ export default function Dashboard() {
   // estado de la conversación.
   const [jarvisHud, setJarvisHud] = useState(false);
   const [jacobo, setJacobo]   = useState(false);
+  const [router, setRouter]   = useState(false);
   const [jarvisPotente, setJarvisPotente] = useState(() => {
     try { return localStorage.getItem("la_jarvis_potente") === "1"; } catch { return false; }
   });
@@ -9408,6 +9415,11 @@ export default function Dashboard() {
           <JacoboChat onSalir={() => setJacobo(false)} />
         </Suspense>
       )}
+      {router && (
+        <Suspense fallback={<div style={{ position: "fixed", inset: 0, zIndex: 96, background: "#000" }} />}>
+          <RouterChat onSalir={() => setRouter(false)} />
+        </Suspense>
+      )}
       {jarvisHud && (
         <Suspense fallback={<div style={{ position: "fixed", inset: 0, zIndex: 95, background: "#02060b" }} />}>
           <JarvisHUD
@@ -9515,6 +9527,11 @@ export default function Dashboard() {
                 borderRadius: 7, color: "#f2f2f2", fontSize: 12, cursor: "pointer",
                 padding: "3px 8px", fontFamily: "inherit", lineHeight: 1, letterSpacing: "0.08em",
               }}>JACOBO</button>
+              <button onClick={() => setRouter(true)} title="Router: Qwen o Opus de jefe, según la tarea" aria-label="Abrir el router" style={{
+                background: "transparent", border: "0.5px solid rgba(255,255,255,0.35)",
+                borderRadius: 7, color: "#f2f2f2", fontSize: 12, cursor: "pointer",
+                padding: "3px 8px", fontFamily: "inherit", lineHeight: 1, letterSpacing: "0.08em",
+              }}>ROUTER</button>
               <button onClick={() => {
                 setTrainingSettingsPrice(String(training?.client?.price_per_hour ?? ""));
                 setTrainingSettingsSpp(String(training?.client?.sessions_per_payment ?? ""));

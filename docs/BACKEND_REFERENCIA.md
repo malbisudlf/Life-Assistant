@@ -152,7 +152,12 @@ falla si alguna ruta de `main.py` no aparece en este fichero.
 | `POST /jacobo/extraer` | JWT | El texto de un archivo adjunto (PDF, Word, PowerPoint o texto), multipart `archivo`; 413 si pasa de `JACOBO_MAX_ARCHIVO`, 422 si no se puede leer |
 | `GET /jacobo/modelos` | JWT | Los modelos del selector de la sección Jacobo: los que sirve jacobo ahora (`encendido`), los de OpenAI y los esfuerzos |
 | `GET /jacobo/estado` | JWT | Si el Qwen de jacobo está encendido (`/health` de llama.cpp) y cuántas ranuras trabajan; `ok: false` con `motivo` si no está configurado o no contesta. Lo mira la sección Jacobo del dashboard (`docs/JACOBO.md`) |
-| `GET /programador/proyectos` | JWT | Los proyectos del programador para el panel de la vista J.A.R.V.I.S. (lo mismo que `ver_proyectos`), o `configurado: false`. Crear uno va por `/jarvis/ejecutar` con `encargar_proyecto` |
+| `POST /router/trabajos` | JWT | Crea un trabajo en el router de caja (`docs/ROUTER.md`): `{texto, modo: auto\|qwen\|opus, proyecto, sesion_claude, historial}` → `{id}`. 503 sin `ROUTER_URL`/`ROUTER_TOKEN`, 502 si no contesta o rechaza el token |
+| `GET /router/trabajos` | JWT | Los 30 últimos trabajos del router (id, texto, ruta, estado, cuándo) |
+| `GET /router/trabajos/{id}/eventos` | JWT | Los eventos del trabajo desde `desde`, retransmitidos (SSE) hasta que termine: `ruta`, `texto`, `pensando`, `herramienta`, `herramienta_fin`, `aviso`, `fin`, `error`, `cancelado`; cada uno con su `n` para reengancharse. Latido como comentario SSE cada 15 s; `corte` si se pierde el router a mitad |
+| `POST /router/trabajos/{id}/cancelar` | JWT | Para un trabajo (mata el proceso de Claude Code o corta a Qwen) |
+| `GET /router/proyectos` | JWT | Las carpetas de `~/claude` en caja que son repositorios git: donde puede trabajar Opus |
+| `GET /router/estado` | JWT | Si el router contesta, si Qwen está encendido y cuántos trabajos hay en marcha. Nunca falla: `router: false` con `detalle` || `GET /programador/proyectos` | JWT | Los proyectos del programador para el panel de la vista J.A.R.V.I.S. (lo mismo que `ver_proyectos`), o `configurado: false`. Crear uno va por `/jarvis/ejecutar` con `encargar_proyecto` |
 | `POST /programador/mensaje` | JWT | `{mensaje, proyecto}`: lo mismo que `hablar_con_el_programador`, firmado. 503 sin programador |
 | `GET /auth/spotify/login` | JWT | La URL del consentimiento de Spotify, con `state` firmado (`oauth_state_spotify`). 503 sin app configurada |
 | `GET /auth/spotify/callback` | `state` firmado | Canjea el código y guarda el refresh token en `oauth_tokens` (`provider = spotify`). Devuelve una página, no JSON: la abre el navegador |
@@ -178,6 +183,10 @@ verifica que la configuración está bien. Resumen:
 
 **Servicios externos**: `GOOGLE_MAPS_API_KEY`, `OPENAI_API_KEY` (opcional de verdad:
 sin ella el backend arranca y `/ideas/*` responde 503).
+
+**Router** (`docs/ROUTER.md`): `ROUTER_URL` (el servicio `router/` de caja, `http://172.17.0.1:3342`)
+y `ROUTER_TOKEN` (el mismo que en `~/router/.env`). Sin cualquiera de los dos, la sección Router
+dice que falta y no hace nada.
 
 **Finanzas** (todas opcionales; sin `INDEXA_TOKEN` el widget dice que no está conectado):
 `INDEXA_TOKEN`, `INDEXA_API_URL`, `INDEXA_CUENTAS`, `INDEXA_TTL_MINUTOS`,
