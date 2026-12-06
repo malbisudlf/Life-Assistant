@@ -26,7 +26,7 @@ def _doc(id_, titulo, fuente="archivo", donde="OneDrive/Documents/Universidad/ML
             "quien": quien, "extra": e}
 
 
-def _indice():
+def _indice(mas=None):
     i = Indice()
     i.guardar([
         _doc("od:1", "Prácticas Microsoft.pdf", donde="OneDrive/Mikel"),
@@ -48,6 +48,8 @@ def _indice():
                    ("od:2", "Examen parcial de Machine Learning en Deusto."),
                    ("od:3", "Apuntes de Machine Learning de Deusto.")]:
         i.resumir(id_, "v1", r)
+    if mas:
+        mas(i)
     return i._db
 
 
@@ -61,8 +63,8 @@ RESPUESTAS = {
 
 
 def _pedir(mensajes):
-    titulo = re.search(r"Documento «(.*?)»", mensajes[-1]["content"]).group(1)
-    return "```json\n" + json.dumps(RESPUESTAS[titulo], ensure_ascii=False) + "\n```"
+    titulo = re.search(r"(?:Documento|Correo) «(.*?)»", mensajes[-1]["content"]).group(1)
+    return "```json\n" + json.dumps(RESPUESTAS.get(titulo, {}), ensure_ascii=False) + "\n```"
 
 
 def _todo():
@@ -207,3 +209,68 @@ class TestFusionar:
         for n in ("ALSA Web", "ADMISION USJ", "BVRNS ACADEMY", "CECP Email", "ES-Exams Bilbao (Spain)",
                   "Revolut", "info@empresa.com"):
             assert not cerebro.parece_persona(n), n
+
+
+MSG2 = "AAkMSG2"
+
+
+def _con_archivados():
+    """El índice de siempre más correos archivados en las carpetas del buzón."""
+    def correo(id_, titulo, quien, carpeta, fuente="correo", fecha="2025-04-01T10:00:00Z"):
+        return {"id": id_, "fuente": fuente, "fecha": fecha, "titulo": titulo,
+                "texto": f"Hola, {titulo.lower()}", "quien": quien, "extra": {"carpeta": carpeta}}
+
+    def rellenar(i):
+        i.guardar([
+          correo(cerebro._vida_id("co:", MSG2), "Billetes a Bangkok", "Thai Airways", "Viajes/Tailandia"),
+          correo("co:x2", "Hotel en Chiang Mai", "Saioa de la Fuente", "Viajes/Tailandia"),
+          correo("co:x3", "Itinerario", "TÚ, a Saioa de la Fuente, Ane Etxeberria", "Viajes",
+                 fuente="correo_enviado"),
+          correo("co:x4", "Ofertas de la semana", "Amazon", "Newsletters"),
+          correo("co:x5", "Ofertas tech", "Amazon", "Newsletters/Tecnología"),
+          _doc("aj:3", "Billete BKK.pdf", fuente="adjunto", quien="Thai Airways",
+               donde="adjunto del correo «Billetes a Bangkok» de Thai Airways", msg=MSG2, att="a3"),
+        ])
+        i.resumir("aj:3", "v1", "Billete de avión Bilbao-Bangkok.")
+    return _indice(rellenar)
+
+
+class TestCorreosArchivados:
+    def _notas(self):
+        vida, cer = _con_archivados(), cerebro.Cerebro()
+        assert cerebro.extraer(vida, cer, pedir=_pedir) == 9          # 6 documentos + 3 correos
+        return cerebro.construir(vida, cer)
+
+    def test_son_notas_con_su_carpeta_en_arbol_y_sin_newsletters(self):
+        notas = self._notas()
+        correos = [r for r in notas if r.startswith("Correos/✉")]
+        assert len(correos) == 3 and not any("Ofertas" in r for r in correos)
+        tailandia = notas["Carpetas del correo/📨 Tailandia.md"]
+        assert "Dentro de [[📨 Viajes]]" in tailandia and "Hotel en Chiang Mai" in tailandia
+        assert "[[📨 Tailandia]]" in notas["Carpetas del correo/📨 Viajes.md"]
+        assert not any("Newsletters" in r for r in notas)
+        assert "[[📨 Viajes]]" in notas["Inicio.md"]
+
+    def test_el_correo_es_la_nota_de_sus_adjuntos(self):
+        notas = self._notas()
+        billetes = next(t for r, t in notas.items() if "Billetes a Bangkok" in r)
+        assert "## Adjuntos" in billetes and "[[Billete BKK (PDF)]]" in billetes
+        assert "[[✉ Billetes a Bangkok (2025-04-01)]]" in notas["Documentos/Billete BKK (PDF).md"]
+        assert sum(1 for r in notas if "Billetes a Bangkok" in r) == 1     # sin la nota de siempre
+
+    def test_personas_del_correo(self):
+        notas = self._notas()
+        assert "Personas/Saioa de la Fuente.md" in notas             # le escribió y él le escribió
+        itinerario = next(t for r, t in notas.items() if "Itinerario" in r)
+        assert "Para: Saioa de la Fuente, Ane Etxeberria" in itinerario
+        enviado = {"fuente": "correo_enviado", "quien": "TÚ, a Ane Etxeberria, ALSA Web"}
+        assert cerebro.personas_del_correo(enviado) == [("persona", "Ane Etxeberria"),
+                                                        ("organizacion", "ALSA Web")]
+        assert cerebro.personas_del_correo({"fuente": "correo", "quien": "Mikel Albisu"}) == []
+
+    def test_todos_los_enlaces_existen(self):
+        notas = self._notas()
+        existentes = {os.path.splitext(os.path.basename(r))[0] for r in notas}
+        for ruta, texto in notas.items():
+            for destino in re.findall(r"\[\[([^\]|]+)", texto):
+                assert destino in existentes, f"{ruta} enlaza a «{destino}», que no existe"

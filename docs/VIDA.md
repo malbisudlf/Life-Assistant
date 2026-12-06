@@ -109,7 +109,8 @@ entero en cada pasada y que el PC se trae con `vida/cerebro_al_pc.ps1`.
 | El mismo fichero en OneDrive y como adjunto | Sin modelo: mismo nombre |
 | Carpeta ↔ sus documentos, en árbol | Sin modelo: `donde`; las fotos y vídeos solo cuentan en la nota de su carpeta |
 | `[documento: X]` de WhatsApp ↔ el fichero X | Sin modelo |
-| Personas, organizaciones, proyectos, lugares y temas | Qwen, del resumen de cada documento (unos 5 s cada uno, ranura `CEREBRO_RANURA` = 2, cediendo el paso al chat) |
+| Correo archivado ↔ su carpeta del buzón (📨, en árbol), quién lo manda o a quién va, y sus adjuntos | Sin modelo: `extra.carpeta` y `quien`; un correo archivado que tiene adjuntos es la nota de esos adjuntos. Los de `Newsletters` no son notas (`CORREO_FUERA`) |
+| Personas, organizaciones, proyectos, lugares y temas | Qwen, del resumen de cada documento o del asunto y las primeras líneas de cada correo archivado (unos 5 s cada uno, ranura `CEREBRO_RANURA` = 2, cediendo el paso al chat) |
 | «Relacionados» | Dos entidades en común, o una rara (en 5 documentos o menos); ordenados por log N/df |
 
 - **Una entidad es nota si sale en dos documentos o más**; la suelta se queda en texto, para

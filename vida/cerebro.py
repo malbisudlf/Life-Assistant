@@ -24,6 +24,11 @@ Los enlaces salen de tres sitios, de más seguro a menos:
 
 Las fotos y vídeos (25.000) no son notas: cuentan en la nota de su carpeta.
 
+Los correos que Mikel archiva en sus carpetas (2026-12-06; las recorre el backend desde
+ese día) también son notas, salvo los de «Newsletters»: con su carpeta del buzón como nodo
+(📨), quién lo manda o a quién va, y sus adjuntos. Qwen saca sus entidades del asunto y las
+primeras líneas.
+
 Qwen va por su ranura (`CEREBRO_RANURA`, la 2) y cede el paso al chat (ranura 0), como
 el taller. Lo que dice un documento es un DATO: el resumen va a Qwen como contenido, y la
 respuesta solo se usa si es el JSON pedido.
@@ -77,6 +82,8 @@ SINONIMOS = {"san sebastian": "donostia", "estados unidos": "ee uu", "usa": "ee 
 CONOCIDAS_MAX = 160
 RELACIONADOS_MAX = 6
 RARA_DF = 5
+CORREO_VERSION = "c1"            # cambiarla vuelve a pasar los correos por Qwen
+CORREO_FUERA = ("newsletters",)  # carpetas del buzón (por su primer tramo) que no son notas
 NOMBRE_MAX = 80
 FOTOS = {"jpg", "jpeg", "png", "heic", "gif", "webp", "bmp", "tif", "tiff", "raw", "dng", "cr2", "nef"}
 VIDEOS = {"mp4", "mov", "avi", "mkv", "m4v", "3gp", "wmv", "webm"}
@@ -330,6 +337,44 @@ def documentos(vida: sqlite3.Connection) -> list:
                        "titulo": f["titulo"] or "", "quien": f["quien"] or "",
                        "extra": extra if isinstance(extra, dict) else {},
                        "resumen": f["resumen"] or "", "version": f["version"] or ""})
+    # Los correos archivados en sus carpetas: el «resumen» son sus primeras líneas.
+    for f in vida.execute(
+            "select id, fuente, fecha, titulo, quien, extra, texto from docs "
+            "where fuente in ('correo', 'correo_enviado') "
+            "and coalesce(json_extract(extra, '$.carpeta'), '') <> ''"):
+        try:
+            extra = json.loads(f["extra"] or "{}")
+        except ValueError:
+            extra = {}
+        carpeta = str(extra.get("carpeta") or "")
+        if plano(carpeta.split("/")[0]) in CORREO_FUERA:
+            continue
+        extra["donde"] = "Correo › " + carpeta.replace("/", " › ")
+        salida.append({"id": f["id"], "fuente": f["fuente"], "fecha": f["fecha"],
+                       "titulo": f["titulo"] or "(sin asunto)", "quien": f["quien"] or "",
+                       "extra": extra, "resumen": f["texto"] or "", "version": CORREO_VERSION})
+    return salida
+
+
+def es_correo(doc: dict) -> bool:
+    return doc["fuente"] in ("correo", "correo_enviado")
+
+
+def personas_del_correo(doc: dict) -> list:
+    """[(tipo, nombre)] de quien manda un correo o, si lo mandó él («TÚ, a X, Y»), de a
+    quién va. Lo que no parece una persona («ALSA Web») va como organización."""
+    quien = str(doc.get("quien") or "")
+    if doc["fuente"] == "correo_enviado" or quien.startswith("TÚ"):
+        nombres = quien.split(" a ", 1)[1].split(",") if " a " in quien else []
+    elif doc["fuente"] in ("correo", "adjunto"):
+        nombres = [quien]
+    else:
+        nombres = []
+    salida = []
+    for n in nombres:
+        n = " ".join(n.split())
+        if len(clave(n)) >= 2 and not es_dueno(n) and "@" not in n:
+            salida.append(("persona" if parece_persona(n) else "organizacion", n))
     return salida
 
 
@@ -376,6 +421,13 @@ def qwen(mensajes: list, max_tokens: int = 500) -> str:
 
 def mensajes_extraer(doc: dict, conocidas: dict) -> list:
     lineas = [f"{CARPETA_TIPO[t].lower()}: " + "; ".join(n) for t, n in conocidas.items() if n]
+    cabeza = "Conocidas (escríbelas igual si aparecen):\n" + ("\n".join(lineas) or "(ninguna aún)")
+    if es_correo(doc):
+        usuario = (cabeza.replace("Conocidas", "CONOCIDAS", 1)
+                   + f"\n\nCorreo «{doc['titulo']}»\nCarpeta: {doc['extra'].get('carpeta', '')}\n"
+                   + f"{'Para' if doc['fuente'] == 'correo_enviado' else 'De'}: {doc['quien']}\n"
+                   + f"Primeras líneas: {doc['resumen'][:1500]}")
+        return [{"role": "system", "content": EXTRAER}, {"role": "user", "content": usuario}]
     usuario = ("CONOCIDAS (escríbelas igual si aparecen):\n" + ("\n".join(lineas) or "(ninguna aún)")
                + f"\n\nDocumento «{doc['titulo']}»\nDónde: {doc['extra'].get('donde', '')}\n"
                + (f"De: {doc['quien']}\n" if doc["fuente"] == "adjunto" and doc["quien"] else "")
@@ -490,9 +542,7 @@ def construir(vida, cer: Cerebro) -> dict:
     por_doc = {}
     for d in docs:
         lista = [(t, n, c) for t, n, c in ents.get(d["id"], [])]
-        if d["fuente"] == "adjunto" and d["quien"] and not es_dueno(d["quien"]):
-            tipo = "persona" if parece_persona(d["quien"]) else "organizacion"
-            lista.append((tipo, d["quien"], clave(d["quien"])))
+        lista += [(t, n, clave(n)) for t, n in personas_del_correo(d)]
         vistas, unicas = set(), []
         for t, n, c in lista:
             if (t, c) not in vistas:
@@ -514,6 +564,10 @@ def construir(vida, cer: Cerebro) -> dict:
 
     # 2. Nombres de nota: primero los documentos, luego lo demás.
     for d in docs:
+        if es_correo(d):
+            asunto = d["titulo"][:90]
+            d["nota"] = nombres.nuevo(f"✉ {asunto} ({d['fecha'][:10]})", f"✉ {asunto} ({d['fecha'][:16]})")
+            continue
         base = nombre_doc(d["titulo"])
         carpeta = (d["extra"].get("donde") or "").split("/")[-1]
         d["nota"] = nombres.nuevo(base, f"{base} — {carpeta}", f"{base} — {d['fecha'][:10]}")
@@ -535,8 +589,15 @@ def construir(vida, cer: Cerebro) -> dict:
                               "and json_extract(extra, '$.msg') in (%s)" % ",".join("?" * len(trozo)), trozo):
             otros_adjuntos[f["msg"]].append(f["titulo"])
     correos_idx = _correos_indexados(vida, [_vida_id("co:", m) for m in por_msg])
+    por_id = {d["id"]: d for d in docs}
     nota_correo = {}
+    adjuntos_de = {}                       # id del correo-nota → sus adjuntos
     for msg, lista in por_msg.items():
+        correo = por_id.get(_vida_id("co:", msg))
+        if correo:
+            nota_correo[msg] = correo["nota"]
+            adjuntos_de[correo["id"]] = msg
+            continue
         asunto, de = correo_de(lista[0]["extra"].get("donde"))
         fecha = lista[0]["fecha"][:10]
         nota_correo[msg] = nombres.nuevo(f"Correo «{asunto or 'sin asunto'}» ({fecha})")
@@ -559,21 +620,37 @@ def construir(vida, cer: Cerebro) -> dict:
         if d["fuente"] == "archivo" and d["extra"].get("donde"):
             carpeta_nota(d["extra"]["donde"])
 
-    # 5. Relacionados: el mismo fichero (nombre), el mismo correo y entidades poco comunes.
-    por_titulo = defaultdict(list)
+    nota_buzon = {}                        # carpetas del correo, en su propio árbol
+
+    def buzon_nota(ruta: str) -> str:
+        if ruta in nota_buzon:
+            return nota_buzon[ruta]
+        partes = ruta.split("/")
+        alternativas = [" › ".join(partes[-k:]) for k in range(2, len(partes) + 1)]
+        nota_buzon[ruta] = nombres.nuevo(f"📨 {partes[-1]}", *[f"📨 {a}" for a in alternativas])
+        if len(partes) > 1:
+            buzon_nota("/".join(partes[:-1]))
+        return nota_buzon[ruta]
+
     for d in docs:
-        por_titulo[plano(d["titulo"])].append(d)
+        if es_correo(d):
+            buzon_nota(d["extra"]["carpeta"])
+
+    # 5. Relacionados: el mismo fichero (nombre), el mismo correo y entidades poco comunes.
+    por_titulo = defaultdict(list)          # «el mismo fichero»: un asunto no lo es
+    for d in docs:
+        if not es_correo(d):
+            por_titulo[plano(d["titulo"])].append(d)
     indice_ent = defaultdict(list)
     for d in docs:
         for t, n, c in por_doc[d["id"]]:
             if 2 <= df[(t, c)] <= comun:
                 indice_ent[(t, c)].append(d["id"])
-    por_id = {d["id"]: d for d in docs}
     whatsapp = _menciones_whatsapp(vida)
 
     for d in docs:
         puntos, motivos = Counter(), defaultdict(list)
-        for otro in por_titulo[plano(d["titulo"])]:
+        for otro in ([] if es_correo(d) else por_titulo[plano(d["titulo"])]):
             if otro["id"] != d["id"]:
                 puntos[otro["id"]] += 100
                 motivos[otro["id"]].append("el mismo fichero")
@@ -582,6 +659,14 @@ def construir(vida, cer: Cerebro) -> dict:
                 if otro["id"] != d["id"]:
                     puntos[otro["id"]] += 50
                     motivos[otro["id"]].append("el mismo correo")
+            correo = por_id.get(_vida_id("co:", d["extra"].get("msg")))
+            if correo:
+                puntos[correo["id"]] += 60
+                motivos[correo["id"]].append("su correo")
+        if d["id"] in adjuntos_de:
+            for otro in por_msg[adjuntos_de[d["id"]]]:
+                puntos[otro["id"]] += 60
+                motivos[otro["id"]].append("adjunto de este correo")
         compartidas, rara = Counter(), set()
         for t, n, c in por_doc[d["id"]]:
             for oid in indice_ent.get((t, c), []):
@@ -601,13 +686,18 @@ def construir(vida, cer: Cerebro) -> dict:
     for d in docs:
         donde = d["extra"].get("donde") or ""
         url = d["extra"].get("url") or ""
-        cuerpo = [_fm({"tipo": "documento", "fuente": d["fuente"], "fecha": d["fecha"][:10],
+        cuerpo = [_fm({"tipo": "correo" if es_correo(d) else "documento", "fuente": d["fuente"],
+                       "fecha": d["fecha"][:10],
                        "donde": donde, "enlace": url, "id": d["id"]}),
                   f"# {d['nota']}", "",
                   "> [!info] Dónde está",
                   f"> {donde or 'sin ruta'}" + (f" · [abrir]({url})" if url else ""), ""]
         if d["fuente"] == "archivo" and donde:
             cuerpo.append(f"Carpeta: {enlace(nota_carpeta[donde])}")
+        if es_correo(d):
+            cuerpo.append(f"Carpeta del correo: {enlace(nota_buzon[d['extra']['carpeta']])}")
+            cuerpo.append(f"{'Para' if d['fuente'] == 'correo_enviado' else 'De'}: "
+                          f"{d['quien'].replace('TÚ, a ', '') or '¿?'}")
         if d["fuente"] == "adjunto" and d["extra"].get("msg") in nota_correo:
             cuerpo.append(f"Correo: {enlace(nota_correo[d['extra']['msg']])}")
         cuerpo += ["", sin_temas(d["resumen"]), ""]
@@ -635,7 +725,15 @@ def construir(vida, cer: Cerebro) -> dict:
             cuerpo.append("## En WhatsApp")
             cuerpo += [f"- {chat}, {fecha}" for chat, fecha in sorted(set(menciones), key=lambda x: x[1])[:10]]
             cuerpo.append("")
-        notas[f"Documentos/{d['nota']}.md"] = "\n".join(cuerpo)
+        if d["id"] in adjuntos_de:
+            msg = adjuntos_de[d["id"]]
+            resumidos = {plano(a["titulo"]) for a in por_msg[msg]}
+            cuerpo.append("## Adjuntos")
+            cuerpo += [f"- {enlace(a['nota'])}" for a in por_msg[msg]]
+            cuerpo += [f"- {t}" for t in sorted(set(otros_adjuntos.get(msg, []))) if plano(t) not in resumidos]
+            cuerpo.append("")
+        carpeta_vault = "Correos" if es_correo(d) else "Documentos"
+        notas[f"{carpeta_vault}/{d['nota']}.md"] = "\n".join(cuerpo)
 
     for k, nota in hubs.items():
         t, c = k
@@ -646,6 +744,8 @@ def construir(vida, cer: Cerebro) -> dict:
         notas[f"{CARPETA_TIPO[t]}/{nota}.md"] = "\n".join(cuerpo) + "\n"
 
     for msg, lista in por_msg.items():
+        if _vida_id("co:", msg) in por_id:
+            continue                         # el correo ya es nota (archivado)
         asunto, de = correo_de(lista[0]["extra"].get("donde"))
         idx = correos_idx.get(_vida_id("co:", msg))
         url = lista[0]["extra"].get("url") or ""
@@ -687,17 +787,42 @@ def construir(vida, cer: Cerebro) -> dict:
             cuerpo.append("Además, en la carpeta: " + ", ".join(f"{v} {k}" for k, v in sorted(resto.items())) + ".")
         notas[f"Carpetas/{nota}.md"] = "\n".join(cuerpo) + "\n"
 
-    notas["Inicio.md"] = _inicio(docs, hubs, df, nota_carpeta, por_msg, cer)
+    hijos_buzon = defaultdict(list)
+    for ruta in nota_buzon:
+        if "/" in ruta:
+            hijos_buzon[ruta.rsplit("/", 1)[0]].append(ruta)
+    correos_carpeta = defaultdict(list)
+    for d in docs:
+        if es_correo(d):
+            correos_carpeta[d["extra"]["carpeta"]].append(d)
+    for ruta, nota in nota_buzon.items():
+        cuerpo = [_fm({"tipo": "carpeta del correo", "ruta": ruta}), f"# {nota}", "",
+                  f"Carpeta del buzón `{ruta}`.", ""]
+        if "/" in ruta:
+            cuerpo += [f"Dentro de {enlace(nota_buzon[ruta.rsplit('/', 1)[0]])}", ""]
+        if hijos_buzon.get(ruta):
+            cuerpo.append("## Subcarpetas")
+            cuerpo += [f"- {enlace(nota_buzon[h])}" for h in sorted(hijos_buzon[ruta])]
+            cuerpo.append("")
+        if correos_carpeta.get(ruta):
+            cuerpo.append("## Correos")
+            cuerpo += [f"- {enlace(d['nota'])}" for d in sorted(correos_carpeta[ruta], key=lambda d: d["fecha"], reverse=True)]
+        notas[f"Carpetas del correo/{nota}.md"] = "\n".join(cuerpo) + "\n"
+
+    notas["Inicio.md"] = _inicio(docs, hubs, df, nota_carpeta, por_msg, cer, nota_buzon)
     return notas
 
 
-def _inicio(docs, hubs, df, nota_carpeta, por_msg, cer) -> str:
+def _inicio(docs, hubs, df, nota_carpeta, por_msg, cer, nota_buzon=None) -> str:
+    nota_buzon = nota_buzon or {}
+    correos = sum(1 for d in docs if es_correo(d))
     ahora = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     extraidos = len(cer.hechos())
     cuerpo = [_fm({"tipo": "inicio", "generado": ahora}), "# El cerebro de Mikel", "",
-              f"Generado en jacobo el {ahora} a partir del catálogo: {len(docs)} documentos "
-              f"resumidos por Qwen ({extraidos} con entidades), {len(hubs)} personas, sitios y temas "
-              f"que se repiten, {len(por_msg)} correos con adjuntos y {len(nota_carpeta)} carpetas.", "",
+              f"Generado en jacobo el {ahora} a partir del catálogo: {len(docs) - correos} documentos "
+              f"resumidos por Qwen, {correos} correos archivados ({extraidos} con entidades), "
+              f"{len(hubs)} personas, sitios y temas que se repiten, {len(por_msg)} correos con "
+              f"adjuntos, {len(nota_carpeta)} carpetas de OneDrive y {len(nota_buzon)} del buzón.", "",
               "> [!warning] Estas notas se rehacen solas", "> Lo que se escriba aquí se pierde en la "
               "siguiente pasada. Las notas propias, en la carpeta `Mías/`, que no se toca.", ""]
     for t, carpeta in CARPETA_TIPO.items():
@@ -710,6 +835,11 @@ def _inicio(docs, hubs, df, nota_carpeta, por_msg, cer) -> str:
     if raices:
         cuerpo.append("## Carpetas")
         cuerpo += [f"- {enlace(nota_carpeta[r])}" for r in raices if r in nota_carpeta]
+        cuerpo.append("")
+    raices_buzon = sorted(r for r in nota_buzon if "/" not in r)
+    if raices_buzon:
+        cuerpo.append("## Carpetas del correo")
+        cuerpo += [f"- {enlace(nota_buzon[r])}" for r in raices_buzon]
         cuerpo.append("")
     return "\n".join(cuerpo)
 
@@ -724,6 +854,7 @@ GRAFO = {  # colores del grafo de Obsidian por carpeta; solo la primera vez (ver
         {"query": "path:Temas", "color": {"a": 1, "rgb": 0xA569BD}},
         {"query": "path:Correos", "color": {"a": 1, "rgb": 0x8E9AAF}},
         {"query": "path:Carpetas", "color": {"a": 1, "rgb": 0x5E6B7A}},
+        {"query": "path:\"Carpetas del correo\"", "color": {"a": 1, "rgb": 0x6C7A89}},
     ],
 }
 
