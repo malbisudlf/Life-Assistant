@@ -348,8 +348,10 @@ class TestLosBotonesDeLaNotificacion:
     def test_la_revision_trae_los_suyos(self):
         rid = main._uuid_revision(83)
         acciones = main._acciones_aviso(rid, main.REGLA_REVISION)
-        assert [a["title"] for a in acciones] == ["Arreglarlo", "No hacer nada", "Hablarlo"]
-        assert acciones[0]["action"] == f"LA_ARREGLAR_{rid}"
+        # Sin «Arreglarlo» desde el 2026-12-06: el issue ya lanza solo la routine que lo
+        # arregla (docs/ARREGLAR_ISSUES.md), y el botón lanzaba una segunda sesión.
+        assert [a["title"] for a in acciones] == ["Vale", "Hablarlo"]
+        assert acciones[0]["action"] == f"LA_NADA_{rid}"
         assert acciones[-1]["action"] == f"LA_HABLAR_REV_{rid}"
 
     def test_el_resto_sigue_con_la_valoracion(self):
@@ -364,7 +366,7 @@ class TestLosBotonesDeLaNotificacion:
         rid = main._uuid_revision(83)
         main._notificar("t", "t", aviso_id=rid, acciones=main._acciones_aviso(rid, main.REGLA_REVISION))
         avisos = client.get("/ha/avisos-pending", headers=CABECERA).json()["avisos"]
-        assert avisos[0]["acciones"][0]["action"] == f"LA_ARREGLAR_{rid}"
+        assert avisos[0]["acciones"][0]["action"] == f"LA_NADA_{rid}"
 
 
 class TestLaRevisionPendienteCaduca:

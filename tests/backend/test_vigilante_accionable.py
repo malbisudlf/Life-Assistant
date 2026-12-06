@@ -182,7 +182,8 @@ class TestVigilanteAccionable:
     def test_con_botones_el_aviso_pregunta(self, mock_requests):
         self._errores(mock_requests, [("Supabase devolvió 400", 4)])
         main._vigilar_sistema()
-        assert "¿Los arreglo?" in self._aviso(mock_requests)["texto"]
+        # Ya no pregunta: el issue lanza solo la sesión que lo arregla (2026-12-06).
+        assert "sesión que lo arregla" in self._aviso(mock_requests)["texto"]
 
 
 class TestBotonDelVigilante:

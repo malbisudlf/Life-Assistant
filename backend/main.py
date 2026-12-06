@@ -19804,8 +19804,8 @@ def _vigilar_sistema() -> dict:
         rid, averias_codigo, _lista_de_errores(averias_codigo), issues)) else REGLA_VIGILANTE_SOLO
     texto = " ".join(partes)
     if regla == REGLA_VIGILANTE:
-        texto += ("\n\n¿Los arreglo? Responde con los botones del aviso, o dime «arregla "
-                  "lo del vigilante» — si esto te ha llegado por correo, no hay botones.")
+        texto += ("\n\nSu issue lanza solo una sesión que lo arregla al abrirse; el PR te "
+                  "llegará para revisar.")
 
     if not _apuntar_aviso(regla, texto, prioridad=PRIO_NORMAL, id=rid, huella=huella):
         return {"vigilante_averias": len(averias)}
@@ -22212,8 +22212,15 @@ def _acciones_aviso(rid: str, regla: str) -> list:
         # la decisión el backend manda «🔧 Arreglando» (o «No he podido lanzar el
         # arreglo»). Si pulsas y no llega nada, no ha llegado: se repite, o se le pide a
         # Jarvis («arregla la revisión»), o se decide desde el dashboard.
-        arreglar = {"action": f"LA_ARREGLAR_{rid}", "title": "Arreglarlo"}
-        botones  = [arreglar, {"action": f"LA_NADA_{rid}", "title": "No hacer nada"}]
+        #
+        # Desde el 2026-12-06 ya no hay «Arreglarlo»: cada issue que abre el dueño lanza
+        # solo la routine «Arreglar issue» (docs/ARREGLAR_ISSUES.md), y el botón lanzaba
+        # una SEGUNDA sesión contra el mismo issue: dos PR del mismo arreglo. El aviso
+        # queda como noticia: «Hablarlo» para que Jarvis lo cuente y «Vale» para darlo por
+        # visto. «Vale» reusa `LA_NADA_` a propósito: consume la decisión igual que «No
+        # hacer nada» (deja de anunciarse) y no pide ni una línea nueva de YAML en HA.
+        # El endpoint y la herramienta de Jarvis siguen: pedirlo de palabra es a propósito.
+        botones = [{"action": f"LA_NADA_{rid}", "title": "Vale"}]
         # Y un tercero, «Hablarlo»: «¿lo arreglo?» es una pregunta que muchas veces no se
         # puede contestar sin saber QUÉ se ha roto, y eso en una notificación no cabe.
         # Hace sonar el teléfono por la centralita (`_llamar`, vía
@@ -27596,28 +27603,16 @@ def revision_hallazgos(request: Request, body: RevisionHallazgos, token: str = "
         logger.error("Revisión: no se pudo apuntar el issue #%s (%s)", numero, e)
         raise HTTPException(status_code=502, detail="No se pudo apuntar la revisión")
 
-    # El atajo del turno de noche. La condición no es "es de madrugada" sino "este aviso
-    # se iba a quedar esperando a mañana de todas formas": si hay horas hasta que lo
-    # veas, no tiene sentido gastarlas preguntando. La sesión arregla y DEJA EL PR
-    # ABIERTO; por la mañana te encuentras el aviso de despliegue que ya existe
-    # (`pr-listo.yml` → POST /revision/pr-listo) con el CI en verde y decides entonces.
-    # Es el mismo trato que las averías: actuar y preguntar después, en vez de preguntar
-    # y actuar. Nace apagado (`NOCHE_ARREGLA`).
+    # Aquí estuvo el atajo del turno de noche (`NOCHE_ARREGLA`: arreglar sin esperar a
+    # las 08:30). Desde el 2026-12-06 sobra: cada issue del dueño lanza solo la routine
+    # «Arreglar issue» al abrirse (docs/ARREGLAR_ISSUES.md), y el atajo lanzaba una
+    # segunda sesión contra el mismo issue.
     ahora = _ahora_local()
-    if NOCHE_ARREGLA and _cuando_avisar(ahora) > ahora:
-        arreglo = _arreglar_de_noche(rid, numero, titulo, url)
-        if arreglo.get("ok"):
-            return {"ok": True, "avisado": False, "arreglando": True, "issue": numero,
-                    "sesion": arreglo.get("sesion", "")}
-        # Si no se pudo lanzar, se cae al camino de siempre: mejor preguntarte a las 8:30
-        # que quedarse callado. `_arreglar_de_noche` ya ha devuelto la fila a `pendiente`.
-        logger.warning("Turno de noche: no se pudo arreglar el issue #%s solo (%s)",
-                       numero, arreglo.get("motivo", ""))
 
     texto = (f"La revisión de anoche ha dejado hallazgos: «{titulo or f'issue #{numero}'}»."
              + (f" {url}" if url else "")
-             + "\n\n¿Los arreglo? Responde con los botones del aviso, o dime «arregla "
-               "la revisión» — si esto te ha llegado por correo, no hay botones.")
+             + "\n\nYa hay una sesión arreglándolo (salta sola al abrirse el issue); "
+               "el PR te llegará para revisar.")
     apuntado = _apuntar_aviso(REGLA_REVISION, texto, prioridad=PRIO_NORMAL,
                               cuando=_cuando_avisar(ahora), id=rid)
     logger.info("Revisión: issue #%s apuntado (aviso %s)", numero,
