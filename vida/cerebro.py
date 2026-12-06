@@ -34,7 +34,8 @@ el taller. Lo que dice un documento es un DATO: el resumen va a Qwen como conten
 respuesta solo se usa si es el JSON pedido.
 
 Uso: `python3 cerebro.py` (el servicio: extrae y rehace el vault cada `CEREBRO_CADA_MIN`),
-`python3 cerebro.py extraer [n]` o `python3 cerebro.py generar`.
+`python3 cerebro.py extraer [n]`, `python3 cerebro.py generar` o `python3 cerebro.py examen [n]`
+(el examen de la búsqueda, `examen.py`; el servicio lo pasa solo de madrugada).
 """
 
 import json
@@ -51,6 +52,7 @@ import urllib.request
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 
+import examen
 from indice import plano
 
 VIDA_DB     = os.getenv("VIDA_DB", "/datos/vida.db")
@@ -896,7 +898,9 @@ def _una_pasada(cer: Cerebro, destino: str, ultima: float) -> float:
             inicio = time.time()
             n = generar(vida, cer, destino)
             log.info("vault: %d notas (%.1f s)", n, time.time() - inicio)
-            return time.time()
+            ultima = time.time()
+        if examen.toca(CEREBRO_DIR):
+            examen.pasar(vida, documentos(vida), CEREBRO_DIR, qwen)
         return ultima
     finally:
         vida.close()
@@ -911,6 +915,12 @@ def principal():
     if orden == "extraer":
         vida = abrir_vida()
         print(extraer(vida, cer, int(sys.argv[2]) if len(sys.argv) > 2 else 0))
+        return
+    if orden == "examen":
+        vida = abrir_vida()
+        nota = examen.pasar(vida, documentos(vida), CEREBRO_DIR, qwen,
+                            int(sys.argv[2]) if len(sys.argv) > 2 else 0)
+        print(json.dumps({k: v for k, v in nota.items() if k != "falladas"}, ensure_ascii=False))
         return
     if orden == "generar":
         print(generar(abrir_vida(), cer, destino))
