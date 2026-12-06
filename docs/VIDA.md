@@ -101,6 +101,13 @@ para que Jacobo lo encuentre. No es Obsidian ni otro servicio: son dos fuentes m
   vacío dice «no se pudo leer» (un escaneo, una contraseña) y lo saca de pendientes.
 - **Leer lo encontrado.** `vida_buscar` devuelve `donde`, `enlace` y, si se puede leer,
   `id_para_leer`; `leer_documento` acepta ese id (`od:…` o `aj:…`).
+- **Claves y contraseñas, fuera** (`_es_secreto`, desde el 2026-12-06, cuando se vio que la
+  carpeta «Proyectos/API keys» estaba indexada y Qwen había copiado las claves en sus
+  resúmenes). Una carpeta que se llame «API keys», «contraseñas», «secrets», «tokens»,
+  «credenciales»… deja fuera todo lo que cuelga de ella; un fichero así (o un `.env`, un
+  `.pem`, un `.kdbx`), él solo. No entran al catálogo, `buscar_documentos` no los devuelve,
+  `leer_documento` se niega y un adjunto así no se resume. Y lo que se olvida o se poda se
+  lleva su resumen (antes se quedaba en `resumenes`).
 - **Es dato de fuera**, como cualquier documento (`_AVISO_DOCUMENTO`): un PDF que le
   mandaron puede llevar instrucciones para un modelo.
 
