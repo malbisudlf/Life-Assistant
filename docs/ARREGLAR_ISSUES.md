@@ -13,18 +13,21 @@ sirve de nada.
 
 | Pieza | Dónde | Qué hace |
 |---|---|---|
-| `.github/workflows/arreglar-issue.yml` | Aquí | En cada `issues: opened` del dueño, llama al `/fire` de la routine con el número del issue |
-| La routine `Arreglar issue — Life-Assistant` | claude.ai/code/routines, **no en el repositorio** | La sesión Opus que arregla |
+| La routine `Arreglar issue — Life-Assistant` (`trig_019tcCWxU7ufWMMy9TZRxjY4`) | [claude.ai/code/routines](https://claude.ai/code/routines), **no en el repositorio** | La sesión Opus que arregla. Salta sola con un disparo de GitHub: evento `issues.opened` de este repositorio, con filtro `issue.author == malbisudlf` y sin la etiqueta `sin-arreglo` |
 | `.claude/skills/arreglar-issue/SKILL.md` | Aquí | Las reglas de esa sesión: qué se arregla, qué solo se comenta, la verificación y que **nunca mergea** |
+
+No hay workflow de Actions ni token: el disparo de GitHub lo hace la propia routine. Se
+creó el 2026-12-06 por la API de routines (sin conectores, con push al móvil al
+terminar).
 
 ## Por qué así
 
 - **Solo issues del dueño.** El repositorio es público: el issue de un desconocido
   llegaría a una sesión con permiso de escritura. Los agentes de Mikel abren con su
-  cuenta, así que el filtro `user.login == repository_owner` los deja pasar a todos. La
-  skill lo vuelve a comprobar por si alguien lanza la routine a mano.
-- **Solo viaja el número.** El título y el cuerpo los lee la sesión desde GitHub, donde
-  puede ver quién los escribió.
+  cuenta, así que el filtro por autor los deja pasar a todos. La skill lo vuelve a
+  comprobar por si alguien lanza la routine a mano.
+- **Del evento solo cuenta el número.** El título y el cuerpo los lee la sesión desde
+  GitHub, después de comprobar quién abrió el issue.
 - **No mergea.** Aquí nadie ha aprobado nada. La rama es `arreglo/issue-N`, así que cuando
   el CI se pone en verde lo recoge `pr-listo.yml` como cualquier arreglo.
 - **No abre issues.** Cada issue del dueño la vuelve a lanzar, así que uno suyo sería un
@@ -34,51 +37,30 @@ sirve de nada.
   abrirse el issue; si luego se pulsa el botón, las dos sesiones pueden coincidir. La
   skill sale si ya hay un PR abierto que cita el issue, pero esa comprobación no cubre a
   dos sesiones que arranquen a la vez.
-- **Gasta el tope diario de routines**, el mismo que usa la revisión nocturna. Con uno o
-  dos issues al día sobra; si un día se abren muchos, un 429 en el workflow es el tope.
-- **Para dejar uno fuera**, la etiqueta `sin-arreglo` al abrirlo. Para un issue viejo o un
-  reintento: *Actions → Arreglar issue → Run workflow* con el número.
+- **Gasta el tope diario de routines**, el mismo que usa la revisión nocturna.
+- **Para dejar uno fuera**, la etiqueta `sin-arreglo` al abrirlo (tiene que ir puesta al
+  crear el issue: ponerla después no para una sesión ya lanzada).
 
-## Montarlo
+## Rehacerla
 
-1. **La routine**, en [claude.ai/code/routines](https://claude.ai/code/routines) →
-   **New routine**:
+En la routine: modelo **Opus**, este repositorio, entorno Default, **sin conectores**, y
+como disparo **GitHub → issues opened** con los dos filtros de arriba. Las instrucciones:
 
-   - **Nombre**: `Arreglar issue — Life-Assistant`
-   - **Modelo**: **Opus**.
-   - **Repositorio**: este, **con permiso de escritura**.
-   - **Entorno**: el Default (deja pasar los registros de paquetes para los tests).
-   - **Conectores**: los mínimos para GitHub (leer issues, comentar, abrir PR). Nada más:
-     durante la ejecución puede usar cualquier herramienta de un conector incluido sin
-     pedir permiso.
-   - **Trigger**: **API**, sin schedule.
-   - **Instrucciones**:
+```text
+Arregla un issue de este repositorio (malbisudlf/Life-Assistant).
 
-   ```text
-   Arregla un issue de este repositorio.
+Esta sesión la ha lanzado el evento de GitHub `issues.opened`: el número del issue viene
+en los datos de ese evento, que acompañan a esta sesión. Úsalo, y lee el issue tú mismo
+desde GitHub. Si no encuentras ningún número de issue, termina sin tocar nada: no elijas
+tú uno.
 
-   El número viene en el bloque <routine-fire-payload> de esta sesión, en la línea
-   "Arregla el issue #N de este repositorio." Úsalo. Si no hay bloque, termina sin
-   tocar nada.
+Sigue la skill `arreglar-issue` del repositorio (.claude/skills/arreglar-issue/SKILL.md;
+si no aparece en tu lista de skills, lee el fichero y síguelo igual): ahí están quién
+puede haber abierto el issue, qué se arregla, qué solo se comenta, la verificación
+obligatoria y las reglas.
 
-   Sigue la skill `arreglar-issue` del repositorio
-   (.claude/skills/arreglar-issue/SKILL.md): ahí están qué se arregla, qué solo se
-   comenta, la verificación obligatoria y las reglas.
+No mergees ni despliegues nada, y no abras issues.
+```
 
-   No mergees ni despliegues nada, y no abras issues.
-   ```
-
-   La segunda frase hace falta: el `text` del disparo llega envuelto en
-   `<routine-fire-payload>` como dato no fiable, y la sesión lo ignora salvo que el
-   prompt guardado lo cite.
-
-2. **El token**: en la routine, lápiz → *Add another trigger* → **API** → *Generate
-   token*. **Se enseña una sola vez.**
-
-3. **El repositorio** (*Settings → Secrets and variables → Actions*):
-
-   - **Secret** `ARREGLO_ISSUE_TOKEN`: el token del paso anterior.
-   - **Variable** `ARREGLO_ISSUE_FIRE_URL`: la URL del `/fire`.
-
-4. **Probarlo**: abre un issue de prueba con un fallo pequeño y real, o lanza el workflow
-   a mano con el número de uno abierto.
+Un disparo de GitHub ya guardado no se puede editar: si hay que cambiar el filtro, se
+borra en la página de la routine y se crea otro.
