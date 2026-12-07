@@ -58,13 +58,15 @@ cada 5 min  POST /ha/brief-tick  ──►  _misiones_tick()
 
 ## El cerebro: el Qwen de la P100
 
-Cada paso lo piensa el modelo de `AGENTE_LLM_URL`, cualquier servidor compatible con la
-API de OpenAI. El de casa es **llama-server en jacobo con el Qwen de la P100**: pensar no
-cuesta dinero, y por eso una misión puede volver cada veinte minutos sin que nadie mire la
-factura. Sin URL piensa `JARVIS_MODEL_ACCION` en la nube, que sí cuesta (y lo apunta en
-`jarvis_gasto` con la boca `misiones`).
+Cada paso lo piensa el Qwen de jacobo, el mismo del chat «Jacobo» (`JACOBO_URL` y
+`JACOBO_CLAVE`): pensar no cuesta dinero, y por eso una misión puede volver cada veinte
+minutos sin que nadie mire la factura. Va **sin modo pensar** y en la ranura
+`MISIONES_RANURA` (2; la 0 es del chat y la 1 del taller). `AGENTE_LLM_URL` solo si deben
+pensar en otro servidor. Sin ninguno piensa `JARVIS_MODEL_ACCION` en la nube, que sí cuesta
+(y lo apunta en `jarvis_gasto` con la boca `misiones`).
 
-Si jacobo no contesta, **el paso espera media hora** y no gasta ninguno de los suyos. Ir a la
+Si jacobo no contesta, **el paso espera media hora** y no gasta ninguno de los suyos
+(salvo que se caiga a medias: lo ya hecho se guarda, para no repetirlo). Ir a la
 nube en ese caso es una decisión: `AGENTE_RESPALDO_NUBE=1`.
 
 El razonamiento del Qwen (`<think>…</think>`) se quita antes de apuntar nada.
@@ -120,37 +122,21 @@ shell.
 
 1. **Aplicar la migración** `20261130_jarvis_misiones` en Supabase. Sin ella el reloj lo dice
    una vez en el registro y no hace nada.
-2. **La P100 en jacobo**: alimentación por el EPS de CPU (no PCIe),
-   un ventilador para su disipador pasivo, *Above 4G Decoding* en la BIOS de la Z390 D,
-   driver NVIDIA de la rama 580 o anterior (Pascal) y CUDA 12.x.
-3. **El servidor del modelo.** llama.cpp compilado con CUDA para `sm_60` y el Qwen elegido
-   (`Qwen3.8-27B-GSQ-RCO-GGUF`, IQ3_S, 11,8 GB). Siempre cargado, como servicio de systemd:
-
-   ```
-   llama-server -m /srv/modelos/qwen3.8-27b-iq3_s.gguf -ngl 99 -c 24576 \
-     --jinja --host 0.0.0.0 --port 8080 --api-key <AGENTE_LLM_CLAVE>
-   ```
-
-   `--jinja` es lo que hace que entienda herramientas. El prompt de cada paso (personaje,
-   reglas y ~60 herramientas) es casi igual siempre: llama-server lo guarda y desde el
-   segundo paso no lo vuelve a leer entero.
-4. **En `~/stack/backend.env` de caja**, y desplegar:
+2. **En `~/stack/backend.env` de caja**, y desplegar (`JACOBO_URL` y `JACOBO_CLAVE` ya
+   están puestos por el chat «Jacobo»):
 
    ```
    MISIONES=1
-   AGENTE_LLM_URL=http://<ip de jacobo>:8080/v1
-   AGENTE_LLM_MODELO=qwen
-   AGENTE_LLM_CLAVE=<la misma de --api-key>
    ```
 
-5. **Probarla**: por Telegram, «encárgate de mirar qué pelis de mi lista de seguir tienen
+3. **Probarla**: por Telegram, «encárgate de mirar qué pelis de mi lista de seguir tienen
    versión en 4K y pídeme las que falten». Debe contestar al momento, dar el primer paso en
    menos de cinco minutos y, al rato, proponerte las que falten con su botón.
 
 ### Si algo no pasa
 
 - **No da ningún paso**: el registro dice «el modelo … no contesta» una vez por hora. Mira
-  `curl http://<jacobo>:8080/v1/models`.
+  que el contenedor `qwen` de jacobo esté arriba.
 - **Da pasos pero no avanza**: `misiones` con su código enseña las notas y la bitácora. Un
   modelo que cierra todos los pasos sin herramientas es un modelo sin `--jinja`.
 - **No le llega lo que propone**: fuera de 9 a 22 espera, a propósito; y el tope de

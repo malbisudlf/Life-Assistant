@@ -260,6 +260,21 @@ class TestPaso:
         fila = _paso(mis, mid)
         assert fila["estado"] == "fallida" and mis.avisos
 
+    def test_caida_a_medias_guarda_lo_hecho_y_lo_ajeno(self, mis):
+        mid = _nueva(mis)
+        mis.guion.append(_dice(_llamada("leer_pagina", q="fisio")))
+        mis.guion.append(main._AgenteCaido("se cortó"))
+        fila = _paso(mis, mid)
+        assert fila["pasos"] == 1 and fila["estado"] == "activa"
+        assert "leer_pagina" in fila["fuentes_ajenas"]
+        assert any("leer_pagina" in b["que"] for b in fila["bitacora"])
+
+    def test_lo_que_hace_sin_preguntar_se_le_dice_hecho(self, mis):
+        mid = _nueva(mis)
+        mis.guion.append(_dice(_llamada("recordarme", texto="piscina")))
+        _paso(mis, mid)
+        assert any('"estado": "HECHO"' in str(c) for c in mis.pensar.vistos[-1])
+
     def test_jacobo_caido_no_gasta_paso(self, mis):
         mid = _nueva(mis)
         mis.guion.append(main._AgenteCaido("conexión rechazada"))
@@ -406,6 +421,19 @@ class TestCerebro:
         main._mision_pensar([{"role": "user", "content": "x"}], [])
         (pedido,) = local.pedidos
         assert pedido["model"] == "qwen" and "reasoning_effort" not in pedido
+
+    def test_sin_url_propia_piensa_jacobo_sin_razonar_y_en_su_ranura(self, monkeypatch):
+        local = _Cliente()
+        monkeypatch.setattr(main, "AGENTE_LLM_URL", "")
+        monkeypatch.setattr(main, "AGENTE_LLM_MODELO", "")
+        monkeypatch.setattr(main.jacobo, "JACOBO_URL", "http://jacobo.prueba:8092/v1")
+        monkeypatch.setattr(main.jacobo, "JACOBO_CLAVE", "clave-de-prueba")
+        monkeypatch.setattr(main.jacobo, "cliente", lambda timeout=None: local)
+        main._mision_pensar([{"role": "user", "content": "x"}], [])
+        (pedido,) = local.pedidos
+        assert pedido["model"] == main.jacobo.JACOBO_MODELO
+        assert pedido["extra_body"]["chat_template_kwargs"] == {"enable_thinking": False}
+        assert pedido["extra_body"]["id_slot"] == main.MISIONES_RANURA
 
 
 def test_el_hilo_trabaja_y_suelta_el_turno(monkeypatch):
