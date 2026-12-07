@@ -156,7 +156,7 @@ def _pedir(main, cliente, modelo, sistema, esquema, peticion, reintentos=4):
 
 
 def _pedir_jacobo(main, jacobo, cliente, modelo, sistema, esquema, esquema_entero,
-                  peticion, rondas=4):
+                  peticion, rondas=4, temperatura=None):
     """Lo mismo que `_pedir`, pero para el Qwen de jacobo (`--motor jacobo`).
 
     Qwen solo ve un núcleo de herramientas más `buscar_herramientas` y
@@ -171,6 +171,8 @@ def _pedir_jacobo(main, jacobo, cliente, modelo, sistema, esquema, esquema_enter
         {"role": "user",   "content": jacobo.con_hora(peticion, main._jarvis_ahora())},
     ]
     parametros = jacobo.parametros(main.JACOBO_MAX_TOKENS, jacobo.JACOBO_RANURA_FONDO)
+    if temperatura is not None:
+        parametros["temperature"] = temperatura
     t0, buscadas = time.monotonic(), []
     try:
         for _ in range(rondas):
@@ -341,6 +343,11 @@ def main_cli(argv=None) -> int:
     # El Qwen de casa en vez de OpenAI: núcleo + buscar/usar, como en el chat de Jacobo.
     # Gratis, así que se puede correr cada noche (ver docs/EVALS.md).
     p.add_argument("--motor", choices=["openai", "jacobo"], default="openai")
+    p.add_argument("--ids", default="", help="Solo estos casos (ids separados por comas).")
+    p.add_argument("--temperatura", type=float, default=None,
+                   help="Solo jacobo: 0 para comparar tiradas sin azar.")
+    p.add_argument("--descripciones", default="",
+                   help="Escribe las descripciones de las herramientas en este fichero y sale.")
     args = p.parse_args(argv)
 
     # La consola de Windows no es UTF-8 por defecto y aquí todo va con acentos: sin esto
@@ -370,9 +377,11 @@ def main_cli(argv=None) -> int:
         return 2
 
     datos  = json.loads(Path(args.casos).read_text(encoding="utf-8"))
+    ids    = {i for i in args.ids.split(",") if i}
     casos  = [c for c in datos["casos"]
-              if not args.filtro
-              or args.filtro in c["id"] or args.filtro in c.get("grupo", "")]
+              if (not ids or c["id"] in ids)
+              and (not args.filtro
+                   or args.filtro in c["id"] or args.filtro in c.get("grupo", ""))]
     if not casos:
         print("El filtro no deja ningún caso.", file=sys.stderr)
         return 2
@@ -384,6 +393,12 @@ def main_cli(argv=None) -> int:
         # Una sola ranura para la tirada: en paralelo solo esperarían turno.
         modelos, args.hilos = [jacobo.JACOBO_MODELO], 1
         sistema += backend_main.JACOBO_NOTA_SISTEMA
+        esquema = jacobo.aplicar_ajustes(esquema)
+        if args.descripciones:
+            Path(args.descripciones).write_text(json.dumps(
+                {h["function"]["name"]: h["function"].get("description", "") for h in esquema},
+                ensure_ascii=False), encoding="utf-8")
+            return 0
         esquema_entero, esquema = esquema, jacobo.esquema_nucleo(esquema)
         cliente = jacobo.cliente()
     else:
@@ -421,7 +436,8 @@ def main_cli(argv=None) -> int:
         if con_jacobo:
             def pedir(peticion, modelo=modelo):
                 return _pedir_jacobo(backend_main, jacobo, cliente, modelo, sistema,
-                                     esquema, esquema_entero, peticion)
+                                     esquema, esquema_entero, peticion,
+                                     temperatura=args.temperatura)
         resultados = _correr_modelo(backend_main, cliente, modelo, casos,
                                     sistema, esquema, args.hilos, pedir)
         medidos  = _medidos(resultados)

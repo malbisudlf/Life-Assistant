@@ -19,7 +19,8 @@ umask 077
 docker build -q -t taller -f "$REPO/taller/Dockerfile" "$REPO"
 docker rm -f taller >/dev/null 2>&1 || true
 RED=$(docker inspect backend --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' | awk '{print $1}')
-docker run -d --name taller --restart unless-stopped --network "$RED" \
+# Los mutantes pasan miles de tests: con un tope de CPU, que caja se calienta.
+docker run -d --name taller --restart unless-stopped --network "$RED" --cpus 1.5 \
   --env-file "$HOME/taller.env" -v "$DATOS:/datos" \
   --log-opt max-size=20m --log-opt max-file=2 taller >/dev/null
 sleep 5

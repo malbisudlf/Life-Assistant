@@ -46436,7 +46436,7 @@ def _jarvis_turno_bruto(body: JarvisIn, destilar_luego: list):
     # elige peor entre tantas parecidas.
     if con_jacobo:
         cliente        = jacobo.cliente()
-        esquema_entero = _jarvis_esquema()
+        esquema_entero = jacobo.aplicar_ajustes(_jarvis_esquema())
         esquema        = jacobo.esquema_nucleo(esquema_entero)
         mensajes[0]["content"] += JACOBO_NOTA_SISTEMA
         if not voz:
