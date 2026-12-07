@@ -1,0 +1,15 @@
+# El router de la sección Router (router/router.py). Unidad de USUARIO, no de sistema: tiene
+# que correr como el usuario que tiene iniciada la sesión de Claude Code, que es de quien es
+# la suscripción. Instalación en docs/ROUTER.md, «Instalar en caja».
+[Unit]
+Description=Router: Haiku decide si lo hace Qwen o Opus de jefe con la cuadrilla
+After=network-online.target
+
+[Service]
+EnvironmentFile=%h/router/.env
+ExecStart=/usr/bin/python3 -I %h/router/router.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

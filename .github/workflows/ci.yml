@@ -58,6 +58,9 @@ jobs:
       - name: Tests
         # conftest.py define las variables de entorno simuladas: no hacen falta secretos.
         run: python -m pytest tests/backend -q
+      - name: Tests del taller de Qwen
+        # Las partes puras del taller (taller/README.md); cada test importa su módulo suelto.
+        run: python -m pytest taller -q -p no:cacheprovider
 
   e2e:
     name: E2E (Playwright)

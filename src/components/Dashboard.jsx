@@ -103,6 +103,18 @@ const JarvisHUD = lazy(() =>
   import("./jarvis/JarvisHUD").catch(() => ({ default: JarvisHUDSinCargar })),
 );
 
+// Jacobo (el Qwen de casa, docs/JACOBO.md): su chat a pantalla completa, también en su
+// propio chunk.
+const JacoboChat = lazy(() =>
+  import("./jacobo/JacoboChat").catch(() => ({ default: JarvisHUDSinCargar })),
+);
+
+// El router (docs/ROUTER.md): Haiku decide si lo hace Qwen o Opus de jefe con la
+// cuadrilla. A pantalla completa y en su propio chunk, como Jacobo.
+const RouterChat = lazy(() =>
+  import("./router/RouterChat").catch(() => ({ default: JarvisHUDSinCargar })),
+);
+
 function JarvisHUDSinCargar({ onSalir }) {
   return (
     <div style={{ position: "fixed", inset: 0, zIndex: 95, display: "grid", placeItems: "center", background: "#02060b", color: "#9fdcef", padding: 24, textAlign: "center" }}>
@@ -2495,6 +2507,8 @@ export default function Dashboard() {
   // turno lo piensa Opus en vez de Sonnet. Se recuerda porque es una preferencia, no un
   // estado de la conversación.
   const [jarvisHud, setJarvisHud] = useState(false);
+  const [jacobo, setJacobo]   = useState(false);
+  const [router, setRouter]   = useState(false);
   const [jarvisPotente, setJarvisPotente] = useState(() => {
     try { return localStorage.getItem("la_jarvis_potente") === "1"; } catch { return false; }
   });
@@ -9396,6 +9410,16 @@ export default function Dashboard() {
       {/* La vista de Jarvis tapa el dashboard pero no lo desmonta: la conversación, la
           llamada y la voz son las de la tarjeta, y siguen vivas al salir. La pantalla de
           llamada entrante va por encima (z-index 100 frente a 95). */}
+      {jacobo && (
+        <Suspense fallback={<div style={{ position: "fixed", inset: 0, zIndex: 96, background: "#000" }} />}>
+          <JacoboChat onSalir={() => setJacobo(false)} />
+        </Suspense>
+      )}
+      {router && (
+        <Suspense fallback={<div style={{ position: "fixed", inset: 0, zIndex: 96, background: "#000" }} />}>
+          <RouterChat onSalir={() => setRouter(false)} />
+        </Suspense>
+      )}
       {jarvisHud && (
         <Suspense fallback={<div style={{ position: "fixed", inset: 0, zIndex: 95, background: "#02060b" }} />}>
           <JarvisHUD
@@ -9484,8 +9508,9 @@ export default function Dashboard() {
             <div style={s.clock} className="clock">{hh}:{mm}</div>
             <div style={s.date}>{dateStr}</div>
           </div>
-          <div style={{ display: "flex", alignItems: "flex-end", gap: 12 }}>
-            <div className="header-controls" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <div style={{ display: "flex", alignItems: "flex-end", gap: 12, minWidth: 0 }}>
+            {/* En móvil no caben todos en una fila: pasan a otra en vez de desbordar. */}
+            <div className="header-controls" style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", justifyContent: "flex-end" }}>
               {/* La zona dev, en una esquinita y sin llamar la atención: se entra a
                   diario mientras se desarrolla y nunca durante el uso normal. */}
               <button onClick={() => setZonaDev(true)} title="Zona de desarrollo" aria-label="Zona de desarrollo" style={{
@@ -9498,6 +9523,16 @@ export default function Dashboard() {
                 borderRadius: 7, color: "#5ee7ff", fontSize: 12, cursor: "pointer",
                 padding: "3px 8px", fontFamily: "inherit", lineHeight: 1, letterSpacing: "0.12em",
               }}>J.A.R.V.I.S.</button>
+              <button onClick={() => setJacobo(true)} title="Hablar con Jacobo (el Qwen de casa)" aria-label="Hablar con Jacobo" style={{
+                background: "transparent", border: "0.5px solid rgba(255,255,255,0.35)",
+                borderRadius: 7, color: "#f2f2f2", fontSize: 12, cursor: "pointer",
+                padding: "3px 8px", fontFamily: "inherit", lineHeight: 1, letterSpacing: "0.08em",
+              }}>JACOBO</button>
+              <button onClick={() => setRouter(true)} title="Router: Qwen o Opus de jefe, según la tarea" aria-label="Abrir el router" style={{
+                background: "transparent", border: "0.5px solid rgba(255,255,255,0.35)",
+                borderRadius: 7, color: "#f2f2f2", fontSize: 12, cursor: "pointer",
+                padding: "3px 8px", fontFamily: "inherit", lineHeight: 1, letterSpacing: "0.08em",
+              }}>ROUTER</button>
               <button onClick={() => {
                 setTrainingSettingsPrice(String(training?.client?.price_per_hour ?? ""));
                 setTrainingSettingsSpp(String(training?.client?.sessions_per_payment ?? ""));
@@ -10759,7 +10794,7 @@ export default function Dashboard() {
 const s = {
   dashboard: { display: "flex", flexDirection: "column", minHeight: "100vh", padding: 20, gap: 16, background: "var(--bg)" },
   headerBloque: { display: "flex", flexDirection: "column", gap: 12, paddingBottom: 16, borderBottom: "0.5px solid var(--border)", minWidth: 0 },
-  header: { display: "flex", justifyContent: "space-between", alignItems: "flex-end" },
+  header: { display: "flex", justifyContent: "space-between", alignItems: "flex-end", gap: 12 },
   clock: { fontFamily: "'DM Mono', monospace", fontSize: 56, fontWeight: 400, letterSpacing: -2, color: "var(--text)", lineHeight: 1 },
   date: { fontSize: 15, color: "var(--muted)", marginTop: 4, letterSpacing: "0.05em", textTransform: "uppercase" },
   card: { background: "var(--surface)", border: "0.5px solid var(--border)", borderRadius: 12, padding: "16px 20px", boxSizing: "border-box", width: "100%" },

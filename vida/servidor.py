@@ -24,6 +24,12 @@ API (todo con llave salvo `/vivo`):
   POST /listar   {desde, hasta, fuentes?, limite?}       (ISO en UTC; `hasta` no entra)
                  → {total, documentos: [{id, fuente, fecha, titulo, quien, fragmento}]}
   POST /olvidar  {fuente} o {ids: [...]}                 → {borrados}
+
+  El catálogo (archivos y adjuntos, ver indice.py):
+  POST /pendientes {fuentes, limite?}   → {total, documentos}  (legibles sin resumen al día)
+  POST /resumir    {id, version, resumen} → {guardado, aplicado}
+  POST /obtener    {ids}                 → {documentos}  (con su `extra`: dónde está)
+  POST /podar      {fuente, pasada}      → {borrados}   (lo que no se vio en una pasada entera)
 """
 
 import asyncio
@@ -36,7 +42,7 @@ import time
 
 from aiohttp import web
 
-from indice import Indice
+from indice import DocumentoMalo, Indice
 
 HOST     = os.getenv("VIDA_HOST", "127.0.0.1")
 PUERTO   = int(os.getenv("VIDA_PUERTO", "8773"))
@@ -128,6 +134,42 @@ async def olvidar(request):
     return web.json_response({"borrados": n})
 
 
+async def pendientes(request):
+    datos = await _json(request)
+    fuentes = datos.get("fuentes") if isinstance(datos.get("fuentes"), list) else None
+    r = await asyncio.to_thread(request.app["indice"].pendientes, fuentes, datos.get("limite") or 50,
+                                str(datos.get("sin") or ""), bool(datos.get("fotos")))
+    log.info("pendientes: %d de %d", len(r["documentos"]), r["total"])
+    return web.json_response(r)
+
+
+async def resumir(request):
+    datos = await _json(request)
+    try:
+        r = await asyncio.to_thread(request.app["indice"].resumir, str(datos.get("id") or ""),
+                                    str(datos.get("version") or ""), str(datos.get("resumen") or ""))
+    except DocumentoMalo:
+        return web.json_response({"error": "falta_id_o_version"}, status=400)
+    log.info("resumir: %s", "aplicado" if r["aplicado"] else "guardado")
+    return web.json_response(r)
+
+
+async def obtener(request):
+    datos = await _json(request)
+    ids = datos.get("ids") if isinstance(datos.get("ids"), list) else []
+    r = await asyncio.to_thread(request.app["indice"].obtener, ids)
+    log.info("obtener: %d", len(r["documentos"]))
+    return web.json_response(r)
+
+
+async def podar(request):
+    datos = await _json(request)
+    n = await asyncio.to_thread(request.app["indice"].podar, str(datos.get("fuente") or ""),
+                                str(datos.get("pasada") or ""))
+    log.info("podar: %d borrados", n)
+    return web.json_response({"borrados": n})
+
+
 def crear_app(indice: Indice) -> web.Application:
     app = web.Application(middlewares=[con_llave], client_max_size=MAX_CUERPO)
     app["indice"] = indice
@@ -137,6 +179,10 @@ def crear_app(indice: Indice) -> web.Application:
     app.router.add_post("/buscar", buscar)
     app.router.add_post("/listar", listar)
     app.router.add_post("/olvidar", olvidar)
+    app.router.add_post("/pendientes", pendientes)
+    app.router.add_post("/resumir", resumir)
+    app.router.add_post("/obtener", obtener)
+    app.router.add_post("/podar", podar)
     return app
 
 

@@ -107,7 +107,7 @@ class TestBuscar:
             {"id": "F!2", "name": "Póliza coche.pdf", "file": {}, "size": 204800,
              "lastModifiedDateTime": "2026-03-01T23:30:00Z", "webUrl": "https://od/p",
              "parentReference": {"path": "/drive/root:/Documentos/Seguros"}},
-            {"id": "F!3", "name": "Presupuesto.xlsx", "file": {}, "size": 10},
+            {"id": "F!3", "name": "Plano.dwg", "file": {}, "size": 10},
         ]}))
         r = main._j_buscar_documentos("póliza")
         assert r["aviso"] == main._AVISO_DOCUMENTO
@@ -115,7 +115,7 @@ class TestBuscar:
             # 23:30 UTC del 1 de marzo ya es el 2 en Madrid.
             {"id": "F!2", "nombre": "Póliza coche.pdf", "carpeta": "Documentos/Seguros",
              "modificado": "2026-03-02", "tamano_kb": 200, "legible": True, "url": "https://od/p"},
-            {"id": "F!3", "nombre": "Presupuesto.xlsx", "carpeta": None, "modificado": None,
+            {"id": "F!3", "nombre": "Plano.dwg", "carpeta": None, "modificado": None,
              "tamano_kb": 0, "legible": False, "url": None},
         ]
 
@@ -156,10 +156,10 @@ class TestLeer:
         assert "La grua cubre 50 km" in main._j_leer_documento("ABC!12")["texto"]
 
     def test_lo_que_no_sabe_leer_lo_dice_con_el_enlace_y_sin_descargarlo(self, encendido, mock_requests):
-        _documento(mock_requests, "Gastos.xlsx", b"x")
+        _documento(mock_requests, "Plano.dwg", b"x")
         r = main._j_leer_documento("ABC!12")
-        assert "No sé leer ficheros .xlsx" in r["error"]
-        assert r["url"] == "https://onedrive.test/Gastos.xlsx"
+        assert "No sé leer ficheros .dwg" in r["error"]
+        assert r["url"] == "https://onedrive.test/Plano.dwg"
         assert mock_requests.called("GET", "/content") == []
 
     def test_demasiado_grande_no_se_descarga(self, encendido, mock_requests):

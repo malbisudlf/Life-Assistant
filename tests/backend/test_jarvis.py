@@ -1466,3 +1466,40 @@ class TestElMcpNoEscribeEnElProyecto:
             "content": [{"type": "text", "text": "hecho"}]})
         r = main._j_mcp_usar("pruebas", "create_or_update_file", {"owner": "a", "repo": "b"})
         assert r.get("resultado") == "hecho"
+
+
+# ── Jacobo: la hora va DENTRO del mensaje ─────────────────────────────────────
+
+class TestJacoboHoraEnElMensaje:
+    """El Qwen de jacobo solo reaprovecha lo ya leído si el prompt del turno contiene tal
+    cual el del anterior. Con la hora en un mensaje de sistema aparte (que el turno
+    siguiente ya no trae) cada mensaje se releía entero. Ver `jacobo.con_hora`."""
+
+    def _turno(self, monkeypatch, historial=None):
+        import jacobo
+        cliente = ClienteFalso([_mensaje("Buenas, señor.")])
+        monkeypatch.setattr(jacobo, "cliente", lambda *a, **k: cliente)
+        r = main._jarvis_resultado(main.JarvisIn(mensaje="hola", motor="jacobo",
+                                                 historial=historial or []))
+        return cliente.recibido[0]["messages"], r
+
+    def test_sin_mensaje_de_hora_aparte_y_la_hora_en_el_del_usuario(self, monkeypatch):
+        mensajes, r = self._turno(monkeypatch)
+        assert [m["role"] for m in mensajes] == ["system", "user"]
+        assert mensajes[-1]["content"].startswith("[Ahora son las ")
+        assert mensajes[-1]["content"].endswith("]\nhola")
+        assert r["mensaje_enviado"] == mensajes[-1]["content"]
+
+    def test_el_historial_que_vuelve_con_su_hora_es_prefijo_del_prompt_nuevo(self, monkeypatch):
+        primero, r = self._turno(monkeypatch)
+        historial = [{"rol": "user", "texto": r["mensaje_enviado"]},
+                     {"rol": "assistant", "texto": r["respuesta"]}]
+        segundo, _ = self._turno(monkeypatch, historial)
+        assert segundo[:2] == primero
+
+    def test_con_openai_sigue_aparte(self, monkeypatch):
+        cliente = _con_modelo(monkeypatch, [_mensaje("Hola.")])
+        r = main._jarvis_resultado(main.JarvisIn(mensaje="hola"))
+        mensajes = cliente.recibido[0]["messages"]
+        assert mensajes[-2]["role"] == "system" and mensajes[-1] == {"role": "user", "content": "hola"}
+        assert "mensaje_enviado" not in r

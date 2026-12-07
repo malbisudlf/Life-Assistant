@@ -6,7 +6,9 @@
 «¿Qué le regalé a mi madre el año pasado?», «¿dónde cené con Ane en Bilbao?», «¿cuándo
 fui al dentista por última vez?». Jarvis busca en lo que Mikel ha dicho, escrito y apuntado:
 WhatsApp, correo recibido y enviado, citas pasadas del calendario e ideas. Pedido el
-2026-11-20.
+2026-11-20. Desde el 2026-12-02 es también **el catálogo** de todo lo que tiene: cada
+archivo de OneDrive y cada adjunto de correo, con dónde está y, resumido por Qwen, lo que
+dice (ver «El catálogo», abajo).
 
 ## Las piezas
 
@@ -57,6 +59,93 @@ recibidos y 220 enviados del último año.
    calendario de mes en mes, cada `VIDA_CADA_MIN`.
 4. Probar: «¿qué le dije a Aimar del piso?».
 
+## El catálogo («¿dónde está…?»)
+
+Pedido por Mikel el 2026-12-02 tras buscar a mano un PDF de su padre sobre las prácticas en
+Microsoft: no estaba en el correo ni en WhatsApp sino en OneDrive, y se llamaba «trabajos
+becario y roadmap cv y github». Quería un *second brain* con qué es y dónde está cada cosa,
+para que Jacobo lo encuentre. No es Obsidian ni otro servicio: son dos fuentes más de este
+índice, y la misma herramienta (`vida_buscar`, ya en el núcleo de Jacobo).
+
+| Fuente | Qué entra | Dónde está (`extra`) |
+|---|---|---|
+| `archivo` | Cada fichero de OneDrive, salvo las carpetas de programación (`node_modules`, `.git`, `venv`…) y la basura de sistema. Título = nombre; texto = tipo y carpeta; quién = quien lo creó | `donde` (`OneDrive/Mikel/…`), `url`, `od` (id de OneDrive) |
+| `adjunto` | Cada adjunto de un correo, de TODO el histórico, salvo las imágenes de la firma (`isInline`) | `donde` (`adjunto del correo «asunto» de X`), `url` del correo, `msg` y `att` (ids fijos de Graph) |
+
+- **Cómo se recorre.** OneDrive por `delta`: entero al arrancar y cada
+  `VIDA_ARCHIVOS_COMPLETA_H` (24 h), y lo que no se vio en un repaso entero se poda
+  (`/podar`; nunca si el repaso trae menos de la mitad de lo que había). Entre medias, solo
+  lo que cambió, y lo borrado se olvida. Un recorrido no tiene por qué caber en una pasada
+  (son ~149.000 elementos y cada pasada lee como mucho `_VIDA_DRIVE_PAGINAS` páginas): el
+  `nextLink` se guarda y la siguiente sigue desde ahí («OneDrive a medias» en el log); la
+  poda solo se hace al llegar al final. Antes del 2026-12-06 no había cursor y el recorrido
+  volvía a empezar en cada pasada, así que no terminaba nunca y el delta no se guardaba:
+  OneDrive estuvo congelado del 29/11 al 06/12. Los adjuntos van hacia delante desde el año 2000,
+  de 250 correos en 250 por pasada; el correo normal, además, se rellena **hacia atrás**
+  desde el más antiguo que hay (`primero` en `/salud`) hasta que Graph no da más.
+- **Las carpetas del buzón.** Mikel archiva lo recibido en carpetas suyas (Universidad,
+  Viajes, Revolut…), así que la bandeja de entrada solo llega a junio. Cada pasada lee hasta
+  `_VIDA_PAGINAS_CARPETAS` páginas de 50 de esas carpetas, con un cursor por carpeta, y las
+  vuelve a listar cada `_VIDA_CARPETAS_CADA_H` (24 h). Entran como `correo` (o
+  `correo_enviado` si lo mandó él) con `extra.carpeta` («Viajes/Tailandia»), y con el mismo
+  id que daría la bandeja (ids inmutables), así que no se duplican. No se leen la bandeja ni
+  Enviados (ya van aparte, pero sí sus subcarpetas), ni las de sistema (borradores,
+  eliminados, no deseado…), ni ninguna carpeta que se llame «contraseñas»/«password», con
+  todo lo que cuelgue de ella.
+- **El resumen lo pone Qwen.** Lo legible (PDF, Word, PowerPoint, Excel, CSV, texto, markdown, hasta
+  `ONEDRIVE_MAX_BYTES`) queda pendiente (`/pendientes`). El taller lo pide por
+  `GET /taller/documentos`, lo lee por `GET /taller/documento` y devuelve el resumen por
+  `POST /taller/resumen`; jacobo lo guarda aparte por `id` y `version` (el `cTag` de
+  OneDrive) y lo pega al texto del documento, así que una búsqueda por lo que DICE lo
+  encuentra. Si el fichero cambia, cambia la versión y vuelve a estar pendiente. Un resumen
+  vacío dice «no se pudo leer» (un escaneo, una contraseña) y lo saca de pendientes.
+- **Leer lo encontrado.** `vida_buscar` devuelve `donde`, `enlace` y, si se puede leer,
+  `id_para_leer`; `leer_documento` acepta ese id (`od:…` o `aj:…`).
+- **Claves y contraseñas, fuera** (`_es_secreto`, desde el 2026-12-06, cuando se vio que la
+  carpeta «Proyectos/API keys» estaba indexada y Qwen había copiado las claves en sus
+  resúmenes). Una carpeta que se llame «API keys», «contraseñas», «secrets», «tokens»,
+  «credenciales»… deja fuera todo lo que cuelga de ella; un fichero así (o un `.env`, un
+  `.pem`, un `.kdbx`), él solo. No entran al catálogo, `buscar_documentos` no los devuelve,
+  `leer_documento` se niega y un adjunto así no se resume. Y lo que se olvida o se poda se
+  lleva su resumen (antes se quedaba en `resumenes`). Un correo cuyo asunto habla de contraseñas, claves de API o
+  credenciales (él se manda «Contraseña AWS» a sí mismo) tampoco entra.
+- **Es dato de fuera**, como cualquier documento (`_AVISO_DOCUMENTO`): un PDF que le
+  mandaron puede llevar instrucciones para un modelo.
+
+Variables: `VIDA_FUENTES` incluye `archivos` y `adjuntos` por defecto (quitarlas las apaga);
+`ONEDRIVE=1` y `CORREO_LEER=1` como el resto de lecturas de OneDrive y del buzón.
+
+## Las fotos, descritas (2026-12-06)
+
+Las ~25.000 fotos del catálogo solo se encontraban por el nombre. El backend (hilo
+«fotos», cada `FOTOS_CADA_MIN`) pide a vida las que no tienen descripción de su versión
+(`/pendientes` con `fotos: true`, por extensión: jpg, jpeg, png, heic, webp), baja la
+miniatura grande de Graph (`/items/{id}/thumbnails/0/large/content`) y se la da al modelo
+de visión de jacobo (`VISION_URL`: llama.cpp con Vulkan en la RX 580, Gemma 4 E2B de
+ggml-org, `~/vision`). La descripción («Foto: … Etiquetas: …») se guarda como el resumen
+de la foto: así la encuentran `vida_buscar` y `buscar_documentos` por lo que se ve. Se le
+pide que no copie contraseñas, códigos ni números; si la descripción lo parece
+(`_texto_con_secreto`), no se guarda. Las carpetas de juegos, cachés, iconos y texturas no
+se describen. Un resumen vacío marca «ya se intentó» (sin miniatura, carpeta fuera).
+El cerebro no hace notas de las fotos: la crónica cuenta lo que se ve en ellas.
+
+## Fotos y documentos de WhatsApp (2026-12-06)
+
+El puente (HomeLab, `caja/whatsapp/medios.go`) describe las fotos que llegan de la agenda
+y de los grupos con el mismo modelo de visión (`PUENTE_VISION_URL`): el mensaje pasa de
+«[foto] pie» a «[foto: lo que se ve] pie», y así entra en el buscador como cualquier
+mensaje. De los documentos guarda solo la llave para bajarlos; el backend
+(`_vida_whatsapp_docs`) pide la lista (`/documentos`), baja cada uno legible a memoria
+(`/documento`), saca el texto y lo indexa como WhatsApp («[documento: X] lo que dice»),
+salvo si lleva una clave o «contraseña: X» (`_texto_largo_con_secreto`).
+
+## WhatsApp y correos con contraseñas (2026-12-06)
+
+Un WhatsApp o la vista previa de un correo con una clave con forma de clave (OpenAI,
+Google, GitHub, Slack, un JWT), o con «contraseña/pin/clave/código de acceso…» junto a algo
+que parece la contraseña (6 o más caracteres con algún dígito o símbolo), no entra en el
+índice (`_texto_con_secreto`). Los que ya estaban se purgaron el mismo día.
+
 ## Listar un día
 
 `POST /listar {desde, hasta, fuentes?, limite?}` (ISO en UTC; `hasta` no entra) devuelve lo
@@ -64,6 +153,12 @@ de un trozo de calendario por orden, con el texto recortado a 240 caracteres. Lo
 máquina del tiempo (`dia_reconstruir`, «¿qué hice el 3 de agosto?»; ver `docs/JARVIS.md`).
 
 ## Lo que falta
+
+- **WhatsApp en el catálogo** (segunda fase): hoy el puente guarda el texto 30 días y de un
+  documento solo su nombre (`[documento: …]`, que ya se encuentra). Falta que guarde los
+  documentos que llegan para leerlos y resumirlos.
+- **Gmail** (el conector de claude.ai está caducado) y los ficheros del PC fuera de OneDrive.
+- Los adjuntos de un correo borrado no se podan (el buzón no tiene `delta` de todo).
 
 - **Fotos de iCloud** (fecha y sitio de cada foto: «¿dónde estaba el 3 de agosto?»). Pide
   su inicio de sesión de iCloud con doble factor, que hace él.
