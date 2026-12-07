@@ -231,3 +231,20 @@ def test_revision_sin_hallazgos_o_sha_raro_es_422(client, monkeypatch, mock_requ
     monkeypatch.setattr(main, "TALLER_TOKEN", "tok")
     for malo in ({**_REVISION, "hallazgos": []}, {**_REVISION, "sha": "../x"}):
         assert client.post("/taller/revision", json=malo, headers=_cabecera("tok")).status_code == 422
+
+
+def test_sin_pendientes_pide_los_resumenes_por_completar(monkeypatch):
+    """Cuando no queda nada por resumir, el taller completa el «Se busca como» de los de antes."""
+    pedidos = []
+
+    def vida(ruta, cuerpo=None):
+        pedidos.append(cuerpo)
+        if not cuerpo.get("sin"):
+            return {"documentos": []}
+        return {"documentos": [{"id": "od:1", "fuente": "archivo", "titulo": "cv.pdf", "fragmento": "CV. Temas: cv.",
+                                "extra": {"version": "v1", "donde": "OneDrive/CV"}}]}
+    monkeypatch.setattr(main, "_vida", vida)
+    docs = main._taller_pendientes_catalogo()
+    assert pedidos[1]["sin"] == main.TALLER_MARCA_BUSQUEDAS
+    assert docs == [{"id": "od:1", "nombre": "cv.pdf", "modificado": "v1", "url": "", "fuente": "archivo",
+                     "donde": "OneDrive/CV", "resumen_actual": "CV. Temas: cv."}]

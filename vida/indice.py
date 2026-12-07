@@ -36,6 +36,7 @@ TEXTO_MAX   = 4000
 QUIEN_MAX   = 80
 EXTRA_MAX   = 2000
 LIMITE_MAX  = 40
+FOTOS_EXT   = ("jpg", "jpeg", "png", "heic", "webp")   # las que el modelo de visión describe
 LISTAR_MAX  = 400
 RESUMEN_MAX = 2500
 PENDIENTES_MAX = 200
@@ -243,8 +244,15 @@ class Indice:
             self._db.commit()
         return {"guardado": True, "aplicado": aplicado}
 
-    def pendientes(self, fuentes, limite: int = 50) -> dict:
-        """Los documentos legibles sin resumen de su versión actual, los más nuevos antes."""
+    def pendientes(self, fuentes, limite: int = 50, sin: str = "", fotos: bool = False) -> dict:
+        """Los documentos legibles sin resumen de su versión actual, los más nuevos antes.
+
+        Con `sin` (una marca, p. ej. «Se busca como:»), en cambio, los que ya tienen resumen
+        de su versión pero sin esa marca, con el resumen en `fragmento`: lo que el taller
+        completa sin volver a leer el documento.
+
+        Con `fotos`, las fotos (por extensión, que no son «legibles») sin descripción de su
+        versión: las que describe el modelo de visión."""
         fuentes = [f for f in (fuentes or []) if FUENTE_RE.match(str(f))]
         if not fuentes:
             return {"documentos": [], "total": 0}
@@ -252,15 +260,25 @@ class Indice:
             limite = max(1, min(int(limite or 50), PENDIENTES_MAX))
         except (TypeError, ValueError):
             limite = 50
-        donde = ("d.fuente in (%s) and json_extract(d.extra, '$.legible') = 1 "
-                 "and (r.id is null or r.version is not json_extract(d.extra, '$.version'))"
-                 % ",".join("?" * len(fuentes)))
+        sin = str(sin or "").strip()[:40]
+        if sin:
+            falta = ("r.version is json_extract(d.extra, '$.version') and r.resumen <> '' "
+                     "and instr(r.resumen, ?) = 0")
+            params, fragmento = [*fuentes, sin], "r.resumen"
+        else:
+            falta = "(r.id is null or r.version is not json_extract(d.extra, '$.version'))"
+            params, fragmento = list(fuentes), "''"
+        if fotos:
+            cual = "(" + " or ".join(f"lower(d.titulo) like '%.{e}'" for e in FOTOS_EXT) + ")"
+        else:
+            cual = "json_extract(d.extra, '$.legible') = 1"
+        donde = ("d.fuente in (%s) and %s and " % (",".join("?" * len(fuentes)), cual)) + falta
         base = "from docs d left join resumenes r on r.id = d.id where " + donde
         with self._lock:
-            total = self._db.execute("select count(*) " + base, fuentes).fetchone()[0]
+            total = self._db.execute("select count(*) " + base, params).fetchone()[0]
             filas = self._db.execute(
-                "select d.id, d.fuente, d.fecha, d.titulo, d.quien, d.extra, '' as fragmento "
-                + base + " order by d.fecha desc limit ?", [*fuentes, limite]).fetchall()
+                f"select d.id, d.fuente, d.fecha, d.titulo, d.quien, d.extra, {fragmento} as fragmento "
+                + base + " order by d.fecha desc limit ?", [*params, limite]).fetchall()
         return {"documentos": [self._fila(f) for f in filas], "total": total}
 
     def obtener(self, ids) -> dict:

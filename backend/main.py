@@ -3037,6 +3037,28 @@ _SECRETO_FICHERO_RE = re.compile(
 _SECRETO_ASUNTO_RE = re.compile(r"contrase|passw|api[ _-]?keys?|credencial|credential", re.I)
 
 
+# Dentro de un texto (un WhatsApp, la vista previa de un correo): una clave con forma de
+# clave (OpenAI, Google, GitHub, Slack, un JWT) o «contraseña/pin/clave…» junto a algo que
+# parece la contraseña (6+ caracteres, con algún dígito o símbolo).
+_SECRETO_CLAVE_RE = re.compile(
+    r"sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_\-]{30,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_|"
+    r"xox[abp]-[A-Za-z0-9-]{10,}|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}")
+_SECRETO_AVISO_RE = re.compile(r"contrase[ñn]a|passw(or)?d|\bpass\b|\bpin\b|\bclave\b|c[oó]digo de "
+                               r"(acceso|verificaci[oó]n|seguridad)|\bpuk\b|\bcvv\b", re.I)
+_SECRETO_FICHA_RE = re.compile(r"(?=.*[0-9!@#$%&*_.\-]).{6,}")
+
+
+def _texto_con_secreto(texto) -> bool:
+    texto = str(texto or "")
+    if _SECRETO_CLAVE_RE.search(texto):
+        return True
+    if not _SECRETO_AVISO_RE.search(texto):
+        return False
+    # El punto o la coma de final de frase no hacen de una palabra una contraseña.
+    return any(_SECRETO_FICHA_RE.fullmatch(t.strip(".,;:!?¿¡()\"'«»"))
+               for t in texto.split())
+
+
 def _es_secreto(ruta, nombre="") -> bool:
     """Si una carpeta («Documentos/Proyectos/API keys») o un fichero huele a credenciales."""
     partes = [p for p in str(ruta or "").replace("\\", "/").split("/") if p]
@@ -3401,17 +3423,32 @@ def _taller_documentos_recientes() -> list:
     return documentos
 
 
+# La línea con la que un resumen dice cómo lo buscaría Mikel («Se busca como: currículum,
+# hoja de vida, CV…»): el índice es por palabras, y sin ella «curriculum» no encontraba su
+# CV, que no la usa (2026-12-06). Los resúmenes de antes se completan sin releer el documento.
+TALLER_MARCA_BUSQUEDAS = "Se busca como:"
+
+
 def _taller_pendientes_catalogo() -> list:
-    """Lo legible del catálogo que aún no tiene resumen de su versión, lo más nuevo antes."""
+    """Lo legible del catálogo que aún no tiene resumen de su versión, lo más nuevo antes; si
+    no queda nada, los resúmenes sin «Se busca como», con el resumen (`resumen_actual`)."""
     r = _vida("/pendientes", {"fuentes": ["archivo", "adjunto"], "limite": 60})
+    completar = not (r.get("documentos") or [])
+    if completar:
+        r = _vida("/pendientes", {"fuentes": ["archivo", "adjunto"], "limite": 60,
+                                  "sin": TALLER_MARCA_BUSQUEDAS})
     documentos = []
     for x in r.get("documentos") or []:
         extra = x.get("extra") if isinstance(x.get("extra"), dict) else {}
         if not x.get("id") or not extra.get("version"):
             continue
-        documentos.append({"id": x["id"], "nombre": x.get("titulo") or "", "modificado": extra["version"],
-                           "url": extra.get("url") or "", "fuente": x.get("fuente"),
-                           "donde": extra.get("donde") or ""})
+        doc = {"id": x["id"], "nombre": x.get("titulo") or "", "modificado": extra["version"],
+               "url": extra.get("url") or "", "fuente": x.get("fuente"), "donde": extra.get("donde") or ""}
+        if completar:
+            if not x.get("fragmento"):
+                continue
+            doc["resumen_actual"] = str(x["fragmento"])
+        documentos.append(doc)
     return documentos
 
 
@@ -18292,6 +18329,8 @@ def ha_alarma_tick(request: Request, token: str = ""):
     _frigate_vig_lanzar()
     # El buscador de la vida: cada VIDA_CADA_MIN, lo nuevo de cada fuente a jacobo.
     _vida_lanzar()
+    # Las fotos de OneDrive, descritas por el modelo de visión de jacobo.
+    _fotos_lanzar()
     # Las investigaciones de la noche que ya están: por Telegram, de mañana.
     _investigar_lanzar()
     if not _alarma_hay_que_mirar():
@@ -37279,7 +37318,9 @@ _VIDA_LOTE     = 400
 _VIDA_PAGINAS_CORREO = 10           # de 50 en 50: 500 correos por carpeta y pasada
 _VIDA_ETIQUETAS = {"whatsapp": "WhatsApp", "correo": "correo recibido",
                    "correo_enviado": "correo enviado", "agenda": "calendario", "ideas": "idea",
-                   "archivo": "archivo de OneDrive", "adjunto": "adjunto de un correo"}
+                   "archivo": "archivo de OneDrive", "adjunto": "adjunto de un correo",
+                   "cronica": "crónica de su vida (lo que pasó ese mes o ese año)",
+                   "foto": "foto (descrita por un modelo de visión)"}
 _vida_lock     = threading.Lock()
 _vida_corriendo = False
 _vida_ultima   = 0.0
@@ -37366,8 +37407,8 @@ def _vida_whatsapp(fuentes: dict) -> int:
         for m in mensajes:
             texto = " ".join(str(m.get("texto") or "").split())[:_WHATSAPP_TEXTO_MAX]
             hora = _fecha_utc(m.get("hora"))
-            if not texto or not hora:
-                continue
+            if not texto or not hora or _texto_con_secreto(texto):
+                continue                   # una contraseña por WhatsApp no va al buscador
             quien = _wa_quien_leido(m, nombre).rstrip(":")
             docs.append({"id": _vida_id("wa:", chat, m.get("hora"), texto), "fuente": "whatsapp",
                          "fecha": _vida_iso(hora), "titulo": nombre, "texto": texto,
@@ -37375,6 +37416,75 @@ def _vida_whatsapp(fuentes: dict) -> int:
         total += _vida_mandar(docs)
         _vida_chats[chat] = ultimo.timestamp()
     return total
+
+
+# En un documento largo, «contraseña» y una fecha cualquiera no son una contraseña: aquí
+# solo cuenta la clave con forma de clave o «contraseña: X» (o pin, clave, código…).
+_SECRETO_ASIGNADO_RE = re.compile(
+    r"\b(contrase[ñn]a|passw(or)?d|pass|pin|clave|c[oó]digo|usuario y contrase[ñn]a)\b"
+    r"(\s+de\s+\w+)?\s*[:=]\s*\S{4,}", re.I)
+_vida_wa_docs_desde: Optional[datetime] = None
+
+
+def _texto_largo_con_secreto(texto) -> bool:
+    texto = str(texto or "")
+    return bool(_SECRETO_CLAVE_RE.search(texto) or _SECRETO_ASIGNADO_RE.search(texto))
+
+
+def _vida_whatsapp_docs(fuentes: dict) -> int:
+    """Los documentos que llegan por WhatsApp (de la agenda y de los grupos), con su texto:
+    el puente guarda la llave y los baja a memoria cuando se le piden (`/documento`). Lo
+    que no se sabe leer, pesa demasiado, se llama como un fichero de claves o lleva una
+    contraseña dentro no entra. Pedido por Mikel el 2026-12-06."""
+    global _vida_wa_docs_desde
+    desde = _vida_wa_docs_desde or (_vida_desde(fuentes, "whatsapp") - timedelta(days=30))
+    try:
+        lista = _whatsapp("GET", "/documentos", {"desde": _vida_iso(desde), "limite": 100}).get("documentos") or []
+        if not lista:
+            return 0
+        chats = {}
+        for x in _whatsapp("GET", "/chats", {"q": "", "limite": 50}).get("chats") or []:
+            chat = _wa_chat_valido(x.get("chat"))
+            if chat and (chat.endswith("@g.us") or x.get("en_agenda")):
+                chats[chat] = _wa_nombre_seguro(x, chat)
+    except WhatsappNoContesta:
+        return 0                      # un puente sin /documentos todavía, o parado
+    docs = []
+    for d in lista:
+        hora = _fecha_utc(d.get("hora"))
+        if not hora:
+            continue
+        chat, nombre = _wa_chat_valido(d.get("chat")), str(d.get("nombre") or "")[:200]
+        extension = _drive_extension(nombre)
+        if (chat in chats and extension in _DRIVE_LEGIBLES and not _es_secreto("", nombre)
+                and 0 < int(d.get("tam") or 0) <= ONEDRIVE_MAX_BYTES):
+            try:
+                r = http.get(f"{WHATSAPP_PUENTE_URL}/documento", params={"chat": chat, "id": d.get("id")},
+                             headers={"X-Auth-Token": WHATSAPP_PUENTE_TOKEN}, timeout=60, stream=True)
+            except requests.RequestException as e:
+                logger.warning("Vida: el puente no da un documento (%s)", type(e).__name__)
+                break
+            if r.status_code >= 500:
+                r.close()
+                break                 # se reintenta en la próxima pasada
+            datos = _descarga_acotada(r, ONEDRIVE_MAX_BYTES) if r.status_code < 300 else None
+            if r.status_code >= 300:
+                r.close()
+            texto = ""
+            if datos:
+                try:
+                    texto = " ".join(_texto_de_documento(extension, datos).split())
+                except Exception as e:   # noqa: BLE001 — un PDF roto no para a los demás
+                    logger.info("Vida: un documento de WhatsApp no se pudo leer (%s)", type(e).__name__)
+            if texto and not _texto_largo_con_secreto(texto):
+                autor = {"mio": d.get("mio"), "autor": d.get("autor")}
+                docs.append({"id": _vida_id("wd:", chat, d.get("id")), "fuente": "whatsapp",
+                             "fecha": _vida_iso(hora), "titulo": chats[chat],
+                             "texto": f"[documento: {nombre}] {texto}"[:3900],
+                             "quien": _wa_quien_leido(autor, chats[chat]).rstrip(":"),
+                             "extra": {"chat": chat, "documento": nombre}})
+        _vida_wa_docs_desde = hora
+    return _vida_mandar(docs)
 
 
 def _vida_doc_correo(m: dict, fuente: str) -> Optional[dict]:
@@ -37387,7 +37497,8 @@ def _vida_doc_correo(m: dict, fuente: str) -> Optional[dict]:
             ((d.get("emailAddress") or {}).get("name") or (d.get("emailAddress") or {}).get("address") or "")
             for d in (m.get("toRecipients") or [])[:3])
     fecha = _fecha_utc(m.get("receivedDateTime"))
-    if not fecha or not m.get("id") or _SECRETO_ASUNTO_RE.search(str(m.get("subject") or "")):
+    if (not fecha or not m.get("id") or _SECRETO_ASUNTO_RE.search(str(m.get("subject") or ""))
+            or _texto_con_secreto(m.get("bodyPreview"))):
         return None
     doc = {"id": _vida_id("co:", m["id"]), "fuente": fuente, "fecha": _vida_iso(fecha),
            "titulo": str(m.get("subject") or "")[:200],
@@ -37912,6 +38023,7 @@ def _vida_pasada() -> dict:
     fuentes = _vida("/salud").get("fuentes") or {}
     hechos: dict = {}
     trabajos = [("whatsapp", lambda: _vida_whatsapp(fuentes) if _whatsapp_configurado() else 0),
+                ("whatsapp_docs", lambda: _vida_whatsapp_docs(fuentes) if _whatsapp_configurado() else 0),
                 ("correo", lambda: _vida_correo(fuentes, "inbox", "correo")),
                 ("correo_enviado", lambda: _vida_correo(fuentes, "sentitems", "correo_enviado")),
                 ("agenda", lambda: _vida_agenda(fuentes)),
@@ -37964,6 +38076,129 @@ def _vida_lanzar() -> None:
         logger.warning("Vida: no se pudo lanzar la pasada (%s)", type(e).__name__)
         with _vida_lock:
             _vida_corriendo = False
+
+
+# ── Las fotos, descritas ──────────────────────────────────────────────────────────
+# Pedido por Mikel el 2026-12-06 (la idea 5): sus ~25.000 fotos de OneDrive solo se
+# encontraban por el nombre («IMG_4512.jpg»). Un modelo de visión pequeño en la RX 580 de
+# jacobo (`VISION_URL`, llama.cpp con Vulkan, Gemma 4 E2B) mira la miniatura que da Graph
+# y la describe; la descripción va al catálogo como el resumen de la foto, así
+# `vida_buscar` y `buscar_documentos` la encuentran por lo que se ve («la playa con Ane»).
+# Ni contraseñas ni números: se le pide que no los copie y lo que lo parezca no se guarda.
+VISION_URL       = os.getenv("VISION_URL", "").strip().rstrip("/")
+VISION_CLAVE     = os.getenv("VISION_CLAVE", "")
+VISION_MODELO    = os.getenv("VISION_MODELO", "gemma-4-e2b")
+FOTOS_CADA_MIN   = int(os.getenv("FOTOS_CADA_MIN", "10"))
+FOTOS_TANDA      = int(os.getenv("FOTOS_TANDA", "40"))
+FOTOS_MAX_BYTES  = 3 * 1024 * 1024
+_FOTOS_FUERA = re.compile(r"(^|/)(cache|caches|thumbnails?|icons?|sprites?|textures?|assets|"
+                          r"juegos|aplicaciones|appdata|emojis?|stickers?)(/|$)", re.I)
+_FOTOS_PROMPT = (
+    "Describe esta foto del archivo personal de Mikel, en español de España, para poder "
+    "encontrarla luego buscando por palabras. Dos o tres frases: qué se ve, dónde parece "
+    "(interior o exterior, playa, montaña, ciudad, casa, clase…), cuántas personas hay y qué "
+    "hacen, los objetos o animales importantes y el texto grande que se lea (un cartel, un "
+    "título). Si es una captura de pantalla o un documento, di de qué aplicación o de qué tipo "
+    "de documento es y de qué trata, SIN copiar contraseñas, códigos, números de tarjeta, de "
+    "cuenta o de documento, ni direcciones. No supongas quién es nadie. Después, una línea "
+    "«Etiquetas:» con 5 a 10 palabras clave.")
+_fotos_lock = threading.Lock()
+_fotos_corriendo = False
+_fotos_ultima = 0.0
+
+
+def _foto_describir(imagen: bytes, nombre: str, donde: str, fecha: str) -> str:
+    """Lo que el modelo de visión ve en la foto ("" si no contesta algo útil)."""
+    import base64
+    contexto = f"Fichero «{nombre}», carpeta «{donde}», fecha {fecha[:10]}."
+    # Sin pensar: Gemma 4 piensa por defecto y se come los tokens (y el contenido sale vacío).
+    cuerpo = {"model": VISION_MODELO, "max_tokens": 220, "temperature": 0.2,
+              "chat_template_kwargs": {"enable_thinking": False},
+              "messages": [{"role": "user", "content": [
+                  {"type": "text", "text": f"{_FOTOS_PROMPT}\n\n{contexto}"},
+                  {"type": "image_url", "image_url": {
+                      "url": "data:image/jpeg;base64," + base64.b64encode(imagen).decode()}}]}]}
+    r = requests.post(f"{VISION_URL}/chat/completions", json=cuerpo, timeout=120,
+                      headers={"Authorization": f"Bearer {VISION_CLAVE}"})
+    if r.status_code >= 300:
+        raise VidaNoContesta(f"el modelo de visión devolvió {r.status_code}")
+    texto = (((r.json().get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+    return " ".join(str(texto).split())[:1200]
+
+
+def _fotos_tanda() -> int:
+    """Describe una tanda de fotos sin descripción, las más nuevas antes. Cuántas."""
+    r = _vida("/pendientes", {"fuentes": ["archivo"], "limite": FOTOS_TANDA, "fotos": True})
+    hechas = 0
+    for x in r.get("documentos") or []:
+        extra = x.get("extra") if isinstance(x.get("extra"), dict) else {}
+        version, od = str(extra.get("version") or ""), str(extra.get("od") or "")
+        if not version:
+            continue
+        nombre, donde = str(x.get("titulo") or ""), str(extra.get("donde") or "")
+        resumen = ""
+        if od and not _FOTOS_FUERA.search(donde) and not _es_secreto(donde, nombre):
+            try:
+                g = http.get(f"{DRIVE_URL}/items/{quote(od, safe='!')}/thumbnails/0/large/content",
+                             headers={"Authorization": f"Bearer {_drive_token()}"}, stream=True)
+                imagen = _descarga_acotada(g, FOTOS_MAX_BYTES) if g.status_code < 300 else None
+                if g.status_code >= 300:
+                    g.close()
+            except requests.RequestException as e:
+                logger.warning("Fotos: OneDrive no contestó (%s)", type(e).__name__)
+                return hechas
+            if g.status_code in (401, 429) or g.status_code >= 500:
+                logger.warning("Fotos: OneDrive %s; se sigue luego", g.status_code)
+                return hechas
+            if imagen:
+                try:
+                    descripcion = _foto_describir(imagen, nombre, donde, str(x.get("fecha") or ""))
+                except (requests.RequestException, ValueError) as e:
+                    logger.warning("Fotos: el modelo de visión no contestó (%s)", type(e).__name__)
+                    return hechas
+                if descripcion and not _texto_con_secreto(descripcion):
+                    resumen = "Foto: " + descripcion
+        # Vacío también cuenta: «esta versión ya se intentó» (sin miniatura, de un juego…).
+        _vida("/resumir", {"id": x["id"], "version": version, "resumen": resumen})
+        hechas += 1
+    return hechas
+
+
+def _fotos_hilo() -> None:
+    global _fotos_corriendo
+    total, inicio = 0, time.time()
+    try:
+        while time.time() - inicio < 50 * 60:          # una hora como mucho por vuelta
+            n = _fotos_tanda()
+            total += n
+            if n < FOTOS_TANDA:
+                break
+    except (VidaNoContesta, DocumentosApagados) as e:
+        logger.warning("Fotos: %s", e)
+    except Exception as e:   # noqa: BLE001
+        logger.warning("Fotos: la tanda falló (%s)", type(e).__name__)
+    finally:
+        if total:
+            logger.info("Fotos: %d descritas (%.0f s)", total, time.time() - inicio)
+        with _fotos_lock:
+            _fotos_corriendo = False
+
+
+def _fotos_lanzar() -> None:
+    """Del tick de HA: cada FOTOS_CADA_MIN, una vuelta de fotos en su hilo."""
+    global _fotos_corriendo, _fotos_ultima
+    if not (VISION_URL and _vida_configurada() and ONEDRIVE):
+        return
+    with _fotos_lock:
+        if _fotos_corriendo or time.time() - _fotos_ultima < FOTOS_CADA_MIN * 60:
+            return
+        _fotos_corriendo, _fotos_ultima = True, time.time()
+    try:
+        threading.Thread(target=_fotos_hilo, daemon=True, name="fotos").start()
+    except Exception as e:   # noqa: BLE001
+        logger.warning("Fotos: no se pudo lanzar (%s)", type(e).__name__)
+        with _fotos_lock:
+            _fotos_corriendo = False
 
 
 def _j_vida_buscar(palabras: str, fuentes: str = "", desde: str = "", hasta: str = "",
@@ -42215,7 +42450,10 @@ _JARVIS_HERRAMIENTAS = {
                          "adjuntos de sus correos (con lo que dicen, resumido, y dónde están). "
                          "Para «¿qué le regalé a mi madre?», «¿dónde cené con Ane en Bilbao?», "
                          "«¿dónde está el PDF que me mandó mi padre sobre Microsoft?», "
-                         "«¿qué me dijo Aimar del piso?». Pasa "
+                         "«¿qué me dijo Aimar del piso?». También la crónica de su vida (un "
+                         "capítulo por mes y por año, escrito a partir de todo eso: «¿qué hice "
+                         "en la primavera de 2023?», fuente cronica) y sus fotos descritas "
+                         "(«fotos en la playa con Ane», fuente foto). Pasa "
                          "PALABRAS CLAVE, no la pregunta: lo concreto que diría el mensaje "
                          "(«regalo perfume madre cumpleaños», «dentista»). Si no sale, prueba "
                          "con sinónimos o el nombre de la persona (dos o tres intentos). "
@@ -42224,8 +42462,8 @@ _JARVIS_HERRAMIENTAS = {
                                        "description": "Palabras clave y sinónimos, sin frases."},
                           "fuentes":  {"type": "string",
                                        "description": "Para acotar: whatsapp, correo, agenda, "
-                                                      "ideas, archivo, adjunto (separadas por "
-                                                      "comas). Vacío = todas."},
+                                                      "ideas, archivo, adjunto, cronica, foto "
+                                                      "(separadas por comas). Vacío = todas."},
                           "desde":    {"type": "string", "description": "YYYY-MM-DD, opcional."},
                           "hasta":    {"type": "string", "description": "YYYY-MM-DD, opcional."},
                           "limite":   {"type": "integer",

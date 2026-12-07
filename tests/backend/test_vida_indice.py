@@ -189,3 +189,14 @@ def test_un_sinonimo_que_no_sale_no_esconde_lo_demas():
     assert r["modo"] == "todas+alguna"
     assert r["resultados"][0]["id"] == "a"                     # el que tiene las dos, primero
     assert {x["id"] for x in r["resultados"]} == {"a", "od:1", "od:2"}
+
+
+def test_pendientes_sin_marca_da_los_resumenes_por_completar():
+    i = Indice()
+    i.guardar([_archivo("od:1", "cv.pdf"), _archivo("od:2", "poliza.pdf"), _archivo("od:3", "nuevo.pdf")])
+    i.resumir("od:1", "v1", "CV de Mikel. Temas: cv.")
+    i.resumir("od:2", "v1", "Póliza. Se busca como: seguro. Temas: coche.")
+    assert [d["id"] for d in i.pendientes(["archivo"])["documentos"]] == ["od:3"]
+    r = i.pendientes(["archivo"], sin="Se busca como:")
+    assert r["total"] == 1 and r["documentos"][0]["id"] == "od:1"
+    assert r["documentos"][0]["fragmento"] == "CV de Mikel. Temas: cv."
