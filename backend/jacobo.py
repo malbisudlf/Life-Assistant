@@ -94,6 +94,28 @@ def nucleo_actual() -> tuple:
         return tuple(p.strip() for p in crudo.split(",") if p.strip())
     return NUCLEO
 
+# Descripciones de herramientas reescritas por el taller contra el examen y revisadas por
+# Mikel antes de entrar (docs/EVALS.md). Sin fichero, el esquema sale tal cual.
+AJUSTES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "jacobo_ajustes.json")
+
+
+def aplicar_ajustes(esquema: list, ruta: str | None = None) -> list:
+    """El esquema con las descripciones del fichero de ajustes (`JACOBO_AJUSTES` o
+    `jacobo_ajustes.json`). Solo cambia descripciones: ni nombres ni parámetros."""
+    try:
+        with open(ruta or os.getenv("JACOBO_AJUSTES") or AJUSTES, encoding="utf-8") as f:
+            nuevas = json.load(f).get("descripciones") or {}
+    except (OSError, ValueError, AttributeError):
+        return esquema
+    salida = []
+    for h in esquema:
+        texto = nuevas.get(h["function"]["name"])
+        if isinstance(texto, str) and texto.strip():
+            h = {**h, "function": {**h["function"], "description": texto.strip()}}
+        salida.append(h)
+    return salida
+
+
 META_BUSCAR = "buscar_herramientas"
 META_USAR = "usar_herramienta"
 

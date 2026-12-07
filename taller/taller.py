@@ -12,6 +12,13 @@ ranura 1 de jacobo con trabajo útil, en este orden de prioridad:
    la rama local `taller/tests` para revisarlos (`objetivos.py`). Nunca hace push.
 4. **Mejora**: prueba núcleos alternativos de herramientas contra el examen
    (`evals/correr.py --motor jacobo`) y propone el mejor (`variantes.py`).
+5. **Mutantes**: estropea a propósito una función y mira si algún test se entera; si no,
+   Qwen escribe uno que lo cace. Los tests suyos que no cazan nada se borran (`mutantes.py`).
+6. **Instrucciones**: reescribe la descripción de una herramienta que falla en el examen y
+   se queda con el cambio solo si puntúa más, también en preguntas que no ha visto
+   (`instrucciones.py`). Lo propone; no entra en producción solo.
+
+Los tres primeros tienen preferencia; los otros tres se turnan y no se acaban pronto.
 
 Cede el paso: antes de cada petición espera a que el chat de Jacobo esté libre
 (`qwen.esperar_turno`). Con jacobo apagado, duerme. Cada noche manda un resumen del día, en
@@ -36,6 +43,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 import qwen  # noqa: E402
+import instrucciones  # noqa: E402
+import mutantes  # noqa: E402
 import objetivos  # noqa: E402
 import revision  # noqa: E402
 import variantes  # noqa: E402
@@ -74,7 +83,8 @@ class Estado:
             self.d = {}
         for clave, vacio in (("revisados", {}), ("pendientes", {}), ("probadas", []),
                              ("documentos", {}), ("variantes", {}), ("dia", {}),
-                             ("avisado_mejora", ""), ("por_subir", [])):
+                             ("avisado_mejora", ""), ("por_subir", []), ("mutadas", {}),
+                             ("ajustes", {})):
             self.d.setdefault(clave, vacio)
 
     def guardar(self):
@@ -394,6 +404,7 @@ class Tests:
 
     def _preparar(self):
         clon(REPO)
+        git(REPO, "checkout", "-q", "--", "backend")   # por si un corte dejó un mutante puesto
         git(REPO, "fetch", "-q", "origin", "main")
         ramas = git(REPO, "branch", "--list", "taller/tests")
         if not ramas:
@@ -531,6 +542,238 @@ class Mejora:
         self.e.guardar()
 
 
+# ── 5. Mutantes ───────────────────────────────────────────────────────────────
+CAZAR = (
+    ESCRIBIR_TESTS + " Los tests que ya hay NO notan los cambios que te listo: escribe tests que "
+    "pasen con el código tal como está y FALLEN si se hace cualquiera de esos cambios. Fíjate en "
+    "los valores justo en el borde y comprueba resultados exactos.")
+MUTANTES_MAX = int(os.environ.get("TALLER_MUTANTES_MAX", "16"))
+# caja se calienta: un respiro entre mutantes.
+MUTANTES_PAUSA = float(os.environ.get("TALLER_MUTANTES_PAUSA", "1"))
+
+
+class Mutantes:
+    nombre = "mutantes"
+
+    def __init__(self, estado: Estado, tests: Tests):
+        self.e, self.tests = estado, tests
+        self.candidatas, self.cargadas = [], 0.0
+
+    def hay_trabajo(self) -> bool:
+        if not REPO_URL:
+            return False
+        if time.time() - self.cargadas > 6 * 3600:
+            self.tests._preparar()
+            self.candidatas = []
+            for fichero in sorted((REPO / "backend").glob("*.py")):
+                codigo = fichero.read_text(encoding="utf-8-sig", errors="replace")
+                self.candidatas += objetivos.candidatas(codigo, fichero.stem, set())
+            self.cargadas = time.time()
+        return objetivos.siguiente(self.candidatas, set(self.e.d["mutadas"])) is not None
+
+    @staticmethod
+    def _pasan(ficheros: list[str]) -> bool:
+        try:
+            r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", *ficheros],
+                               cwd=REPO, capture_output=True, text=True, timeout=90, stdin=subprocess.DEVNULL,
+                               env={**ENTORNO_LIMPIO, "PYTHONDONTWRITEBYTECODE": "1"})
+        except subprocess.TimeoutExpired:
+            return False        # un bucle sin fin también se nota
+        return r.returncode == 0
+
+    def _vivos(self, c: dict, lista: list[dict], ficheros: list[str]) -> list[dict]:
+        """Los mutantes que esos tests no notan. El módulo vuelve a como estaba pase lo que pase."""
+        if not ficheros:
+            return list(lista)
+        ruta = REPO / "backend" / f"{c['modulo']}.py"
+        original = ruta.read_bytes()
+        texto = original.decode("utf-8-sig").replace("\r\n", "\n")
+        vivos = []
+        try:
+            for m in lista:
+                ruta.write_text(mutantes.sustituir(texto, c["nombre"], m["codigo"]), encoding="utf-8")
+                if self._pasan(ficheros):
+                    vivos.append(m)
+                time.sleep(MUTANTES_PAUSA)
+        finally:
+            ruta.write_bytes(original)
+        return vivos
+
+    def una(self):
+        c = objetivos.siguiente(self.candidatas, set(self.e.d["mutadas"]))
+        clave = f"{c['modulo']}:{c['nombre']}"
+        lista = mutantes.generar(c["fuente"], MUTANTES_MAX)
+        patron = re.compile(rf"\b{re.escape(c['nombre'])}\b")
+        ficheros = [str(p.relative_to(REPO)) for p in sorted((REPO / "tests" / "backend").glob("test_*.py"))
+                    if patron.search(p.read_text(encoding="utf-8", errors="replace"))][:8]
+        resultado = {"mutantes": len(lista), "vivos": 0, "cazados": 0, "cribado": False}
+        if lista and (not ficheros or self._pasan(ficheros)):
+            # La criba: un test suyo que no nota ningún cambio no prueba nada.
+            propio = objetivos.nombre_fichero_test(c)
+            if (REPO / propio).exists() and len(self._vivos(c, lista, [propio])) == len(lista):
+                git(REPO, "rm", "-q", propio)
+                git(REPO, "commit", "-q", "-m", f"taller: fuera los tests de {clave}, no cazaban nada")
+                ficheros = [f for f in ficheros if Path(f).name != Path(propio).name]
+                resultado["cribado"] = True
+                self.e.contar("tests_cribados")
+            vivos = self._vivos(c, lista, ficheros)
+            resultado["vivos"] = len(vivos)
+            if vivos:
+                resultado["cazados"] = self._escribir(c, vivos)
+        self.e.d["mutadas"][clave] = resultado
+        self.e.guardar()
+        log.info("mutantes %s: %s", clave, resultado)
+
+    def _escribir(self, c: dict, vivos: list[dict]) -> int:
+        destino = REPO / "tests" / "backend" / f"test_taller_mut_{c['nombre'].lstrip('_')}.py"
+        if destino.exists():
+            return 0
+        relativo = str(destino.relative_to(REPO))
+        mensajes = [{"role": "system", "content": CAZAR},
+                    {"role": "user", "content": f"Módulo `{c['modulo']}`, función:\n\n```python\n{c['fuente']}\n```\n\n"
+                                                f"Cambios que hoy nadie nota:\n{mutantes.describir(vivos)}"}]
+        tokens, cazados, bien = 0, 0, False
+        try:
+            for _ in range(3):
+                texto, m = qwen.pedir(mensajes, max_tokens=4000, temperatura=0.2)
+                tokens += m["leidos"] + m["escritos"]
+                destino.write_text(_bloque_python(texto), encoding="utf-8")
+                if not self._pasan([relativo]):
+                    queja = "Falla con el código SIN cambios. Ajusta el test a lo que el código hace."
+                else:
+                    cazados = len(vivos) - len(self._vivos(c, vivos, [relativo]))
+                    if cazados:
+                        bien = True
+                        break
+                    queja = "Pasa, pero tampoco nota ninguno de esos cambios. Prueba los bordes."
+                mensajes += [{"role": "assistant", "content": texto},
+                             {"role": "user", "content": queja + " Devuelve el fichero entero."}]
+        finally:
+            if not bien:
+                destino.unlink(missing_ok=True)
+        if bien:
+            git(REPO, "add", relativo)
+            git(REPO, "commit", "-q", "-m", f"taller: {c['modulo']}.{c['nombre']}, {cazados} mutantes cazados")
+            self.e.contar("mutantes_cazados", cazados, tokens=tokens)
+        else:
+            self.e.contar("mutantes_sin_cazar", tokens=tokens)
+        return cazados
+
+
+# ── 6. Instrucciones ──────────────────────────────────────────────────────────
+LOTE = int(os.environ.get("TALLER_LOTE", "4"))
+
+
+class Instrucciones:
+    nombre = "instrucciones"
+
+    def __init__(self, estado: Estado):
+        self.e = estado
+        self.agotado_hasta = 0.0
+
+    def hay_trabajo(self) -> bool:
+        return bool(REPO_URL) and time.time() > self.agotado_hasta
+
+    def _correr(self, descripciones: dict, *opciones: str) -> None:
+        carpeta = DATOS / "mejoras"
+        carpeta.mkdir(parents=True, exist_ok=True)
+        ajustes = carpeta / "ajustes_en_prueba.json"
+        ajustes.write_text(json.dumps({"descripciones": descripciones}, ensure_ascii=False), encoding="utf-8")
+        entorno = {**os.environ, "JACOBO_AJUSTES": str(ajustes), "JACOBO_RANURA_FONDO": str(qwen.RANURA),
+                   "PYTHONDONTWRITEBYTECODE": "1"}
+        qwen.esperar_turno()
+        subprocess.run([sys.executable, "evals/correr.py", "--motor", "jacobo", "--temperatura", "0", *opciones],
+                       cwd=CODIGO, env=entorno, capture_output=True, text=True, timeout=4 * 3600,
+                       stdin=subprocess.DEVNULL)
+
+    def _examen(self, descripciones: dict, ids: list[str] | None = None) -> dict:
+        salida = DATOS / "mejoras" / "instrucciones.json"
+        salida.unlink(missing_ok=True)
+        self._correr(descripciones, "--salida", str(salida), *(["--ids", ",".join(ids)] if ids else []))
+        if not salida.exists():
+            raise RuntimeError("el examen no dejó resultado")
+        informe = json.loads(salida.read_text(encoding="utf-8"))
+        detalle = next(iter(informe["modelos"].values()))["detalle"]
+        medidos = {r["id"]: {"acierto": r["acierto"], "pedidas": r["pedidas"]}
+                   for r in detalle if not r.get("error")}
+        # A medias no se compara: faltarían aciertos que no son fallos.
+        if len(medidos) < len(detalle):
+            raise qwen.Apagado("examen con casos sin medir")
+        return medidos
+
+    def una(self):
+        clon(CODIGO)
+        git(CODIGO, "pull", "-q", "--ff-only")
+        a = self.e.d["ajustes"]
+        for clave, vacio in (("aceptadas", {}), ("validadas", {}), ("base", {}), ("base_validada", {}),
+                             ("probados", {}), ("lote", 0)):
+            a.setdefault(clave, vacio)
+        casos = json.loads((CODIGO / "evals" / "casos.json").read_text(encoding="utf-8"))["casos"]
+        if not a["base_validada"]:
+            a["base_validada"] = self._examen(a["validadas"])
+            a["base"] = dict(a["base_validada"])
+            self.e.contar("examenes")
+            return self.e.guardar()
+        objetivo = instrucciones.fallo_a_atacar(casos, a["base"], a["probados"])
+        if a["lote"] >= LOTE or (a["lote"] and not objetivo):
+            return self._validar(a)
+        if not objetivo:
+            log.info("instrucciones: no quedan fallos que atacar; lo miro en 6 h")
+            self.agotado_hasta = time.time() + 6 * 3600
+            return
+        self._probar(a, casos, *objetivo)
+
+    def _probar(self, a: dict, casos: list[dict], caso: dict, herramienta: str):
+        volcado = DATOS / "mejoras" / "descripciones.json"
+        volcado.unlink(missing_ok=True)
+        self._correr(a["aceptadas"], "--descripciones", str(volcado))
+        actuales = json.loads(volcado.read_text(encoding="utf-8"))
+        clave = f"{caso['id']}:{herramienta}"
+        a["probados"][clave] = a["probados"].get(clave, 0) + 1
+        if herramienta not in actuales:
+            return self.e.guardar()
+        otras = [h for h in a["base"][caso["id"]].get("pedidas", []) if h in actuales and h != herramienta]
+        pregunta = (f"Petición en la que falló: «{caso['peticion']}»\n\n"
+                    f"Herramienta correcta `{herramienta}`:\n{actuales[herramienta]}\n\n"
+                    + (f"Eligió `{otras[0]}`:\n{actuales[otras[0]]}" if otras else "No eligió ninguna."))
+        texto, m = qwen.pedir([{"role": "system", "content": instrucciones.PROPONER},
+                               {"role": "user", "content": pregunta}], max_tokens=400,
+                              temperatura=0.4 + 0.3 * (a["probados"][clave] - 1))
+        nueva = " ".join(texto.split()).strip("«»\"")
+        self.e.contar("cambios_probados", tokens=m["leidos"] + m["escritos"])
+        if not 30 <= len(nueva) <= 700 or instrucciones.copia_el_examen(nueva, [c["peticion"] for c in casos]):
+            log.info("instrucciones %s: propuesta descartada (copia el examen o mal tamaño)", herramienta)
+            return self.e.guardar()
+        prueba = {**a["aceptadas"], herramienta: nueva}
+        medidos = self._examen(prueba, instrucciones.afectados(casos, herramienta, a["base"]))
+        ganados, perdidos = instrucciones.balance(a["base"], medidos)
+        if ganados > perdidos:
+            a["aceptadas"] = prueba
+            a["base"].update(medidos)
+            a["lote"] += 1
+        log.info("instrucciones %s: +%d -%d", herramienta, ganados, perdidos)
+        self.e.guardar()
+
+    def _validar(self, a: dict):
+        """El examen entero, con las preguntas reservadas: o el lote vale, o se tira."""
+        nuevo = self._examen(a["aceptadas"])
+        self.e.contar("examenes")
+        antes, ahora = instrucciones.aciertos(a["base_validada"]), instrucciones.aciertos(nuevo)
+        if instrucciones.vale_el_lote(a["base_validada"], nuevo):
+            a["validadas"], a["base_validada"], a["base"] = dict(a["aceptadas"]), nuevo, dict(nuevo)
+            propuesta = DATOS / "mejoras" / "jacobo_ajustes.json"
+            propuesta.write_text(json.dumps({"descripciones": a["validadas"]}, ensure_ascii=False, indent=1),
+                                 encoding="utf-8")
+            telegram(f"Taller de Qwen: reescribiendo {len(a['validadas'])} descripciones, Jacobo pasa de "
+                     f"{antes} a {ahora} aciertos de {len(nuevo)} en el examen. Propuesta en caja, en "
+                     f"taller-datos/mejoras/jacobo_ajustes.json: pídele a Claude que la revise.")
+        else:
+            a["aceptadas"], a["base"] = dict(a["validadas"]), dict(a["base_validada"])
+        a["lote"] = 0
+        log.info("instrucciones: lote validado, %d → %d aciertos", antes, ahora)
+        self.e.guardar()
+
+
 # ── El bucle ──────────────────────────────────────────────────────────────────
 def resumen_del_dia(estado: Estado) -> None:
     hoy = datetime.now().strftime("%Y-%m-%d")
@@ -546,16 +789,44 @@ def resumen_del_dia(estado: Estado) -> None:
              f"• {d.get('tests', 0)} funciones con tests nuevos ({d.get('tests_fallidos', 0)} sin éxito)\n"
              f"• {d.get('examenes', 0)} exámenes de núcleos"
              + (f" (el mejor: {mejor[1]['porcentaje']:.1f} %)" if mejor[0] else "") + "\n"
+             f"• {d.get('mutantes_cazados', 0)} mutantes cazados, {d.get('tests_cribados', 0)} tests inútiles fuera\n"
+             f"• {d.get('cambios_probados', 0)} descripciones reescritas y medidas\n"
              f"• ~{d.get('tokens', 0) // 1000}k tokens")
     estado.d["resumen_enviado"] = hoy
     estado.guardar()
 
 
+# Cuántas unidades de lo preferente se hacen antes de dejar pasar una de las que se turnan.
+CADA = 6
+
+
+def elegir(preferentes: list, turnos: list, seguidas: int, siguiente: int):
+    """(trabajo, seguidas, siguiente). Lo preferente va delante; los de turno se reparten
+    para que ninguno, que no se acaban nunca, deje sin sitio a los otros."""
+    def de_turno():
+        for i in range(len(turnos)):
+            t = turnos[(siguiente + i) % len(turnos)]
+            if t.hay_trabajo():
+                return t, 0, (siguiente + i + 1) % len(turnos)
+        return None
+
+    if seguidas >= CADA:
+        elegido = de_turno()
+        if elegido:
+            return elegido
+    for t in preferentes:
+        if t.hay_trabajo():
+            return t, seguidas + 1, siguiente
+    return de_turno() or (None, seguidas, siguiente)
+
+
 def main() -> int:
     DATOS.mkdir(parents=True, exist_ok=True)
     estado = Estado(DATOS / "estado.json")
-    trabajos = [Commits(estado), Documentos(estado), Tests(estado), Mejora(estado)]
-    seguidos_sin_mejora = 0
+    tests = Tests(estado)
+    preferentes = [Commits(estado), Documentos(estado), tests]
+    turnos = [Mutantes(estado, tests), Instrucciones(estado), Mejora(estado)]
+    seguidas, siguiente = 0, 0
     log.info("taller en marcha: repos=%s, backend=%s", REPOS, bool(BACKEND))
     while True:
         try:
@@ -563,18 +834,10 @@ def main() -> int:
             if BACKEND and TALLER_TOKEN:
                 subir_hallazgos(estado)
             qwen.ranuras()                       # ¿jacobo despierto?
-            hecho = False
-            for t in trabajos:
-                # La mejora (un examen, ~35 min) va tras 6 unidades de lo demás, o si no hay otra cosa.
-                if t.nombre == "mejora" and seguidos_sin_mejora < 6 and any(
-                        o.nombre != "mejora" and o.hay_trabajo() for o in trabajos):
-                    continue
-                if t.hay_trabajo():
-                    t.una()
-                    seguidos_sin_mejora = 0 if t.nombre == "mejora" else seguidos_sin_mejora + 1
-                    hecho = True
-                    break
-            if not hecho:
+            trabajo, seguidas, siguiente = elegir(preferentes, turnos, seguidas, siguiente)
+            if trabajo:
+                trabajo.una()
+            else:
                 time.sleep(60)
         except qwen.Apagado as e:
             log.info("jacobo no contesta (%s): duermo 5 min", str(e)[:80])
