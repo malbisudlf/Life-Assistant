@@ -101,8 +101,13 @@ const IMPERATIVO_SI = new RegExp('^(?:llam|borr|quit|abr|cierr|enciend|apag|pon|
   '|reserv|program|guard|pid|lanz|met|anad|agreg|compr|descarg|hazl?)' + PRONOMBRE);
 const IMPERATIVO_NO = new RegExp('^(?:cancel|anul|olvid|dej|par|qued)' + PRONOMBRE);
 
-function esSi(p) { return PALABRAS_SI.has(p) || IMPERATIVO_SI.test(p); }
+// Parche 56 (2026-12-09): «¡Que lo mandes!» también es un sí: el subjuntivo de los mismos
+// verbos, que es como se insiste en español.
+const SUBJUNTIVO_SI = /^(?:mand|envi|llam|hag|pong|cre|apunt|reserv|borr|abr|enciend|apagu|guard|pid|lanc)(?:e|es|a|as)$/;
+function esSi(p) { return PALABRAS_SI.has(p) || IMPERATIVO_SI.test(p) || SUBJUNTIVO_SI.test(p); }
 function esNo(p) { return PALABRAS_NO.has(p) || IMPERATIVO_NO.test(p); }
+
+const HOMOFONOS_SI = new Set(['see', 'ci', 'c', 'sei', 'sy', 'sii', 'siii']);
 
 // Lo que se espera un sí o un no. Los 8 s de seguir hablando en el modo coche se acababan
 // con la respuesta a medias y se dormía sin oírla (2026-11-05).
@@ -127,7 +132,9 @@ function normalizar(texto) {
 function siONo(texto, contexto) {
   const t = normalizar(texto);
   if (NO.has(t)) return 'no';
-  if (SI.has(t)) return 'si';
+  // Parche 56: un «sí» corto con ruido, mal oído, si es TODO lo que se ha dicho (aquí solo
+  // se llega con la pregunta en el aire). «Steve» o «T» no se adivinan: segunda escucha.
+  if (SI.has(t) || HOMOFONOS_SI.has(t)) return 'si';
   const palabras = t ? t.split(' ') : [];
   if (!palabras.length || palabras.length > 12) return null;
   const dePregunta = new Set(normalizar(contexto).split(' ').filter(Boolean));
@@ -222,6 +229,31 @@ async function preguntarSiLoPide(respuesta, c) {
            interrumpio: interrumpio };
 }
 
+// Parche 56: lo que se espera a la segunda escucha (whisper-1 en OpenAI). Lo normal es ~1 s.
+const REOIR_MS = 4000;
+
+/**
+ * Parche 56: la segunda escucha. El 2026-12-09, en el gimnasio, el oído rápido entendió «T»,
+ * «See.», «Steve.» y «Sh» donde whisper-1 (la sombra del parche 34, en el registro) había
+ * entendido «Sí.» las cuatro veces: el sí estaba oído y no se usaba. Ahora, si lo primero
+ * no es un sí ni un no claro, se le pregunta a whisper-1 por el MISMO audio, y vale su
+ * respuesta si es clara. Solo con una pregunta en el aire: el resto de turnos no se paga.
+ */
+async function segundaEscucha(c, log) {
+  if (typeof c.reoir !== 'function') return '';
+  try {
+    const otro = await Promise.race([
+      Promise.resolve().then(c.reoir),
+      new Promise(function (r) { setTimeout(function () { r(''); }, REOIR_MS); })
+    ]);
+    if (otro) log('CONFIRMAR: segunda escucha: «' + String(otro).trim() + '»');
+    return String(otro || '');
+  } catch (e) {
+    log('CONFIRMAR: la segunda escucha falló (' + e.message + ')');
+    return '';
+  }
+}
+
 /**
  * Lo que has dicho después de la pregunta. Devuelve { resuelta, interrumpio, aviso }:
  * con un sí o un no, `resuelta` (ya está dicho y hecho, no hace falta Claude para este
@@ -230,7 +262,14 @@ async function preguntarSiLoPide(respuesta, c) {
 async function resolverConfirmacion(pendiente, transcript, c) {
   const log = c.log || function () {};
   const contexto = (pendiente.pregunta || '') + ' ' + (pendiente.frase || '');
-  const respuesta = siONo(transcript, contexto);
+  let respuesta = siONo(transcript, contexto);
+  if (!respuesta) {
+    const otro = await segundaEscucha(c, log);
+    if (otro) {
+      respuesta = siONo(otro, contexto);
+      if (!respuesta && pareceSi(otro, contexto)) transcript = otro;
+    }
+  }
   if (!respuesta && !pendiente.repetida && pareceSi(transcript, contexto)) {
     log('CONFIRMAR: ' + pendiente.id + ' suena a sí pero no está claro, lo pregunto otra vez');
     const cortada = await decir(c, 'Perdone, señor, ¿sí o no?');
@@ -240,8 +279,13 @@ async function resolverConfirmacion(pendiente, transcript, c) {
   }
   if (!respuesta) {
     log('CONFIRMAR: ' + pendiente.id + ' sin un sí o un no claro, sigue pendiente');
+    // Parche 56: la pregunta sigue en el aire UN turno más (`gracia`). El 2026-12-09
+    // «Mándalo, sí» llegó justo después de que Claude dijera «no le he entendido» sin
+    // volver a poner la marca, y fue a Claude como una frase cualquiera. En ese turno de
+    // gracia el aviso a Claude no se repite.
     return { resuelta: false, interrumpio: false,
-             aviso: '[Le has preguntado de viva voz si hacías «' + pendiente.frase + '» y no ha ' +
+             pendiente: pendiente.gracia ? null : Object.assign({}, pendiente, { gracia: true }),
+             aviso: pendiente.gracia ? '' : '[Le has preguntado de viva voz si hacías «' + pendiente.frase + '» y no ha ' +
                     'contestado sí o no: sigue pendiente en el móvil, no lo des por hecho. Un sí hablado ' +
                     'sí vale: si quiere hacerlo, pon otra vez la línea ✅ CONFIRMAR: ' + pendiente.id +
                     ' y la llamada se lo volverá a preguntar. No le mandes al botón.] ' };

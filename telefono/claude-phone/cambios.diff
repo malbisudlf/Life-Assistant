@@ -913,7 +913,7 @@ index 23326b5..be96efc 100644
    isAvailable
  };
 diff --git a/voice-app/lib/conversation-loop.js b/voice-app/lib/conversation-loop.js
-index ec1c60c..43f7003 100644
+index ec1c60c..75f7fa4 100644
 --- a/voice-app/lib/conversation-loop.js
 +++ b/voice-app/lib/conversation-loop.js
 @@ -13,29 +13,38 @@
@@ -931,7 +931,7 @@ index ec1c60c..43f7003 100644
 +// Parche 50: la música de Spotify debajo de la llamada mientras Jarvis duerme.
 +const { MusicaPasiva } = require('./musica');
 +// Parche 26: se transcribe durante el silencio que cierra la frase.
-+const { armarAnticipo, transcribirFrase } = require('./anticipo');
++const { armarAnticipo, transcribirFrase, OPCIONES: OPCIONES_AUDIO } = require('./anticipo');
 +// Parche 38: el cronómetro de cada turno (de que dejas de hablar a oír a Jarvis).
 +const cronometro = require('./cronometro');
 +// Parche 47: «Jarvis, apunta eso» lo cumple la llamada con lo que acaba de oír.
@@ -1099,7 +1099,7 @@ index ec1c60c..43f7003 100644
  
      while (turnCount < maxTurns && callActive) {
        turnCount++;
-@@ -256,82 +304,232 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+@@ -256,82 +304,239 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
          break;
        }
  
@@ -1123,6 +1123,8 @@ index ec1c60c..43f7003 100644
 +      // Parche 22: dormido, el turno no empieza hasta que alguien le nombra.
 +      let transcript = null;
 +      let llamado = false;
++      // Parche 56: el audio de la frase, por si un «sí» dudoso necesita una segunda escucha.
++      let audioDeLaFrase = null;
 +      let fueInterrupcion = false;
 +      const crono = cronometro.turno(callUuid, 'saliente');
 +      const logCrono = (m) => logger.info(m, { callUuid });
@@ -1263,6 +1265,7 @@ index ec1c60c..43f7003 100644
 +
 +        // Parche 26: la transcripción (o lo que le falte al anticipo) corre mientras pita.
 +        const transcribiendo = transcribirFrase(whisperClient, utterance, (m) => logger.info(m, { callUuid }));
++        audioDeLaFrase = utterance.audio;
 +        transcribiendo.catch(() => {});
 +
 +        // ============================================
@@ -1340,7 +1343,9 @@ index ec1c60c..43f7003 100644
 +        pendienteConfirmar = null;
 +        const rc = await resolverConfirmacion(pendiente, transcript, {
 +          endpoint, session, ttsService, voiceId,
-+          log: (m) => logger.info(m, { callUuid })
++          log: (m) => logger.info(m, { callUuid }),
++          reoir: audioDeLaFrase && typeof whisperClient.reoir === 'function'
++            ? function () { return whisperClient.reoir(audioDeLaFrase, OPCIONES_AUDIO); } : null
 +        });
 +        if (rc.resuelta) {
 +          pendienteConfirmar = rc.pendiente || null;
@@ -1349,6 +1354,8 @@ index ec1c60c..43f7003 100644
 +          continue;
 +        }
 +        avisoLectura = rc.aviso + avisoLectura;
++        // Parche 56: sigue en el aire un turno más (`gracia`), por si el sí llega ahora.
++        pendienteConfirmar = rc.pendiente || null;
 +      }
 +
 +      // Parche 24: «sigue», «siguiente», «ve a la de economía»… los cumple la llamada.
@@ -1389,7 +1396,7 @@ index ec1c60c..43f7003 100644
        // ============================================
        // THINKING FEEDBACK
        // ============================================
-@@ -339,36 +537,25 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+@@ -339,36 +544,25 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
        // Check if call still active before thinking feedback
        if (!callActive) break;
  
@@ -1444,7 +1451,7 @@ index ec1c60c..43f7003 100644
  
        // Check if call ended during Claude processing
        if (!callActive) {
-@@ -376,14 +563,50 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+@@ -376,14 +570,51 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
          break;
        }
  
@@ -1482,7 +1489,8 @@ index ec1c60c..43f7003 100644
 +          log: (m) => logger.info(m, { callUuid }),
 +          sigueActiva: () => callActive
 +        });
-+        pendienteConfirmar = pc.pendiente;
++        // Parche 56: sin marca nueva, la pregunta de antes sigue en su turno de gracia.
++        pendienteConfirmar = pc.pendiente || pendienteConfirmar;
 +        interrumpio = pc.interrumpio;
 +      }
 +      // Parche 53: «📞 A TRES: Erik» → marca y, si descuelga, los mete en conferencia.
@@ -1496,7 +1504,7 @@ index ec1c60c..43f7003 100644
  
        logger.info('Turn complete', { callUuid, turn: turnCount });
      }
-@@ -391,15 +614,17 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+@@ -391,15 +622,17 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
      // Max turns reached
      if (turnCount >= maxTurns && callActive) {
        const maxUrl = await ttsService.generateSpeech(
@@ -1516,7 +1524,7 @@ index ec1c60c..43f7003 100644
      logger.error('Conversation loop error', {
        callUuid,
        error: error.message,
-@@ -409,7 +634,7 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+@@ -409,7 +642,7 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
      try {
        if (session) session.setCaptureEnabled(false);
        if (callActive) {
@@ -1525,7 +1533,7 @@ index ec1c60c..43f7003 100644
          await endpoint.play(errUrl);
        }
      } catch (e) {
-@@ -418,6 +643,11 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+@@ -418,6 +651,11 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
    } finally {
      logger.info('Conversation loop cleanup', { callUuid });
  
@@ -1537,7 +1545,7 @@ index ec1c60c..43f7003 100644
      // Remove dialog listener
      dialog.off('destroy', onDialogDestroy);
  
-@@ -447,6 +677,7 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+@@ -447,6 +685,7 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
        }
      }
    }
@@ -2407,7 +2415,7 @@ index 7447c27..f568659 100644
  
      // Include conversation stats for conversation mode
 diff --git a/voice-app/lib/sip-handler.js b/voice-app/lib/sip-handler.js
-index 3fd7e7b..a271e7c 100644
+index 3fd7e7b..349decd 100644
 --- a/voice-app/lib/sip-handler.js
 +++ b/voice-app/lib/sip-handler.js
 @@ -4,32 +4,41 @@
@@ -2425,7 +2433,7 @@ index 3fd7e7b..a271e7c 100644
 +// Parche 50: la música de Spotify debajo de la llamada mientras Jarvis duerme.
 +const { MusicaPasiva } = require('./musica');
 +// Parche 26: se transcribe durante el silencio que cierra la frase.
-+const { armarAnticipo, transcribirFrase } = require('./anticipo');
++const { armarAnticipo, transcribirFrase, OPCIONES: OPCIONES_AUDIO } = require('./anticipo');
 +// Parche 38: el cronómetro de cada turno (de que dejas de hablar a oír a Jarvis).
 +const cronometro = require('./cronometro');
 +// Parche 47: «Jarvis, apunta eso» lo cumple la llamada con lo que acaba de oír.
@@ -2512,7 +2520,7 @@ index 3fd7e7b..a271e7c 100644
      // Play device-specific greeting with device voice
      const greetingUrl = await ttsService.generateSpeech(greeting, voiceId);
      await endpoint.play(greetingUrl);
-@@ -146,105 +166,282 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
+@@ -146,105 +166,290 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
      // Main conversation loop
      let turnCount = 0;
      const MAX_TURNS = 20;
@@ -2569,6 +2577,8 @@ index 3fd7e7b..a271e7c 100644
 +      // Parche 22: dormido, el turno no empieza hasta que alguien le nombra.
 +      let transcript = null;
 +      let llamado = false;
++      // Parche 56: el audio de la frase, por si un «sí» dudoso necesita una segunda escucha.
++      let audioDeLaFrase = null;
 +      let fueInterrupcion = false;
 +      const crono = cronometro.turno(callUuid, 'entrante');
 +      if (pasiva.dormida()) {
@@ -2648,6 +2658,7 @@ index 3fd7e7b..a271e7c 100644
 +
 +        // Parche 26: la transcripción (o lo que le falte al anticipo) corre mientras pita.
 +        const transcribiendo = transcribirFrase(whisperClient, utterance, logTurno);
++        audioDeLaFrase = utterance.audio;
 +        transcribiendo.catch(function () {});
 +
 +        // GOT-IT BEEP
@@ -2724,7 +2735,9 @@ index 3fd7e7b..a271e7c 100644
 +        pendienteConfirmar = null;
 +        const rc = await resolverConfirmacion(pendiente, transcript, {
 +          endpoint: endpoint, session: session, ttsService: ttsService, voiceId: voiceId,
-+          log: logTurno
++          log: logTurno,
++          reoir: audioDeLaFrase && typeof whisperClient.reoir === 'function'
++            ? function () { return whisperClient.reoir(audioDeLaFrase, OPCIONES_AUDIO); } : null
 +        });
 +        if (rc.resuelta) {
 +          pendienteConfirmar = rc.pendiente || null;
@@ -2733,6 +2746,8 @@ index 3fd7e7b..a271e7c 100644
 +          continue;
 +        }
 +        avisoLectura = rc.aviso + avisoLectura;
++        // Parche 56: sigue en el aire un turno más (`gracia`), por si el sí llega ahora.
++        pendienteConfirmar = rc.pendiente || null;
 +      }
  
 -      // Hold music in background
@@ -2837,7 +2852,8 @@ index 3fd7e7b..a271e7c 100644
 +          endpoint: endpoint, session: session, ttsService: ttsService, voiceId: voiceId,
 +          log: logTurno
 +        });
-+        pendienteConfirmar = pc.pendiente;
++        // Parche 56: sin marca nueva, la pregunta de antes sigue en su turno de gracia.
++        pendienteConfirmar = pc.pendiente || pendienteConfirmar;
 +        interrumpio = pc.interrumpio;
 +      }
 +      // Parche 53: «📞 A TRES: Erik» → marca y, si descuelga, los mete en conferencia.
@@ -2858,7 +2874,7 @@ index 3fd7e7b..a271e7c 100644
        await endpoint.play(maxUrl);
      }
  
-@@ -252,12 +449,17 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
+@@ -252,12 +457,17 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
      console.error('[' + new Date().toISOString() + '] CONVERSATION Error:', error.message);
      try {
        if (session) session.setCaptureEnabled(false);
@@ -3497,7 +3513,7 @@ index 234b7b5..9aa64a3 100644
 +  vozPedida
  };
 diff --git a/voice-app/lib/whisper-client.js b/voice-app/lib/whisper-client.js
-index fae405d..a066431 100644
+index fae405d..a9673a7 100644
 --- a/voice-app/lib/whisper-client.js
 +++ b/voice-app/lib/whisper-client.js
 @@ -1,6 +1,12 @@
@@ -3730,7 +3746,7 @@ index fae405d..a066431 100644
    }
  
    // Convert PCM to WAV if needed
-@@ -71,42 +248,71 @@ async function transcribe(audioBuffer, options = {}) {
+@@ -71,42 +248,80 @@ async function transcribe(audioBuffer, options = {}) {
      wavBuffer = audioBuffer;
    }
  
@@ -3816,11 +3832,20 @@ index fae405d..a066431 100644
 +    .then(function (otro) {
 +      console.log("[STT-SOMBRA] usado: «" + String(texto || "").trim() + "» | " + OPENAI_RESERVA + ": «" + String(otro || "").trim() + "»");
 +    }, function () {});
++}
++
++// Parche 56: la segunda escucha de un «sí» dudoso: el mismo audio por whisper-1, y esta
++// vez la respuesta se usa (ver `segundaEscucha` en confirmacion.js).
++function reoir(audioBuffer, opciones) {
++  if (!process.env.OPENAI_API_KEY) return Promise.resolve("");
++  const o = opciones || {};
++  return pedirAOpenAI(pcmToWav(audioBuffer, o.sampleRate || 8000), o.language || "es", null, OPENAI_RESERVA);
  }
  
  module.exports = {
    transcribe,
 +  sombra,
++  reoir,
    pcmToWav,
 -  isAvailable
 +  isAvailable,

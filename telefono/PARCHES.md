@@ -2449,6 +2449,39 @@ docker logs voice-app 2>&1 | grep -i veloz              # ningún «falla»
 Vuelta atrás: `VELOZ=0` en el `.env` y recrear, o la imagen `antes-p55`. Después,
 `exportar.sh` de la foto.
 
+## El parche 56: el sí con ruido (2026-12-09)
+
+La llamada del 2026-12-09, en el gimnasio: mandar un WhatsApp costó **seis preguntas y dos
+minutos**. Tres cosas, las tres en el registro de esa llamada:
+
+1. **El sí estaba oído y no se usaba.** El oído rápido entendió «T», «See.», «Steve.» y «Sh»;
+   la sombra del parche 34 (whisper-1, solo para el registro) había entendido «Sí.» las
+   cuatro veces. Ahora, con una pregunta en el aire, si lo primero no es un sí ni un no
+   claro, se le pide a whisper-1 **el mismo audio** (`segundaEscucha` en
+   `confirmacion.js`, `reoir` en `whisper-client.js`, hasta 4 s) y vale su respuesta si
+   es clara. Solo en esos turnos: el resto no paga nada.
+2. **«¡Que lo mandes! ¡Hostia! ¡Sí, mándalo!» no era un sí**, porque «mandes» (subjuntivo)
+   no estaba en las listas. Entra el subjuntivo de los mismos verbos (`SUBJUNTIVO_SI`), y
+   «See.» como única palabra cuenta como sí (`HOMOFONOS_SI`). «Steve» o «T» no se adivinan:
+   para eso está la segunda escucha.
+3. **«Mándalo, sí» llegó tarde**: justo después de que Claude dijera «no le he entendido»
+   sin volver a poner la marca, así que ya no había pregunta en el aire y fue a Claude
+   como una frase cualquiera. Ahora la pregunta sigue **un turno más** (`gracia`), aunque
+   Claude conteste entre medias sin marca; en ese turno no se le repite el aviso.
+
+Tests: `test/parche56.test.js` (8); la batería entera, 294 en verde dentro de la imagen.
+
+**Cómo se aplicó** (en caja, sin llamadas en curso), igual que los anteriores:
+
+```bash
+docker tag claude-phone-voice-app:latest claude-phone-voice-app:antes-p56
+# copia de lib/confirmacion.js, whisper-client.js, sip-handler.js, conversation-loop.js
+cd ~/.claude-phone && docker compose up -d --build voice-app
+docker logs voice-app 2>&1 | grep "segunda escucha"     # en la próxima pregunta dudosa
+```
+
+Vuelta atrás: la imagen `antes-p56`.
+
 ## Avería del 2026-11-18: FreeSWITCH sin perfil SIP, y nadie se enteró
 
 De las 15:19 a las 16:13 (hora de Madrid) **todas las llamadas fallaron con 503**, las de Mikel
