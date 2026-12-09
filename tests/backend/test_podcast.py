@@ -28,8 +28,9 @@ def _wav(segundos=0.5, hz=22050):
 
 
 @pytest.fixture
-def podcast(monkeypatch, mock_requests):
+def podcast(monkeypatch, mock_requests, tmp_path):
     monkeypatch.setattr(main, "PODCAST", True)
+    monkeypatch.setattr(main, "PODCAST_FICHERO", str(tmp_path / "podcast.json"))
     monkeypatch.setattr(main, "VOZ_URL", "http://voz.test:8772")
     monkeypatch.setattr(main, "VOZ_TOKEN", "tok-voz")
     monkeypatch.setattr(main, "TELEGRAM_BOT_TOKEN", "123:bot")
@@ -229,3 +230,32 @@ def test_un_rechazo_de_telegram_no_se_repite(podcast, monkeypatch):
     intentos = []
     monkeypatch.setattr(main, "_telegram_api", lambda m, **kw: intentos.append(m) or (None, 400))
     assert not main._podcast_hacer(HOY) and intentos == ["sendAudio"]
+
+
+def test_lo_salido_sobrevive_a_un_reinicio(podcast, monkeypatch):
+    monkeypatch.setattr(main, "_podcast_hacer", lambda hoy: True)
+    monkeypatch.setattr(main.threading, "Thread",
+                        lambda target, args, **kw: type("H", (), {"start": lambda self: target(*args)})())
+    assert main._podcast_lanzar(HOY)
+    assert main._podcast_guardado() == HOY.isoformat()
+    monkeypatch.setitem(main._podcast_estado, "hecho", "")       # el reinicio
+    assert not main._podcast_lanzar(HOY)
+    assert main._podcast_lanzar(HOY, forzar=True)                 # pedido, sí
+
+
+def test_si_falla_se_borra_el_apunte(podcast, monkeypatch):
+    monkeypatch.setattr(main, "_podcast_hacer", lambda hoy: False)
+    monkeypatch.setattr(main.threading, "Thread",
+                        lambda target, args, **kw: type("H", (), {"start": lambda self: target(*args)})())
+    main._podcast_lanzar(HOY)
+    assert main._podcast_guardado() == ""
+    assert main._podcast_estado["hecho"] == ""
+
+
+def test_fichero_roto_o_ausente_no_tumba_nada(podcast, monkeypatch, tmp_path):
+    ruta = tmp_path / "podcast.json"
+    ruta.write_text("{roto", encoding="utf-8")
+    assert main._podcast_guardado() == ""
+    monkeypatch.setattr(main, "PODCAST_FICHERO", str(tmp_path / "no" / "existe.json"))
+    main._podcast_guardar(HOY.isoformat())                       # no lanza
+    assert main._podcast_guardado() == ""
