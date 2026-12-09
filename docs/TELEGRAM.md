@@ -245,6 +245,25 @@ turno destila igual que en el chat.
   contesta con lo hecho. Lo que no es un sí o un no claro («sí, pero solo las de octubre»)
   sigue al modelo como siempre. Ver «El sí listo» en `docs/JARVIS.md`.
 
+### Fotos y documentos (2026-12-09)
+
+- **Ve las fotos que le mandas.** Una foto (o una imagen mandada como documento) se baja
+  entera, la más grande de las que manda Telegram, con tope (`TELEGRAM_ADJUNTO_MAX_MB`), y
+  la describe la visión del chat de Jacobo (`_describir_imagen`, que transcribe el texto
+  que se lea). Lo descrito va pegado al mensaje como DATO, igual que el fotograma de la
+  cámara, con el pie de foto como pregunta («¿cuánto es?»); sin pie, «¿Qué ves en esta
+  imagen?». Queda en la ventana, así que «¿y qué pone abajo?» sigue teniéndola.
+- **Lee los documentos** que sabe leer OneDrive (PDF, Word, PowerPoint, Excel, texto), con
+  el mismo tope de texto. Lo que no sabe abrir, lo dice.
+- **Te manda archivos** con la herramienta `enviar_archivo`: «¿dónde está la foto de mi
+  DNI?» busca (`buscar_documentos`), dice la carpeta y manda el original con
+  `sendDocument` (una foto con `sendPhoto` llega recomprimida). Sirve un id de OneDrive o
+  de adjunto de correo (`aj:`). El destino es **siempre** `TELEGRAM_CHAT_ID`: no tiene
+  parámetro para otro, por eso no pregunta y vale aunque el turno haya leído texto de
+  otros. Lo que huele a claves (`_es_secreto`) no se manda; lo que pase de
+  `TELEGRAM_ARCHIVO_MAX_MB`, se queda en el enlace. Funciona desde cualquier boca (por
+  teléfono: «mándame el DNI por Telegram»).
+
 ### El formato
 
 `_md_a_telegram` es una función pura Markdown → el HTML que admite
@@ -261,7 +280,7 @@ trozo se reenvía en texto plano**: mejor feo que callado.
   proactivo sigue saliendo por `_apuntar_aviso` y su gobierno (presupuesto, silenciado,
   memoria) hacia el móvil o el correo. Si algún día Telegram fuera un canal más, se añade
   en `_notificar()` y lo heredan todos; no aquí.
-- Fotos, documentos, mensajes editados y grupos: no se atienden (los grupos, ni siquiera
+- Mensajes editados, pegatinas, vídeos y grupos: no se atienden (los grupos, ni siquiera
   se reconocen).
 
 ### Coste
