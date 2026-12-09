@@ -48528,6 +48528,10 @@ _SN_IMPERATIVO_SI = re.compile(
     r"^(?:llam|borr|quit|abr|cierr|enciend|apag|pon|mand|envi|cre|apunt|reserv|program|guard"
     r"|pid|lanz|met|anad|agreg|compr|descarg|hazl?)" + _SN_PRONOMBRE)
 _SN_IMPERATIVO_NO = re.compile(r"^(?:cancel|anul|olvid|dej|par|qued)" + _SN_PRONOMBRE)
+# «¡Que lo mandes!»: el subjuntivo de los mismos verbos, como se insiste en español (parche 56
+# del teléfono, 2026-12-09; las tres copias van a la vez).
+_SN_SUBJUNTIVO_SI = re.compile(
+    r"^(?:mand|envi|llam|hag|pong|cre|apunt|reserv|borr|abr|enciend|apagu|guard|pid|lanc)(?:e|es|a|as)$")
 
 
 def _sn_normalizar(texto: str) -> str:
@@ -48553,7 +48557,7 @@ def _respuesta_si_no(texto: str, contexto: str = "") -> Optional[bool]:
             return None
         if p in _SN_NO or _SN_IMPERATIVO_NO.match(p):
             no = True
-        elif p in _SN_SI or _SN_IMPERATIVO_SI.match(p):
+        elif p in _SN_SI or _SN_IMPERATIVO_SI.match(p) or _SN_SUBJUNTIVO_SI.match(p):
             si = True
         elif p in _SN_RELLENO or p in de_la_pregunta:
             continue

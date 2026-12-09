@@ -2606,6 +2606,8 @@ const SN_PRONOMBRE = "[ae]?(?:me|te|se)?(?:lo|la|los|las|le|les)$";
 const SN_IMPERATIVO_SI = new RegExp("^(?:llam|borr|quit|abr|cierr|enciend|apag|pon|mand|envi|cre|apunt"
   + "|reserv|program|guard|pid|lanz|met|anad|agreg|compr|descarg|hazl?)" + SN_PRONOMBRE);
 const SN_IMPERATIVO_NO = new RegExp("^(?:cancel|anul|olvid|dej|par|qued)" + SN_PRONOMBRE);
+// «¡Que lo mandes!»: el subjuntivo de los mismos verbos (parche 56 del teléfono, 2026-12-09).
+const SN_SUBJUNTIVO_SI = /^(?:mand|envi|llam|hag|pong|cre|apunt|reserv|borr|abr|enciend|apagu|guard|pid|lanc)(?:e|es|a|as)$/;
 
 function snNormalizar(texto) {
   let t = String(texto || "")
@@ -2629,7 +2631,7 @@ export function respuestaHablada(texto, contexto = "") {
   for (const p of palabras) {
     if (SN_MATIZA.has(p)) return null;
     if (SN_NO.has(p) || SN_IMPERATIVO_NO.test(p)) no = true;
-    else if (SN_SI.has(p) || SN_IMPERATIVO_SI.test(p)) si = true;
+    else if (SN_SI.has(p) || SN_IMPERATIVO_SI.test(p) || SN_SUBJUNTIVO_SI.test(p)) si = true;
     else if (!SN_RELLENO.has(p) && !dePropuesta.has(p)) return null;
   }
   if (si === no) return null;
