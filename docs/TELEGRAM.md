@@ -277,8 +277,8 @@ MP3** (`sendAudio`, con `lameenc`): se oye con la pantalla apagada y a 1,5×.
 - **Cuándo**: detrás del correo de datos (`enviar_brief_si_toca` avisa con
   `_podcast_brief_salio`), en cuanto la rutina ha mandado el briefing, o a los
   `PODCAST_ESPERA_MIN` sin él. A `PODCAST_HORA_TOPE` sale aunque no haya habido correo; a
-  partir de las 14:00, ya no. Una vez al día, apuntado en memoria (un reinicio después de
-  mandarlo puede repetirlo esa mañana). Si falla, lo reintenta el tick siguiente.
+  partir de las 14:00, ya no. Una vez al día, apuntado en `PODCAST_FICHERO` (junto a los
+  demás estados pequeños, en `/datos-wa`), así que un despliegue no lo repite. Si falla, lo reintenta el tick siguiente.
 - **Sin voz** (jacobo caído), el guion llega por escrito.
 - **A demanda**: la herramienta `podcast` («mándame el pódcast») lo hace ya, aunque hoy
   ya hubiera salido.
