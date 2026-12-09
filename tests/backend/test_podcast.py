@@ -209,3 +209,23 @@ class TestHacer:
         r = main._j_podcast()
         assert r["ok"] and lanzados and lanzados[0][1] is True
         assert "podcast" in main._JARVIS_HERRAMIENTAS
+
+
+def test_si_telegram_ni_contesta_lo_reintenta_una_vez(podcast, monkeypatch):
+    monkeypatch.setattr(main, "_podcast_datos", lambda hoy: {})
+    monkeypatch.setattr(main, "_podcast_guion", lambda d, hoy: "Buenos días, señor.")
+    intentos = []
+
+    def _api(metodo, **kw):
+        intentos.append(metodo)
+        return (None, 0) if len(intentos) == 1 else ({"message_id": 1}, 200)
+    monkeypatch.setattr(main, "_telegram_api", _api)
+    assert main._podcast_hacer(HOY) and intentos == ["sendAudio", "sendAudio"]
+
+
+def test_un_rechazo_de_telegram_no_se_repite(podcast, monkeypatch):
+    monkeypatch.setattr(main, "_podcast_datos", lambda hoy: {})
+    monkeypatch.setattr(main, "_podcast_guion", lambda d, hoy: "Buenos días, señor.")
+    intentos = []
+    monkeypatch.setattr(main, "_telegram_api", lambda m, **kw: intentos.append(m) or (None, 400))
+    assert not main._podcast_hacer(HOY) and intentos == ["sendAudio"]

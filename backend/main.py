@@ -27287,9 +27287,15 @@ def _podcast_hacer(hoy: date) -> bool:
     except Exception as e:   # noqa: BLE001 — sin voz, el guion por escrito
         logger.warning("Pódcast: la voz de jacobo falló (%s); va por escrito", _causa(e))
         return _telegram_mandar(f"**{titulo}** (hoy sin voz, señor)\n\n{guion}") is not None
-    hecho, _ = _telegram_api("sendAudio", datos={
-        "chat_id": TELEGRAM_CHAT_ID, "title": titulo, "performer": "Jarvis",
-        "duration": int(len(pcm) / 2 / hz)}, ficheros={"audio": (nombre, audio, mime)})
+    # Dos intentos si ni contesta: tras tres minutos de guion y voz, la conexión que el
+    # pool guarda con Telegram puede estar muerta, y un POST no se reintenta solo. Pasó
+    # el primer día (2026-12-09: ConnectionError, con la subida en sí funcionando).
+    for _ in range(2):
+        hecho, codigo = _telegram_api("sendAudio", datos={
+            "chat_id": TELEGRAM_CHAT_ID, "title": titulo, "performer": "Jarvis",
+            "duration": int(len(pcm) / 2 / hz)}, ficheros={"audio": (nombre, audio, mime)})
+        if hecho is not None or codigo:
+            break
     logger.info("Pódcast: %s (%d s de audio, %d KB, %.0f s en hacerlo)",
                 "mandado" if hecho is not None else "Telegram no lo aceptó",
                 len(pcm) // 2 // hz, len(audio) // 1024, time.time() - inicio)
