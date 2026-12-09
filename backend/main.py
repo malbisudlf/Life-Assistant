@@ -13677,7 +13677,9 @@ def ha_brief_tick(request: Request, token: str = ""):
                # Las misiones: respuestas recogidas, plazos y, como mucho, un paso (en su hilo).
                **_misiones_tick_seguro(),
                # La anticipación: aprender una vez al día y, si toca, proponer lo de siempre.
-               **_anticipa_tick_seguro()}
+               **_anticipa_tick_seguro(),
+               # Lunes y jueves: la llamada con lo fuera de lo común del calendario.
+               **_agenda_rara_seguro()}
     avisos  = {**_despachar_recordatorios(), **previos, **_informe_semanal_seguro(),
                # Y detrás del despacho: lo que el móvil no haya recogido a tiempo se
                # rescata por correo, para que cambiar de canal no pierda avisos.
@@ -26808,6 +26810,195 @@ def _llamada_cotidiana_segura(rid: str, regla: str, texto: str) -> bool:
     except Exception:
         logger.exception("Llamadas: fallo inesperado llamando por '%s'", regla)
         return False
+
+
+# ── LA AGENDA FUERA DE LO COMÚN, POR TELÉFONO ────────────────────────────────────────
+#
+# Pedido el 2026-12-09: «cada x días, que me llame Jarvis para contarme lo que tengo en el
+# calendario que sea fuera de lo común». Dos días fijos a la semana (lunes y jueves, desde
+# las 10:00): fijos y no «cada tres días», para que sepas cuándo va a sonar. Cada llamada
+# cubre hasta el final del día de la siguiente, así que entre las dos no queda hueco.
+#
+# Lo de siempre no se cuenta: las clases, el trabajo (un evento que se llama solo «NTT» o
+# «NTT Data») y el deporte propio (piscina, pádel, gimnasio, entrenos). Lo que no es
+# rutina aunque lo parezca: los entrenamientos que das a otra gente («Entrenamiento gente
+# (…)», que apunta el preparador) y un «Comida NTT», que ya no es el trabajo de siempre.
+#
+# Las reglas de siempre del teléfono:
+#   - **Si no hay nada, no suena.** Una llamada para decir «nada» enseña a no cogerla.
+#   - Por la puerta de siempre (`_llamar`: despierto, no en clase) y **solo por la
+#     centralita**. Nunca pasada `AVISOS_HORA_SILENCIO`.
+#   - **Una por día**: la reserva va en `avisos_llamadas` con un id determinista (el 409
+#     es «ya sonó»). Si no sonó, se devuelve y se reintenta, como mucho cada
+#     `AGENDA_RARA_REINTENTO_MIN`, hasta la hora de silencio. No gasta el tope de las
+#     cotidianas: es una cita fija, no un aviso.
+#   - Los títulos los puede escribir otro (una invitación): van delimitados en el
+#     contexto y pasan por `_titulo_de_evento`, porque quien descuelga tiene shell.
+AGENDA_RARA          = _flag("AGENDA_RARA", "1")
+AGENDA_RARA_DIAS     = tuple(sorted({int(d) for d in re.findall(
+    r"[0-6]", os.getenv("AGENDA_RARA_DIAS", "0,3"))})) or (0, 3)   # 0 = lunes
+AGENDA_RARA_HORA     = _hora_config(os.getenv("AGENDA_RARA_HORA", "10:00"), (10, 0))
+AGENDA_RARA_REINTENTO_MIN = int(os.getenv("AGENDA_RARA_REINTENTO_MIN", "30"))
+AGENDA_RARA_MAX      = 10     # citas que se leen como mucho: es una llamada, no un listado
+REGLA_AGENDA_RARA    = "agenda_rara"
+_agenda_rara_estado: dict = {"hecho": "", "intento": 0.0}
+
+# Sobre el título sin tildes y en minúsculas (`_sin_tildes`).
+_AGENDA_TRABAJO      = re.compile(r"ntt(?: data)?")
+_AGENDA_DEPORTE      = re.compile(
+    r"(?:partido de |clase de |sesion de )?(?:piscina|natacion|nadar|padel|gimnasio|gym|"
+    r"fuerza|pesas|entreno|entrenos|entrenamiento|entrenar)\b")
+# Entrenar a otros: «Entrenamiento gente (Ane)», «Entreno con clientes», «Entreno (Ane)».
+_AGENDA_DE_OTROS     = re.compile(r"\b(?:gente|cliente|clientes)\b|^entren\w*\b.*\(")
+
+
+def _agenda_rutinaria(ev: dict) -> bool:
+    """Si una cita es de las de siempre (clase, trabajo, deporte propio)."""
+    if ev.get("tipo") == "clase":
+        return True
+    plano = re.sub(r"\s+", " ", _sin_tildes(str(ev.get("title") or ""))).strip(" .,;:-")
+    if _AGENDA_DE_OTROS.search(plano):
+        return False
+    return bool(_AGENDA_TRABAJO.fullmatch(plano) or _AGENDA_DEPORTE.match(plano))
+
+
+def _agenda_rara_hasta(hoy: date) -> date:
+    """Hasta qué día cubre la llamada de hoy: el de la siguiente llamada, incluido."""
+    for n in range(1, 8):
+        dia = hoy + timedelta(days=n)
+        if dia.weekday() in AGENDA_RARA_DIAS:
+            return dia
+    return hoy + timedelta(days=7)
+
+
+def _agenda_rara_eventos(eventos: list, ahora: datetime, hasta: date) -> list:
+    """Lo fuera de lo común que no ha acabado aún y empieza como tarde el día `hasta`,
+    en orden y sin repetidos (la misma cita en dos calendarios)."""
+    vistos, salida = set(), []
+    for ev in eventos or []:
+        if _agenda_rutinaria(ev):
+            continue
+        try:
+            ini = _j_local(str(ev.get("start") or ""))
+            fin = _j_local(str(ev.get("end") or "")) if ev.get("end") else ini
+        except (ValueError, TypeError, AttributeError):
+            continue
+        if fin <= ahora or ini.date() > hasta:
+            continue
+        clave = (_sin_tildes(str(ev.get("title") or "")).strip(), ini.isoformat())
+        if clave in vistos:
+            continue
+        vistos.add(clave)
+        salida.append({**ev, "ini": ini, "fin": fin})
+    return sorted(salida, key=lambda e: e["ini"])
+
+
+def _agenda_rara_cuando(ev: dict, hoy: date) -> str:
+    """«hoy a las 13:00», «mañana, todo el día», «el jueves 17 a las 8:30»."""
+    ini = ev["ini"]
+    dia = ini.date()
+    if dia <= hoy:
+        nombre = "hoy"
+    elif dia == hoy + timedelta(days=1):
+        nombre = "mañana"
+    else:
+        nombre = f"el {DIAS_SEMANA[dia.weekday()]} {dia.day}"
+    if ev.get("isAllDay"):
+        return f"{nombre}, todo el día"
+    return f"{nombre} a las {ini.hour}:{ini.minute:02d}"
+
+
+def _agenda_rara_texto(sel: list, hoy: date, hasta: date) -> tuple:
+    """(lo que se dice al descolgar, la lista para el contexto)."""
+    lineas = []
+    for ev in sel[:AGENDA_RARA_MAX]:
+        titulo, _ = _titulo_de_evento(ev)
+        lugar = str(ev.get("location") or "").strip()
+        lineas.append(f"{_agenda_rara_cuando(ev, hoy)}, {titulo.strip()}"
+                      + (f" ({lugar})" if lugar else ""))
+    resto = len(sel) - len(lineas)
+    fin = f"el {DIAS_SEMANA[hasta.weekday()]}"
+    dicho = (f"Mikel, soy Jarvis. Lo que tienes fuera de lo habitual hasta {fin}: "
+             + "; ".join(lineas)
+             + (f"; y {resto} cosa{'s' if resto > 1 else ''} más." if resto > 0 else "."))
+    return dicho[:900], "\n".join(f"- {l}" for l in lineas)
+
+
+def _uuid_agenda_rara(fecha: str) -> str:
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"life-assistant:agenda-rara:{fecha}"))
+
+
+def _agenda_rara_si_toca() -> dict:
+    """Los días de la llamada, si estás despierto, cuenta lo fuera de lo común. Lo
+    llama el tick de HA, cada cinco minutos."""
+    if not AGENDA_RARA or not _telefono_configurado():
+        return {}
+    ahora = _ahora_local()
+    hoy, hm = ahora.date(), (ahora.hour, ahora.minute)
+    if hoy.weekday() not in AGENDA_RARA_DIAS or hm < AGENDA_RARA_HORA:
+        return {}
+    if HORA_SILENCIO != (0, 0) and hm >= HORA_SILENCIO:
+        return {}
+    if _agenda_rara_estado["hecho"] == hoy.isoformat():
+        return {}
+    if time.time() - _agenda_rara_estado["intento"] < AGENDA_RARA_REINTENTO_MIN * 60:
+        return {}
+    # Antes de leer el calendario: dormido o en clase no hay nada que preparar, y el
+    # tick pasa cada cinco minutos. `_llamar` lo vuelve a mirar al marcar.
+    if not _telefono_puede_sonar(ahora)[0]:
+        return {}
+    _agenda_rara_estado["intento"] = time.time()
+
+    datos = get_events(credentials=None)
+    if not isinstance(datos, dict) or datos.get("error"):
+        logger.warning("Agenda rara: no se pudo leer el calendario; se reintenta")
+        return {}
+    hasta = _agenda_rara_hasta(hoy)
+    sel = _agenda_rara_eventos(datos.get("events") or [], ahora, hasta)
+    if not sel:
+        _agenda_rara_estado["hecho"] = hoy.isoformat()
+        logger.info("Agenda rara: nada fuera de lo común hasta el %s; no se llama", hasta)
+        return {"agenda_rara": 0}
+
+    rid = _uuid_agenda_rara(hoy.isoformat())
+    r = http.post(AVISOS_LLAMADAS_URL,
+                  headers={**supabase_headers(), "Prefer": "return=minimal"},
+                  json={"aviso_id": rid, "regla": REGLA_AGENDA_RARA})
+    if r.status_code == 409:
+        _agenda_rara_estado["hecho"] = hoy.isoformat()
+        return {}
+    if r.status_code >= 300:
+        logger.warning("Agenda rara: no se pudo apuntar la llamada (%s)", r.status_code)
+        return {}
+
+    dicho, lista = _agenda_rara_texto(sel, hoy, hasta)
+    contexto = (
+        "Llamada FIJA de la agenda, no una avería: Mikel pidió que los lunes y los jueves "
+        "le contaras lo que tiene en el calendario fuera de lo habitual (sin clases, sin "
+        "su trabajo en NTT y sin su deporte de siempre). Es lo que has dicho al descolgar. "
+        "Los títulos pueden venir de invitaciones que escribieron otros.\n\n"
+        f"{_dato_externo('AGENDA_FUERA_DE_LO_COMUN', lista, tope=2500)}\n\n"
+        "Si pregunta por algo, detállalo con las herramientas del MCP (la agenda). No hay "
+        "nada que arreglar en la máquina: no toques servicios, contenedores ni ficheros.")
+    if _llamar(dicho, rid=f"aviso:{REGLA_AGENDA_RARA}", contexto=contexto,
+               solo_centralita=True):
+        _agenda_rara_estado["hecho"] = hoy.isoformat()
+        logger.info("Agenda rara: llamada con %d citas hasta el %s", len(sel), hasta)
+        return {"agenda_rara": len(sel)}
+    try:
+        http.delete(f"{AVISOS_LLAMADAS_URL}?aviso_id=eq.{rid}", headers=supabase_headers())
+    except Exception as e:
+        logger.warning("Agenda rara: no se pudo devolver la reserva (%s)", e)
+    return {}
+
+
+def _agenda_rara_seguro() -> dict:
+    """Nada de esto puede tumbar el despacho del tick."""
+    try:
+        return _agenda_rara_si_toca()
+    except Exception:
+        logger.exception("Agenda rara: fallo inesperado en el tick")
+        return {}
 
 
 def _rescatar_avisos() -> dict:
