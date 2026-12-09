@@ -264,6 +264,26 @@ turno destila igual que en el chat.
   `TELEGRAM_ARCHIVO_MAX_MB`, se queda en el enlace. Funciona desde cualquier boca (por
   teléfono: «mándame el DNI por Telegram»).
 
+### El pódcast de la mañana (2026-12-09)
+
+Cada mañana le llegan a su chat unos cinco minutos de audio con la voz de Jarvis (la de
+Piper entrenada en jacobo, `VOZ_VOZ`): el día con horas, el tiempo, las entregas, la salud
+si algo destaca, tres o cuatro noticias del briefing y la palabra del día. Va como **audio
+MP3** (`sendAudio`, con `lameenc`): se oye con la pantalla apagada y a 1,5×.
+
+- **Quién lo escribe**: Qwen en jacobo (ranura de fondo), y OpenAI si no contesta. Con
+  los datos de `resumen_del_dia` (sin economía) y el briefing de Enviados como DATO; el
+  modelo no tiene herramientas, y se le pide no inventar nada.
+- **Cuándo**: detrás del correo de datos (`enviar_brief_si_toca` avisa con
+  `_podcast_brief_salio`), en cuanto la rutina ha mandado el briefing, o a los
+  `PODCAST_ESPERA_MIN` sin él. A `PODCAST_HORA_TOPE` sale aunque no haya habido correo; a
+  partir de las 14:00, ya no. Una vez al día, apuntado en memoria (un reinicio después de
+  mandarlo puede repetirlo esa mañana). Si falla, lo reintenta el tick siguiente.
+- **Sin voz** (jacobo caído), el guion llega por escrito.
+- **A demanda**: la herramienta `podcast` («mándame el pódcast») lo hace ya, aunque hoy
+  ya hubiera salido.
+- Se apaga con `PODCAST=0`.
+
 ### El formato
 
 `_md_a_telegram` es una función pura Markdown → el HTML que admite
