@@ -8,7 +8,9 @@ import main
 SI = ["sí", "Sí, hazlo", "sí, dale", "Dale caña", "venga, va", "Por supuesto", "claro que sí",
       "sí, sí, adelante", "afirmativo", "Hazlo ya, por favor", "Sí señor", "perfecto, hazlo",
       "Llámala", "sí, bórralas", "quítalas todas", "mándaselo", "ok", "Vale, gracias Jarvis",
-      "sí, ponlo", "sí, apúntamelo", "sí, llama a Saioa"]
+      "sí, ponlo", "sí, apúntamelo", "sí, llama a Saioa",
+      # Parche 56: insistiendo con el subjuntivo.
+      "¡Que lo mandes! ¡Hostia! ¡Sí, mándalo!", "que lo envíes"]
 NO = ["no", "No, déjalo", "mejor no", "ni de coña", "cancélalo", "olvídalo", "no lo hagas",
       "ahora no", "para, para", "que va"]
 NADA = ["", "sí, pero a las once", "espera", "no sé", "perfecto", "eso es", "correcto",
