@@ -582,3 +582,16 @@ class TestCorreoDeLaManana:
         assert d["secciones_caidas"] == ["premortem"]
         seccion = main.render_brief_texto(d).split("## PRE-MORTEM DEL DÍA")[1]
         assert "Avería del backend" in seccion
+
+
+def test_el_trabajo_no_se_mueve(dia_falso, monkeypatch):
+    """El turno («NTT») y las sesiones a otros son trabajo, como en la agenda rara: en un
+    solape se mueve lo otro, nunca eso."""
+    monkeypatch.setattr(main, "get_events", lambda credentials=None: {"events": [
+        _graph("w", "NTT", "09:00", "14:00"),
+        _graph("x", "Recoger paquete", "13:00", "13:30"),
+    ]})
+    r = main._j_premortem_dia()
+    solape = uno(r, "solape")
+    assert solape["accion"]["argumentos"]["evento_id"] == "x"
+    assert solape["impacto"]["nivel"] == "alto"

@@ -20,7 +20,9 @@ Cada fuente ya avisaba de lo suyo **por separado**: el «Sal ya» y el «no lleg
 noche (`docs/JARVIS_PROACTIVO.md`, 1.1 y 1.2), la firma de malestar (1.4), el hueco para
 entrenar (1.5), la anticipación (`docs/JARVIS_ANTICIPA.md`, propone lo que sueles pedir),
 el gemelo (`docs/GEMELO.md`, prueba reglas de la casa contra el pasado) y los recados
-(`docs/RECADOS.md`, lleva un asunto con otra persona). Lo que no existía:
+(`docs/RECADOS.md`, lleva un asunto con otra persona) y la agenda fuera de lo común
+(`docs/LLAMADAS.md`, lunes y jueves te cuenta por teléfono QUÉ hay de raro en el
+calendario; no mira si cabe ni propone nada). Lo que no existía:
 
 - **El cruce.** El pádel de las 19:00 *y* haber dormido cinco horas *y* el 85 % de lluvia
   a esa hora. La entrega de las 23:59 *y* un día sin un bloque seguido de hora y media. El
@@ -45,8 +47,9 @@ el gemelo (`docs/GEMELO.md`, prueba reglas de la casa contra el pasado) y los re
 | Lo prometido por WhatsApp con plazo hoy | `_wa_pend_abiertos` (`WHATSAPP_PENDIENTES`) | compromisos |
 | Tareas de To Do que vencen hoy | `_todo_pendientes` (`TAREAS_TODO`) | tareas |
 
-Las sesiones que da Mikel como entrenador (las del preparador, `WA_PREP_TITULO`) cuentan
-como **trabajo**, no como entreno propio: no se mueven y su impacto es alto.
+El turno («NTT») y las sesiones que da Mikel como entrenador (las del preparador,
+`WA_PREP_TITULO`, o cualquier «entreno … (Ane)») cuentan como **trabajo**, con las mismas
+expresiones que la agenda fuera de lo común (`_AGENDA_TRABAJO`, `_AGENDA_DE_OTROS`), no como entreno propio: no se mueven y su impacto es alto.
 
 ## Las reglas
 

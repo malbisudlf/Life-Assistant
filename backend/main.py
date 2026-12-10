@@ -33018,12 +33018,18 @@ def _premortem_eventos(fecha: date, eventos=None, clases=None) -> tuple:
             if ini.date() not in dias:
                 continue
             titulo = str(ev.get("title") or "")
+            # El trabajo, con las mismas reglas que la agenda fuera de lo común: el turno
+            # («NTT») y las sesiones que da a otros. No se mueve con un «sí».
+            plano = re.sub(r"\s+", " ", _sin_tildes(titulo).lower()).strip(" .,;:-")
+            es_trabajo = bool(_AGENDA_TRABAJO.fullmatch(plano) or _AGENDA_DE_OTROS.search(plano)
+                              or (trabajo and trabajo in titulo.lower()))
             dias[ini.date()].append({
                 "id": ev.get("id") or "", "titulo": titulo.replace(ENTREGAS_MARKER, "").strip(),
                 "ini": ini, "fin": fin, "lugar": ev.get("location") or "",
                 "todo_el_dia": bool(ev.get("isAllDay")), "fuente": fuente,
                 "entrega": ENTREGAS_MARKER in titulo,
-                "deporte": ev.get("tipo") == "deporte" and trabajo not in titulo.lower(),
+                "tipo": "trabajo" if es_trabajo else None,
+                "deporte": ev.get("tipo") == "deporte" and not es_trabajo,
                 # Solo cuenta si es una reunión SUYA con gente: mover la de otro ni se puede.
                 "con_gente": bool(ev.get("invitados")) or ev.get("organizo") is False,
             })
