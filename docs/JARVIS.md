@@ -1368,6 +1368,11 @@ Esc cierra primero la ficha y luego la capa.
 - SVG con animaciones SMIL (los pulsos) y CSS (órbitas, latidos, ondas); con
   `prefers-reduced-motion` no hay pulsos ni giros. Lógica pura en `src/lib/constelacion.js`
   (posiciones en abanico dejando libre el hueco del túnel, colores, ritmos, halo, fichas).
+- **Nada se pisa**: `colocarEtiquetas` coloca cada nombre (voraz, probando sitios alrededor de
+  su estrella) sin solaparse con otro nombre, con ninguna estrella ni con los núcleos y el
+  texto del túnel; el ancho se estima (DM Mono, 0,6 em por letra), no se mide en el DOM. Y la
+  ficha no flota encima: al abrirla, el lienzo se encoge y le deja su columna (en el móvil va
+  abajo, a lo ancho).
 
 ### La cámara, las manos y los proyectos (2026-10-28)
 

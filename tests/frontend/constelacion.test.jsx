@@ -4,7 +4,8 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { render, screen, fireEvent, cleanup, within } from "@testing-library/react";
 import {
-  alertas, bytes, colocar, colorDe, COLORES, duracion, duracionPulso, estrellasFondo, fichaDe, haloDe,
+  alertas, bytes, cajaYCirculo, cajasSeSolapan, colocar, colocarEtiquetas, obstaculosFijos, radioDe,
+  colorDe, COLORES, duracion, duracionPulso, estrellasFondo, fichaDe, haloDe,
   porcentaje, pulsosDe, resumenTexto, trazo,
 } from "../../src/lib/constelacion";
 import Constelacion from "../../src/components/jarvis/Constelacion";
@@ -66,6 +67,38 @@ describe("constelación: dónde va cada estrella", () => {
 
   it("sin datos no revienta", () => {
     expect(colocar(null, 100, 100)).toEqual({});
+  });
+});
+
+describe("constelación: que nada se pise", () => {
+  // Una casa llena: los nombres reales de caja y jacobo, largos y cortos, apretados.
+  const CAJA = ["Backend", "Llamada", "Centralita", "SIP", "Música", "WhatsApp", "n8n", "Moodle", "Túnel", "DNS",
+    "Proxy", "Cámaras", "Grafana", "Prometheus", "Puente pelis", "airvault", "MariaDB", "disco"];
+  const JACOBO = ["Qwen · P100", "Oído", "Oído veloz", "Voz", "Huella", "Vida", "Cerebro", "Taller", "Visión",
+    "Frigate", "Jellyfin", "Cartelera", "Radarr", "Sonarr", "Prowlarr", "qBittorrent", "Bazarr", "VPN", "Seerr",
+    "FlareSolverr", "Vigía de caja", "Voz · entreno", "Voz · ampliar"];
+  const LLENA = {
+    ...DATOS,
+    servicios: [
+      ...CAJA.map((n, i) => srv("caja", `c${i}`, { nombre: n, actividad: (i % 5) / 4 })),
+      ...JACOBO.map((n, i) => srv("jacobo", `j${i}`, { nombre: n, grupo: ["ia", "voz", "pelis"][i % 3], actividad: (i % 4) / 3 })),
+    ],
+  };
+
+  it("ninguna etiqueta se solapa con otra, ni con una estrella, ni con los núcleos o el túnel", () => {
+    const pos = colocar(LLENA, 1200, 720);
+    const et = colocarEtiquetas(LLENA, pos);
+    const ids = Object.keys(et);
+    expect(ids).toHaveLength(LLENA.servicios.length);
+    for (const a of ids) {
+      for (const b of ids) if (a < b) expect(cajasSeSolapan(et[a].caja, et[b].caja), `${a} con ${b}`).toBe(false);
+      for (const s of LLENA.servicios) {
+        if (s.id !== a) expect(cajaYCirculo(et[a].caja, pos[s.id].x, pos[s.id].y, radioDe(s, false)), `${a} pisa ${s.id}`).toBe(false);
+      }
+      const fijos = obstaculosFijos(LLENA, pos);
+      for (const c of fijos.cajas) expect(cajasSeSolapan(et[a].caja, c), `${a} pisa un texto fijo`).toBe(false);
+      for (const c of fijos.circulos) expect(cajaYCirculo(et[a].caja, c.x, c.y, c.r), `${a} pisa un núcleo`).toBe(false);
+    }
   });
 });
 
@@ -140,8 +173,9 @@ describe("constelación: pintada", () => {
     expect(screen.getByText(/TÚNEL · 2,4 KB\/s · 71 ms/)).toBeTruthy();
     expect(screen.getByText("2 en pie · 1 con fallos · 1 caído")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Qwen · P100: En pie" }));
+    // La ficha tiene su columna: el lienzo se encoge en vez de quedar debajo.
+    expect(document.querySelector(".jc-cuerpo").className).toMatch(/con-ficha/);
     const ficha = document.querySelector(".jc-ficha");
-    expect(ficha.className).toMatch(/izquierda/);
     expect(within(ficha).getByText("120 W de 125")).toBeTruthy();
     expect(within(ficha).getByText("Nada que contar, señor.")).toBeTruthy();
   });

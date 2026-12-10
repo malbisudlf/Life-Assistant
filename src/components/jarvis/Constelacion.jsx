@@ -10,7 +10,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { API, authHeaders, apiFetch } from "../../lib/api";
 import {
-  alertas, colocar, colorDe, duracionPulso, estrellasFondo, fichaDe, haloDe, pulsosDe, radioDe,
+  alertas, colocar, colocarEtiquetas, colorDe, duracionPulso, estrellasFondo, fichaDe, haloDe, pulsosDe, radioDe,
   resumenTexto, trazo, bytes, TEXTO_ESTADO,
 } from "../../lib/constelacion";
 
@@ -86,12 +86,14 @@ function Nucleo({ n, p, elegido, onElegir }) {
   );
 }
 
-function Estrella({ s, p, elegido, onElegir }) {
+function Estrella({ s, p, etiqueta, elegido, onElegir }) {
   const color = colorDe(s.estado);
   const r = radioDe(s, false);
   const halo = haloDe(s.temperatura);
-  // La etiqueta, hacia fuera del núcleo: a la derecha si la estrella cae a la derecha.
+  // Dónde va su nombre lo decide `colocarEtiquetas` (que no se pise con nada); sin eso,
+  // hacia fuera del núcleo.
   const fuera = Math.cos(p.ang ?? 0) >= 0;
+  const e = etiqueta || { dx: fuera ? r + 7 : -(r + 7), dy: 0, ancla: fuera ? "start" : "end" };
   return (
     <g className={`jc-nodo jc-estrella jc-${s.estado}${elegido ? " elegido" : ""}`}
        transform={`translate(${p.x} ${p.y})`} role="button" tabIndex={0}
@@ -106,16 +108,16 @@ function Estrella({ s, p, elegido, onElegir }) {
         <circle r={r + 7} fill="none" stroke={color} className="jc-alarma" />
       )}
       {elegido && <circle r={r + 11} fill="none" stroke={color} className="jc-mira" />}
-      <text x={fuera ? r + 7 : -(r + 7)} y={4} textAnchor={fuera ? "start" : "end"} className="jc-etiqueta">{s.nombre}</text>
+      <text x={e.dx} y={e.dy + 4} textAnchor={e.ancla} className="jc-etiqueta">{s.nombre}</text>
     </g>
   );
 }
 
-function Ficha({ nodo, onCerrar, izquierda }) {
+function Ficha({ nodo, onCerrar }) {
   if (!nodo) return null;
   const color = colorDe(nodo.estado);
   return (
-    <aside className={`jc-ficha${izquierda ? " izquierda" : ""}`} aria-live="polite" style={{ "--jc-col": color }}>
+    <aside className="jc-ficha" aria-live="polite" style={{ "--jc-col": color }}>
       <div className="jc-ficha-cab">
         <span className="jc-ficha-punto" />
         <span className="jc-ficha-nombre">{nodo.nombre}</span>
@@ -138,6 +140,7 @@ export default function Constelacion({ onCerrar, datosFijos }) {
   const { datos, fallo } = useConstelacion(datosFijos);
   const [elegido, setElegido] = useState(null);
   const pos = useMemo(() => colocar(datos, ANCHO, ALTO), [datos]);
+  const etiquetas = useMemo(() => colocarEtiquetas(datos, pos), [datos, pos]);
   const nodos = useMemo(() => {
     const m = {};
     (datos?.nucleos || []).forEach(n => { m[n.id] = n; });
@@ -169,7 +172,7 @@ export default function Constelacion({ onCerrar, datosFijos }) {
       </header>
       {!datos && <div className="jc-espera">{fallo || "Trazando la constelación…"}</div>}
       {datos && (
-        <div className="jc-cuerpo">
+        <div className={`jc-cuerpo${nodos[elegido] ? " con-ficha" : ""}`}>
           <svg className="jc-lienzo" viewBox={`0 0 ${ANCHO} ${ALTO}`} preserveAspectRatio="xMidYMid meet"
                onClick={e => { if (e.target === e.currentTarget) setElegido(null); }}>
             <defs>
@@ -207,15 +210,15 @@ export default function Constelacion({ onCerrar, datosFijos }) {
               </g>
             )}
             {(datos.servicios || []).map(s => pos[s.id] && (
-              <Estrella key={s.id} s={s} p={pos[s.id]} elegido={elegido === s.id} onElegir={setElegido} />
+              <Estrella key={s.id} s={s} p={pos[s.id]} etiqueta={etiquetas[s.id]} elegido={elegido === s.id} onElegir={setElegido} />
             ))}
             {(datos.nucleos || []).map(n => pos[n.id] && (
               <Nucleo key={n.id} n={n} p={pos[n.id]} elegido={elegido === n.id} onElegir={setElegido} />
             ))}
           </svg>
-          {/* La ficha, al lado contrario de la estrella: que no la tape. */}
-          <Ficha nodo={nodos[elegido]} onCerrar={() => setElegido(null)}
-                 izquierda={(pos[elegido]?.x ?? 0) > ANCHO / 2} />
+          {/* La ficha no flota encima de nada: con ella abierta, el lienzo se encoge y le deja
+              su columna (en el móvil va abajo, encima de la leyenda y la vigilancia). */}
+          <Ficha nodo={nodos[elegido]} onCerrar={() => setElegido(null)} />
           <div className="jc-avisos" aria-live="polite">
             <div className="jh-panel-titulo">Vigilancia</div>
             {avisos.length === 0
@@ -295,13 +298,17 @@ const CSS = `
   clip-path: polygon(0 0, calc(100% - 14px) 0, 100% 14px, 100% 100%, 14px 100%, 0 calc(100% - 14px));
 }
 .jc-ficha { right: 22px; top: 12px; border-color: var(--jc-col); animation: jcEntrada .3s ease-out; }
-.jc-ficha.izquierda { right: auto; left: 22px; }
+/* Su propia columna: el lienzo se encoge (y se reescala, es un SVG) para dejarle sitio, así
+   que no tapa ninguna estrella. Opaca por si acaso. */
+.jc-ficha { background: rgba(3,10,17,.985); z-index: 2; }
+.jc-lienzo { transition: width .35s ease-out; }
+@media (min-width: 821px) { .jc-cuerpo.con-ficha .jc-lienzo { width: calc(100% - 300px); } }
 .jc-avisos { left: 22px; bottom: 16px; }
 .jc-ficha-cab { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
 .jc-ficha-punto { width: 8px; height: 8px; border-radius: 50%; background: var(--jc-col); box-shadow: 0 0 8px var(--jc-col); flex: none; }
 .jc-ficha-nombre { font-family: 'Rajdhani', sans-serif; font-weight: 700; font-size: 16px; letter-spacing: .12em; flex: 1; }
 .jc-ficha-maq { font-family: 'DM Mono', monospace; font-size: 10px; color: rgba(190,235,250,.55); text-transform: uppercase; }
-.jc-ficha-linea { display: flex; justify-content: space-between; gap: 10px; padding: 3px 0; border-bottom: 1px dashed rgba(94,231,255,.1); }
+.jc-ficha-linea { display: flex; justify-content: space-between; gap: 10px; padding: 2px 0; border-bottom: 1px dashed rgba(94,231,255,.1); }
 .jc-ficha-linea span { color: rgba(190,235,250,.6); }
 .jc-ficha-linea b { font-family: 'DM Mono', monospace; font-weight: 500; text-align: right; }
 .jc-ficha-sub { margin-top: 10px; font-family: 'Rajdhani', sans-serif; font-weight: 700; font-size: 11px; letter-spacing: .25em; text-transform: uppercase; color: var(--jc-col, #5ee7ff); }

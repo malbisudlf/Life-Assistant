@@ -180,3 +180,84 @@ export function trazo(a, b, curva = 0.18) {
   const f = v => Math.round(v * 10) / 10;
   return `M${f(a.x)},${f(a.y)} Q${f(cx)},${f(cy)} ${f(b.x)},${f(b.y)}`;
 }
+
+// ── Que nada se pise ──
+// El ancho de una etiqueta se estima, no se mide: DM Mono es monoespaciada (0,6 em por
+// carácter) y a 11 px eso son 6,6 px; se redondea hacia arriba para dejar aire. Medir en el
+// DOM obligaría a pintar dos veces y a que la lógica dejara de ser pura.
+export const LETRA_PX = 6.8;
+export const ALTO_ETIQUETA = 14;
+const AIRE = 3;
+
+export function cajaEtiqueta(x, y, texto, ancla) {
+  const w = String(texto || "").length * LETRA_PX + 2;
+  const x0 = ancla === "start" ? x : ancla === "end" ? x - w : x - w / 2;
+  return { x0, y0: y - ALTO_ETIQUETA / 2, x1: x0 + w, y1: y + ALTO_ETIQUETA / 2 };
+}
+
+export function cajasSeSolapan(a, b, aire = 0) {
+  return a.x0 < b.x1 + aire && b.x0 < a.x1 + aire && a.y0 < b.y1 + aire && b.y0 < a.y1 + aire;
+}
+
+export function cajaYCirculo(c, x, y, r) {
+  const px = Math.max(c.x0, Math.min(x, c.x1)), py = Math.max(c.y0, Math.min(y, c.y1));
+  return Math.hypot(px - x, py - y) < r;
+}
+
+/** Lo que ocupan los núcleos (cuerpo, órbitas, nombre y dato) y el texto del túnel: ahí no
+ *  puede ir ninguna etiqueta. Mismas medidas que pinta Constelacion.jsx. */
+export function obstaculosFijos(datos, pos) {
+  const circulos = [];
+  const cajas = [];
+  for (const n of datos?.nucleos || []) {
+    const p = pos[n.id];
+    if (!p) continue;
+    circulos.push({ x: p.x, y: p.y, r: 48 });
+    cajas.push(cajaEtiqueta(p.x, p.y - 70, n.nombre.toUpperCase().split("").join(" "), "middle"));
+    cajas.push(cajaEtiqueta(p.x, p.y + 72, "CPU 100 % · 100 °C", "middle"));
+  }
+  if (pos.caja && pos.jacobo) {
+    cajas.push(cajaEtiqueta((pos.caja.x + pos.jacobo.x) / 2, pos.caja.y - 50, "TÚNEL · 999,9 KB/s · 999 ms", "middle"));
+  }
+  return { circulos, cajas };
+}
+
+/** Dónde va la etiqueta de cada estrella para que no se pise con otra ni con ningún nodo.
+ *  Voraz: de una en una, prueba sitios (fuera del núcleo, luego desplazada arriba y abajo,
+ *  encima, debajo y al otro lado) y se queda con el primero libre; si no hay ninguno libre,
+ *  con el que menos pisa. Devuelve {id: {dx, dy, ancla, caja}} relativo a la estrella. */
+export function colocarEtiquetas(datos, pos) {
+  const servicios = (datos?.servicios || []).filter(s => pos[s.id]);
+  const fijos = obstaculosFijos(datos, pos);
+  const nodos = servicios.map(s => ({ id: s.id, x: pos[s.id].x, y: pos[s.id].y, r: radioDe(s, false) + AIRE }));
+  const puestas = [];
+  const salida = {};
+  // Las de arriba y abajo del todo primero: son las que menos sitio tienen.
+  const orden = [...servicios].sort((a, b) =>
+    Math.abs(pos[b.id].y - (pos[b.maquina]?.y ?? 0)) - Math.abs(pos[a.id].y - (pos[a.maquina]?.y ?? 0)));
+  for (const s of orden) {
+    const p = pos[s.id];
+    const r = radioDe(s, false);
+    const fuera = Math.cos(p.ang ?? 0) >= 0 ? 1 : -1;
+    const lado = (dir, dy) => ({ dx: dir * (r + 7), dy, ancla: dir > 0 ? "start" : "end" });
+    const candidatos = [lado(fuera, 0)];
+    for (const dy of [12, -12, 22, -22]) candidatos.push(lado(fuera, dy));
+    candidatos.push({ dx: 0, dy: -(r + 10), ancla: "middle" }, { dx: 0, dy: r + 12, ancla: "middle" });
+    for (const dy of [0, 12, -12, 22, -22]) candidatos.push(lado(-fuera, dy));
+    for (const dy of [34, -34, 46, -46]) candidatos.push(lado(fuera, dy));
+    let mejor = null;
+    for (const c of candidatos) {
+      const caja = cajaEtiqueta(p.x + c.dx, p.y + c.dy, s.nombre, c.ancla);
+      let pisa = 0;
+      for (const o of puestas) if (cajasSeSolapan(caja, o, AIRE)) pisa++;
+      for (const o of fijos.cajas) if (cajasSeSolapan(caja, o, AIRE)) pisa++;
+      for (const o of fijos.circulos) if (cajaYCirculo(caja, o.x, o.y, o.r)) pisa++;
+      for (const o of nodos) if (o.id !== s.id && cajaYCirculo(caja, o.x, o.y, o.r)) pisa++;
+      if (!mejor || pisa < mejor.pisa) mejor = { ...c, caja, pisa };
+      if (pisa === 0) break;
+    }
+    puestas.push(mejor.caja);
+    salida[s.id] = { dx: mejor.dx, dy: mejor.dy, ancla: mejor.ancla, caja: mejor.caja };
+  }
+  return salida;
+}
