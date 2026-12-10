@@ -88,6 +88,7 @@ def _preparar_entorno() -> None:
     os.environ.setdefault("PROGRAMADOR_TOKEN", "eval")
     os.environ.setdefault("PC_MCP_URL", "http://pc.invalido:8765/mcp")
     os.environ.setdefault("PC_MCP_TOKEN", "eval-token-de-mas-de-24-caracteres")
+    os.environ.setdefault("RECORDAR_CUANDO", "1")
 
     sys.path.insert(0, str(BACKEND))
 

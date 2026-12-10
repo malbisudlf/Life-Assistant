@@ -64,6 +64,8 @@ import constelacion
 # Dónde tropezó Jarvis (docs/EVALS.md, «Fricción»): detectores puros, sin red.
 import friccion
 import premortem
+# Lo puro de los recordatorios por sitio o por persona (docs/JARVIS.md).
+import recordar
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("life-assistant")
@@ -9485,6 +9487,12 @@ VUELTA_CASA_ENTIDADES = tuple(
 )
 VUELTA_CASA_PC        = _flag("VUELTA_CASA_PC", "0")
 RECORDATORIOS_LUGAR_URL = f"{SUPABASE_URL}/rest/v1/recordatorios_lugar"
+# Recordatorios por sitio o por persona (2026-12-10): «la próxima vez que hable con Erik,
+# dile…», «cada vez», «esta semana». Apagado = los de lugar de siempre (una vez, sin
+# caducidad) y nada por persona. Pide la migración 20261210_recordar_cuando.
+RECORDAR_CUANDO = _flag("RECORDAR_CUANDO", "0")
+RECORDAR_CADA_VEZ_HORAS = float(os.getenv("RECORDAR_CADA_VEZ_HORAS",
+                                          str(recordar.CADA_VEZ_HORAS_DEFECTO)))
 
 
 def _procesar_lugar() -> dict:
@@ -9800,6 +9808,11 @@ RECORDATORIOS_LUGAR_MAX = 30
 def _disparar_recordatorios_lugar(lugar: str, momento: str, cuando: datetime) -> int:
     if lugar not in LUGARES_NOMBRADOS:
         return 0
+    if RECORDAR_CUANDO:
+        n = _recordar_lugar(lugar, momento, cuando)
+        # Encendido sin la migración: los de lugar no pueden quedarse mudos por eso.
+        if not _recordar_cache.get("sin_migracion"):
+            return n
     try:
         r = http.get(f"{RECORDATORIOS_LUGAR_URL}?lugar=eq.{lugar}&momento=eq.{momento}"
                      f"&disparado_at=is.null"
@@ -9849,7 +9862,8 @@ def _disparar_recordatorios_lugar(lugar: str, momento: str, cuando: datetime) ->
     return puestos
 
 
-def _j_recordarme_lugar(texto: str, lugar: str, momento: str = "llegar") -> dict:
+def _j_recordarme_lugar(texto: str, lugar: str, momento: str = "llegar", veces: str = "",
+                        dias=0) -> dict:
     texto   = str(texto or "").strip()[:RECORDATORIO_MAX_TEXTO]
     lugar   = str(lugar or "").strip().lower()
     momento = str(momento or "llegar").strip().lower()
@@ -9867,20 +9881,40 @@ def _j_recordarme_lugar(texto: str, lugar: str, momento: str = "llegar") -> dict
     if cuenta.status_code < 300 and len(cuenta.json()) >= RECORDATORIOS_LUGAR_MAX:
         return {"ok": False,
                 "motivo": f"Ya hay {RECORDATORIOS_LUGAR_MAX} recordatorios por lugar pendientes"}
+    fila = {"texto": texto, "lugar": lugar, "momento": momento}
+    extra = _recordar_extra(veces, dias)
+    if RECORDAR_CUANDO:
+        fila.update(extra)
     r = http.post(RECORDATORIOS_LUGAR_URL,
                   headers={**supabase_headers(), "Prefer": "return=representation"},
-                  json={"texto": texto, "lugar": lugar, "momento": momento})
+                  json=fila)
+    if r.status_code == 400 and RECORDAR_CUANDO:
+        return {"ok": False, "motivo": _RECORDAR_SIN_MIGRACION}
     if r.status_code >= 300:
         raise _supabase_error(r)
+    _recordar_cache["ts"] = 0.0
     aviso = ("Te lo diré cuando lleve unos minutos allí" if momento == "llegar"
              else "Te lo diré unos minutos después de irte")
+    if RECORDAR_CUANDO and extra.get("cada_vez"):
+        aviso += ", y cada vez que vuelva a pasar"
+    elif (extra.get("cada_vez") or extra.get("caduca")) and not RECORDAR_CUANDO:
+        aviso += (". Ojo: «cada vez» y la caducidad no están encendidos (RECORDAR_CUANDO): "
+                  "este saltará una vez y no caduca")
     return {"ok": True, "id": (r.json() or [{}])[0].get("id"), "lugar": lugar,
-            "momento": momento, "texto": texto, "nota": aviso}
+            "momento": momento, "texto": texto, "nota": aviso,
+            **({"cada_vez": True} if RECORDAR_CUANDO and extra.get("cada_vez") else {}),
+            **({"caduca": extra["caduca"][:10]} if RECORDAR_CUANDO and extra.get("caduca") else {})}
 
 
 def _recordatorios_lugar_pendientes() -> list:
     """Los recordatorios por lugar sin disparar, para `mis_recordatorios`. [] si la tabla
     no existe o no responde: la lista de los de con hora sigue valiendo sin estos."""
+    if RECORDAR_CUANDO:
+        ahora = datetime.now(timezone.utc)
+        filas = _recordar_pendientes()
+        if not _recordar_cache.get("sin_migracion"):
+            return [{"id": f.get("id"), "texto": f.get("texto"), "cuando": recordar.describir(f)}
+                    for f in filas if not recordar.caducado(f, ahora)]
     try:
         r = http.get(f"{RECORDATORIOS_LUGAR_URL}?disparado_at=is.null"
                      f"&select=id,texto,lugar,momento&order=creado.asc"
@@ -9893,6 +9927,260 @@ def _recordatorios_lugar_pendientes() -> list:
                 for f in r.json() or []]
     except Exception:
         return []
+
+
+# ── Recordatorios por sitio o por persona (2026-12-10) ────────────────────────
+# «La próxima vez que hable con Erik, dile que me devuelva el libro», «cada vez que llegue
+# al gimnasio, recuérdame pesarme», «cuando salga de casa esta semana, coge el paraguas».
+# Lo de los lugares de arriba, con tres cosas más: una persona como disparador, «cada vez»
+# y una caducidad. La lógica pura (a quién se refiere un nombre, si encaja, si toca) está
+# en `backend/recordar.py`; aquí, el enganche:
+#
+#   - **Misma tabla, mismo camino al móvil.** Viven en `recordatorios_lugar` (migración
+#     20261210_recordar_cuando) y, al saltar, se convierten en un recordatorio normal con
+#     `cuando` = ahora, que despacha el reloj rápido de lo que pides tú (`_recordatorio_marcar`).
+#   - **La persona se fija al apuntarlo**, con su teléfono de la agenda: «Erik» con dos Erik
+#     se pregunta (`recordar.elegir_contacto`), y luego se le reconoce por el número, no por
+#     cómo escriba nadie su nombre. Sin teléfono no se apunta: no habría cómo reconocerle.
+#   - **Dónde salta uno de persona**: cuando Jarvis le llama (la llamada a terceros: se lo
+#     dice de tu parte y te llega el aviso), cuando le pasas con él (la llamada a tres), cuando
+#     te escribe o le escribes por WhatsApp (una pasada ligera por el puente cada minuto, solo
+#     si hay alguno pendiente), y cuando le pides a Jarvis que te lea su chat.
+#   - **«Cada vez» no es «en cada mensaje»**: entre dos saltos pasan al menos
+#     `RECORDAR_CADA_VEZ_HORAS`. Y el lugar ya llega con su anti-rebote (`LUGAR_ESTABLE_MIN`).
+_RECORDAR_SIN_MIGRACION = ("Falta aplicar la migración 20261210_recordar_cuando en Supabase: "
+                           "sin ella no hay recordatorios por persona, ni «cada vez», ni caducidad")
+_RECORDAR_COLUMNAS = ("id,texto,lugar,momento,persona,persona_tel,creado,cada_vez,caduca,"
+                      "ultimo_disparo,veces,disparado_at")
+# Los pendientes, un minuto en memoria: la pasada de WhatsApp pregunta cada minuto y casi
+# siempre no hay ninguno de persona. Apuntar o borrar la vacía.
+RECORDAR_CACHE_S = 60
+_recordar_cache: dict = {"ts": 0.0, "filas": []}
+_recordar_wa: dict = {"arranque": None, "visto": 0.0, "corriendo": False, "ultima": 0.0}
+_recordar_wa_lock = threading.Lock()
+
+
+def _recordar_extra(veces, dias) -> dict:
+    """Las columnas nuevas de un alta: cada_vez y caduca (solo si las hay)."""
+    extra = {}
+    if recordar.es_cada_vez(veces):
+        extra["cada_vez"] = True
+    caduca = recordar.caducidad(dias, datetime.now(timezone.utc))
+    if caduca:
+        extra["caduca"] = caduca.isoformat()
+    return extra
+
+
+def _recordar_pendientes(fresco: bool = False) -> list:
+    """Los pendientes (de lugar y de persona), con un minuto de caché. [] si no se puede."""
+    if not fresco and time.time() - _recordar_cache["ts"] < RECORDAR_CACHE_S:
+        return _recordar_cache["filas"]
+    try:
+        r = http.get(f"{RECORDATORIOS_LUGAR_URL}?disparado_at=is.null&select={_RECORDAR_COLUMNAS}"
+                     f"&order=creado.asc&limit={RECORDATORIOS_LUGAR_MAX}",
+                     headers=supabase_headers())
+        filas = r.json() if r.status_code < 300 else []
+        # 400 = columnas que no existen: RECORDAR_CUANDO encendido sin la migración.
+        _recordar_cache["sin_migracion"] = r.status_code == 400
+        if r.status_code == 400:
+            logger.error("Recordar: RECORDAR_CUANDO está encendido pero falta la migración "
+                         "20261210_recordar_cuando; los de lugar siguen como antes")
+        elif r.status_code >= 300 and r.status_code != 404:
+            logger.warning("Recordar: no se pudieron leer los pendientes (%s)", r.status_code)
+    except Exception as e:
+        logger.warning("Recordar: no se pudieron leer los pendientes (%s)", type(e).__name__)
+        filas = []
+    filas = [f for f in filas or [] if isinstance(f, dict)]
+    _recordar_cache.update(ts=time.time(), filas=filas)
+    return filas
+
+
+def _recordar_disparar(filas: list, suceso: str = "", momento: Optional[datetime] = None) -> list:
+    """Dispara las filas que tocan. Devuelve el texto de las que han salido.
+
+    La reserva es un PATCH condicional, como en el despacho: si dos pasadas se cruzan (el
+    aviso de HA y el tick, o el WhatsApp y la llamada), solo una se lo lleva. El caducado
+    se cierra sin avisar, para que no cuente en el tope de pendientes.
+    """
+    ahora, salidos = datetime.now(timezone.utc), []
+    for fila in filas:
+        rid = str(fila.get("id") or "")
+        if not re.match(_UUID_PATTERN, rid):
+            continue
+        if recordar.caducado(fila, ahora) and not fila.get("disparado_at"):
+            http.patch(f"{RECORDATORIOS_LUGAR_URL}?id=eq.{rid}&disparado_at=is.null",
+                       headers={**supabase_headers(), "Prefer": "return=minimal"},
+                       json={"disparado_at": ahora.isoformat()})
+            continue
+        if not recordar.toca(fila, ahora, momento, RECORDAR_CADA_VEZ_HORAS):
+            continue
+        previo = fila.get("ultimo_disparo")
+        condicion = "&disparado_at=is.null" + (
+            f"&ultimo_disparo=eq.{quote(str(previo), safe='')}" if previo
+            else "&ultimo_disparo=is.null")
+        reserva = http.patch(f"{RECORDATORIOS_LUGAR_URL}?id=eq.{rid}{condicion}",
+                             headers={**supabase_headers(), "Prefer": "return=representation"},
+                             json=recordar.tras_disparar(fila, ahora))
+        if reserva.status_code >= 300 or not reserva.json():
+            continue
+        texto = recordar.texto_aviso(fila, suceso)
+        alta = http.post(RECORDATORIOS_URL,
+                         headers={**supabase_headers(), "Prefer": "return=minimal"},
+                         json={"cuando": ahora.isoformat(), "texto": texto})
+        if alta.status_code >= 300:
+            logger.error("Recordar: no se pudo convertir el recordatorio %s (%s)", rid,
+                         alta.status_code)
+            http.patch(f"{RECORDATORIOS_LUGAR_URL}?id=eq.{rid}",
+                       headers={**supabase_headers(), "Prefer": "return=minimal"},
+                       json={"disparado_at": None, "ultimo_disparo": previo,
+                             "veces": int(fila.get("veces") or 0)})
+            continue
+        salidos.append(str(fila.get("texto") or ""))
+    if salidos:
+        _recordar_cache["ts"] = 0.0
+        try:
+            # Al reloj rápido: sale en menos de un minuto, no en el brief-tick de cinco.
+            _recordatorio_marcar(ahora)
+        except Exception:
+            pass
+    return salidos
+
+
+def _recordar_lugar(lugar: str, momento: str, cuando: datetime) -> int:
+    """`_disparar_recordatorios_lugar` con «cada vez» y caducidad (RECORDAR_CUANDO=1)."""
+    filas = [f for f in _recordar_pendientes(fresco=True)
+             if recordar.coincide_lugar(f, lugar, momento)]
+    n = len(_recordar_disparar(filas, "lugar", cuando))
+    if n:
+        logger.info("Lugares: %d recordatorio(s) de %s %s", n,
+                    "llegar a" if momento == "llegar" else "salir de", lugar)
+    return n
+
+
+def _recordar_por_persona(telefono: str = "", nombre: str = "", suceso: str = "",
+                          momento: Optional[datetime] = None) -> list:
+    """Dispara los de esa persona. Nunca lanza: quien llama está haciendo otra cosa (una
+    llamada, leer un chat), y esto no puede tumbarla."""
+    if not RECORDAR_CUANDO:
+        return []
+    try:
+        filas = [f for f in _recordar_pendientes()
+                 if recordar.coincide_persona(f, telefono=telefono, nombre=nombre)]
+        if not filas:
+            return []
+        # Con lo leído de la caché solo se decide si mirar: la reserva va con lo fresco.
+        filas = [f for f in _recordar_pendientes(fresco=True)
+                 if recordar.coincide_persona(f, telefono=telefono, nombre=nombre)]
+        return _recordar_disparar(filas, suceso, momento)
+    except Exception:
+        logger.exception("Recordar: fallo inesperado con un recordatorio por persona")
+        return []
+
+
+def _j_recordarme_con_alguien(persona: str, texto: str, veces: str = "", dias=0) -> dict:
+    texto = str(texto or "").strip()[:RECORDATORIO_MAX_TEXTO]
+    persona = " ".join(str(persona or "").split())[:80]
+    if not RECORDAR_CUANDO:
+        return {"ok": False, "motivo": "Los recordatorios por persona están apagados "
+                                       "(RECORDAR_CUANDO)."}
+    if not texto or not persona:
+        return {"ok": False, "motivo": "Falta con quién o qué recordarle."}
+    if _sin_tildes(persona).strip() in _YO:
+        return {"ok": False, "motivo": "Eso es él mismo: para eso, recordarme con una hora."}
+    try:
+        elegido = recordar.elegir_contacto(persona, _buscar_contacto(persona))
+    except ContactosNoLeidos as e:
+        return {"ok": False, "motivo": f"No he podido mirar sus contactos: {e}"}
+    if "error" in elegido:
+        return {"ok": False, "motivo": elegido["error"],
+                **({"candidatos": elegido["candidatos"]} if elegido.get("candidatos") else {})}
+    c = elegido["contacto"]
+    if not c.get("telefono"):
+        return {"ok": False, "motivo": f"{c.get('nombre')} está en sus contactos sin un teléfono "
+                                       "de España: no sabría reconocerle en una llamada ni en "
+                                       "WhatsApp."}
+    pendientes = _recordar_pendientes(fresco=True)
+    if len(pendientes) >= RECORDATORIOS_LUGAR_MAX:
+        return {"ok": False,
+                "motivo": f"Ya hay {RECORDATORIOS_LUGAR_MAX} recordatorios por sitio o persona pendientes"}
+    fila = {"texto": texto, "lugar": None, "momento": recordar.MOMENTO_PERSONA,
+            "persona": c["nombre"], "persona_tel": c["telefono"], **_recordar_extra(veces, dias)}
+    r = http.post(RECORDATORIOS_LUGAR_URL,
+                  headers={**supabase_headers(), "Prefer": "return=representation"}, json=fila)
+    if r.status_code in (400, 404):
+        return {"ok": False, "motivo": _RECORDAR_SIN_MIGRACION}
+    if r.status_code >= 300:
+        raise _supabase_error(r)
+    _recordar_cache["ts"] = 0.0
+    return {"ok": True, "id": (r.json() or [{}])[0].get("id"), "persona": c["nombre"],
+            "texto": texto, "cuando": recordar.describir(fila),
+            "nota": "Salta cuando le llame Jarvis, cuando le pase con él, cuando le escriba o "
+                    "le escriban por WhatsApp, o cuando me pida leer su chat. No adivina "
+                    "llamadas desde su propio móvil."}
+
+
+def _recordar_wa_pasada() -> int:
+    """Una vuelta por los WhatsApp recientes: los chats individuales con mensajes nuevos
+    (suyos o tuyos) de alguien con un recordatorio pendiente. Lo de antes de arrancar no
+    cuenta, y sin ninguno de persona pendiente no se pregunta al puente."""
+    ahora = time.time()
+    if _recordar_wa["arranque"] is None:
+        _recordar_wa["arranque"] = _recordar_wa["visto"] = ahora
+        return 0
+    personas = [f for f in _recordar_pendientes() if f.get("persona") and f.get("persona_tel")]
+    if not personas:
+        _recordar_wa["visto"] = ahora
+        return 0
+    datos = _whatsapp("GET", "/mensajes", {"horas": 1, "limite": 200})
+    visto, nuevo_visto, salidos = _recordar_wa["visto"], _recordar_wa["visto"], 0
+    tels = {recordar.digitos_tel(f.get("persona_tel")) for f in personas}
+    por_chat: dict = {}
+    for m in datos.get("mensajes") or []:
+        d = _fecha_utc(m.get("hora"))
+        chat = _wa_chat_valido(m.get("chat"))
+        if not d or not chat or chat.endswith("@g.us") or m.get("grupo"):
+            continue
+        t = d.timestamp()
+        if t <= visto:
+            continue
+        nuevo_visto = max(nuevo_visto, t)
+        if recordar.digitos_tel(chat) in tels:
+            # El primero de la ráfaga decide de quién es: si te escribe él, «te ha escrito».
+            por_chat.setdefault(chat, (d, m))
+    for chat, (d, m) in por_chat.items():
+        salidos += len(_recordar_por_persona(telefono=chat,
+                                             suceso="escribe" if m.get("mio") else "whatsapp",
+                                             momento=d))
+    _recordar_wa["visto"] = nuevo_visto
+    return salidos
+
+
+def _recordar_wa_hilo() -> None:
+    try:
+        _recordar_wa_pasada()
+    except WhatsappNoContesta:
+        pass
+    except Exception:
+        logger.exception("Recordar: fallo inesperado mirando WhatsApp")
+    finally:
+        with _recordar_wa_lock:
+            _recordar_wa["corriendo"] = False
+
+
+def _recordar_wa_lanzar() -> None:
+    """Del tick de las alarmas (60 s), en su hilo, como la vigilancia de WhatsApp."""
+    if not RECORDAR_CUANDO or not _whatsapp_configurado():
+        return
+    with _recordar_wa_lock:
+        if _recordar_wa["corriendo"] or time.time() - _recordar_wa["ultima"] < 50:
+            return
+        _recordar_wa.update(corriendo=True, ultima=time.time())
+    try:
+        threading.Thread(target=_recordar_wa_hilo, daemon=True, name="recordar-wa").start()
+    except Exception as e:
+        logger.warning("Recordar: no se pudo lanzar la pasada de WhatsApp (%s)", type(e).__name__)
+        with _recordar_wa_lock:
+            _recordar_wa["corriendo"] = False
 
 
 def _jarvis_contexto_lugar() -> str:
@@ -18484,6 +18772,8 @@ def ha_alarma_tick(request: Request, token: str = ""):
     # La vigilancia de WhatsApp, por la misma razón: «he quedado en 10 minutos» no aguanta
     # los cinco del brief-tick.
     _wa_vig_lanzar()
+    # Los recordatorios por persona: «cuando hable con Erik…» salta con su WhatsApp.
+    _recordar_wa_lanzar()
     # Lo pendiente de WhatsApp: cada WA_PEND_CADA_MIN, en su hilo, lo nuevo de cada chat.
     _wa_pend_lanzar()
     # Y el de Frigate: «hay alguien en el jardín» tampoco aguanta cinco minutos.
@@ -23859,6 +24149,14 @@ def _j_llamar_a_alguien(nombre: str, mensaje: str, objetivo: str, contexto: str 
         return {"ok": False, "error": destino["error"]}
     c, propio = destino["contacto"], destino["propio"]
     tel = c["telefono"]
+    if not propio and not recado:
+        # «La próxima vez que hables con Erik, dile…»: se lo dice Jarvis en esta llamada, y a
+        # Mikel le llega el aviso de que se lo ha dicho (ver «Recordatorios por sitio o por
+        # persona»). Lo escribió Mikel, así que va en el encargo y no como dato ajeno.
+        recuerdos = _recordar_por_persona(tel, c["nombre"], "llamada")
+        if recuerdos:
+            objetivo += (" Además, de parte de Mikel, díselo en cuanto encaje: "
+                         + "; ".join(f"«{r}»" for r in recuerdos) + ".")
 
     tid = str(uuid.uuid4())
     apertura = _apertura_tercero(c["pila"], mensaje, propio)
@@ -24338,8 +24636,14 @@ def telefono_a_tres(request: Request, body: ATresIn):
             if _terceros[viejo]["estado"] not in ("llamando", "hablando"):
                 del _terceros[viejo]
     logger.info("A tres: llamando a un contacto (%s)", tid)
+    # Lo que Mikel pidió recordar al hablar con esta persona: le llega al móvil, y va en la
+    # respuesta para que la voice-app pueda decírselo al conectar (hoy no lo lee: parche
+    # pendiente, ver «Recordatorios por sitio o por persona» en docs/JARVIS.md).
+    recuerdos = _recordar_por_persona(c["telefono"], c["nombre"], "a_tres")
     return {"ok": True, "tid": tid, "nombre": c["nombre"], "pila": c["pila"],
-            "telefono": c["telefono"]}
+            "telefono": c["telefono"],
+            **({"recordatorio": "Señor, me pidió que le recordara: " + "; ".join(recuerdos)}
+               if recuerdos else {})}
 
 
 class ATresTurno(BaseModel):
@@ -41743,6 +42047,13 @@ def _j_whatsapp_leer(chat: str = "", horas: int = 0, grupos: bool = False,
                           "haya pedido en su propio mensaje de ahora, sí."}
     if buscar:
         resultado["buscado"] = buscar
+    if chat and not chat.endswith("@g.us"):
+        # «Cuando hable con Erik…»: mirar su chat es hablar con él.
+        recuerdos = _recordar_por_persona(telefono=chat, suceso="lee")
+        if recuerdos:
+            resultado["recordatorio_de_mikel"] = (
+                "Esto lo apuntó el propio usuario para cuando hablara con esta persona; "
+                "díselo: " + "; ".join(f"«{r}»" for r in recuerdos))
     if not chats:
         resultado["nota"] = (f"Ningún mensaje con «{buscar}» en las últimas {params['horas']} horas."
                              if buscar else f"Ningún mensaje en las últimas {params['horas']} horas.")
@@ -45957,29 +46268,56 @@ _JARVIS_HERRAMIENTAS = {
                        "en vez de para una hora: 'recuérdame al llegar a casa…', 'cuando "
                        "salga del gimnasio…'. Sitios: casa, gimnasio, uni. Salta unos "
                        "minutos después de llegar o de irte (el GPS necesita ese rato para "
-                       "saber que no es una pasada), y solo una vez. Si te dan una hora, "
-                       "usa recordarme.",
+                       "saber que no es una pasada), una vez salvo que pida «cada vez». Si "
+                       "te dan una hora, usa recordarme.",
         "parametros":  {
             "texto":   {"type": "string", "description": "Qué recordarle, en una frase."},
             "lugar":   {"type": "string", "enum": ["casa", "gimnasio", "uni"],
                         "description": "casa, gimnasio o uni."},
             "momento": {"type": "string", "enum": ["llegar", "salir"],
                         "description": "llegar (por defecto) o salir."},
+            "veces":   {"type": "string", "enum": ["una", "cada_vez"],
+                        "description": "una (por defecto) o cada_vez («cada vez que llegue…»)."},
+            "dias":    {"type": "number",
+                        "description": "Si dice hasta cuándo vale («esta semana» = 7). Sin "
+                                       "esto no caduca."},
         },
         "obligatorios": ["texto", "lugar"],
+    },
+    "recordarme_con_alguien": {
+        "confirmar":   False,
+        "fn":          _j_recordarme_con_alguien,
+        "descripcion": "Te apunta un aviso para la próxima vez que hable con una persona de "
+                       "sus contactos: 'la próxima vez que hable con Erik, dile que me "
+                       "devuelva el libro', 'cuando me escriba Ane, recuérdame lo del "
+                       "regalo'. Salta cuando Jarvis le llama (y se lo dice de su parte), "
+                       "cuando le pasas con ella, cuando ella le escribe o él le escribe por "
+                       "WhatsApp, o cuando te pide leer su chat. Si hay varios con ese nombre "
+                       "te devuelve los candidatos: pregúntale cuál y vuelve a llamarla con "
+                       "el nombre entero. Una vez, o cada vez si lo pide.",
+        "parametros":  {
+            "persona": {"type": "string", "description": "El nombre tal como lo dice: «Erik», «Erik Pérez»."},
+            "texto":   {"type": "string", "description": "Qué recordarle o decirle, en una frase."},
+            "veces":   {"type": "string", "enum": ["una", "cada_vez"],
+                        "description": "una (por defecto) o cada_vez."},
+            "dias":    {"type": "number",
+                        "description": "Si dice hasta cuándo vale («esta semana» = 7). Sin esto no caduca."},
+        },
+        "obligatorios": ["persona", "texto"],
+        "requiere_recordar_cuando": True,
     },
     "mis_recordatorios": {
         "confirmar":   False,
         "fn":          _j_mis_recordatorios,
-        "descripcion": "Los recordatorios pendientes, con su id: los de una hora y los de "
-                       "un lugar (al llegar a / al salir de).",
+        "descripcion": "Los recordatorios pendientes, con su id: los de una hora, los de "
+                       "un lugar (al llegar a / al salir de) y los de una persona (al hablar con).",
         "parametros":  {},
     },
     "cancelar_recordatorio": {
         "confirmar":   False,
         "fn":          _j_cancelar_recordatorio,
-        "descripcion": "Borra un recordatorio pendiente, de hora o de lugar. El id sale de "
-                       "mis_recordatorios.",
+        "descripcion": "Borra un recordatorio pendiente, de hora, de lugar o de persona. El "
+                       "id sale de mis_recordatorios.",
         "parametros":  {"recordatorio_id": {"type": "string", "description": "UUID del recordatorio."}},
         "obligatorios": ["recordatorio_id"],
     },
@@ -46461,6 +46799,8 @@ _AJENO_PIDE_DESCARGA = re.compile(
 _AJENO_SI_LO_PIDES = {
     "recordarme":             _AJENO_PIDE_AVISO,
     "recordarme_en_un_lugar": _AJENO_PIDE_AVISO,
+    "recordarme_con_alguien": re.compile(_AJENO_PIDE_AVISO.pattern
+                                         + r"|\b(dile|digale|diselo|recuerdale)\b"),
     "poner_alarma":           re.compile(_AJENO_VERBO_PONER + r"\balarma\b|\b(despiertame|levantame)\b"),
     "guardar_idea":           re.compile(r"\b(apunta|anota|guarda)(me|lo|melo)?\b"),
     "leer_pagina":            re.compile(r"\b(abre|abreme|abrelo|abremelo|enlaces?|links?|paginas?|url)\b"),
@@ -46700,7 +47040,8 @@ def _jarvis_esquema() -> list:
         and (_frigate_configurado() or not h.get("requiere_frigate"))
         and (_vida_configurada() or not h.get("requiere_vida"))
         and (_investigar_configurado() or not h.get("requiere_investigar"))
-        and (_misiones_configurado() or not h.get("requiere_misiones"))]
+        and (_misiones_configurado() or not h.get("requiere_misiones"))
+        and (RECORDAR_CUANDO or not h.get("requiere_recordar_cuando"))]
 
 
 def _jarvis_confirma(herramienta: dict, argumentos: dict) -> bool:
@@ -46860,8 +47201,8 @@ _MCP_SERVIDOR_SOLO_LECTURA = {
 # papelera), así que este servidor la rechazaba siempre. Anunciarla en `tools/list` solo
 # servía para que el modelo la intentara y fallara delante de Mikel.
 _MCP_SERVIDOR_ACCIONES = {
-    "recordarme", "recordarme_en_un_lugar", "cancelar_recordatorio", "poner_alarma",
-    "cancelar_alarma",
+    "recordarme", "recordarme_en_un_lugar", "recordarme_con_alguien", "cancelar_recordatorio",
+    "poner_alarma", "cancelar_alarma",
     "dejame_dormir", "estoy_despierto", "posponer_alarma", "guardar_idea",
     "anadir_sesion_entrenamiento", "encender_pc", "apagar_pc", "suspender_pc",
     "casa_ordenar",
@@ -49528,6 +49869,7 @@ _JARVIS_RELLENOS = {
     "recordar":           "Lo guardo en la memoria.",
     "recordarme":         "Te lo apunto.",
     "recordarme_en_un_lugar": "Te lo apunto.",
+    "recordarme_con_alguien": "Te lo apunto.",
     "mis_recordatorios":  "Miro qué tienes apuntado.",
     "poner_alarma":       "Te pongo la alarma.",
     "mis_alarmas":        "Miro qué alarmas tienes.",
