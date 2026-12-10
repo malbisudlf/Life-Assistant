@@ -57,7 +57,15 @@ import zipfile
 
 # La lógica pura de la anticipación (docs/JARVIS_ANTICIPA.md): sin red, sin reloj.
 import anticipa
+import limpieza
 import jacobo
+# La constelación de la vista J.A.R.V.I.S.: de lo que dice Prometheus a nodos y enlaces.
+import constelacion
+# Dónde tropezó Jarvis (docs/EVALS.md, «Fricción»): detectores puros, sin red.
+import friccion
+import premortem
+# Lo puro de los recordatorios por sitio o por persona (docs/JARVIS.md).
+import recordar
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("life-assistant")
@@ -779,6 +787,19 @@ GRAPH_ESPERA_MAX    = 4.0
 
 
 class _SesionConTimeout(requests.Session):
+    # Una sola sesión para todo el backend, y los hilos (vigías, consultas en paralelo,
+    # el chat) piden a Supabase a la vez: con las 10 conexiones por host de requests, el
+    # registro decía «Connection pool is full, discarding connection» una decena de veces
+    # al día (2026-12-10), y cada conexión tirada es un TLS nuevo en la siguiente.
+    POOL_POR_HOST = 32
+
+    def __init__(self):
+        super().__init__()
+        adaptador = requests.adapters.HTTPAdapter(pool_connections=16,
+                                                  pool_maxsize=self.POOL_POR_HOST)
+        self.mount("https://", adaptador)
+        self.mount("http://", adaptador)
+
     def request(self, method, url, **kwargs):
         kwargs.setdefault("timeout", HTTP_TIMEOUT)
         # Solo lecturas (GET): reintentar un POST podría duplicar un evento.
@@ -1634,7 +1655,13 @@ def _graph_fallo(r, contexto: str) -> dict | None:
             logger.error("Graph %s: respuesta no-JSON (%s)", contexto, r.status_code)
             return {"error": "Respuesta inesperada de Outlook"}
         return None
-    logger.error("Graph %s %s: %s", contexto, r.status_code, (r.text or "")[:500])
+    if r.status_code == 429 or r.status_code >= 500:
+        # Caída o límite de Microsoft, no código nuestro: el formato «Graph respondió NNN»
+        # es el que `_ERROR_DE_RED` reconoce, para que el vigilante no abra un issue (el
+        # antiguo «Graph X 504: » acababa en la firma como `# :` y parecía un fallo propio).
+        logger.error("Graph respondió %s en %s: %s", r.status_code, contexto, (r.text or "")[:500])
+    else:
+        logger.error("Graph %s %s: %s", contexto, r.status_code, (r.text or "")[:500])
     # `reconectar` es lo que el dashboard mira para ofrecer «Conectar Outlook»: solo
     # la sesión se arregla reconectando. Un 5xx o un 429 se pasan solos, y tratarlos
     # igual mandaba a rehacer el consentimiento de Microsoft por una caída de Graph.
@@ -3534,6 +3561,7 @@ def _taller_documentos_recientes() -> list:
 # La línea con la que un resumen dice cómo lo buscaría Mikel («Se busca como: currículum,
 # hoja de vida, CV…»): el índice es por palabras, y sin ella «curriculum» no encontraba su
 # CV, que no la usa (2026-12-06). Los resúmenes de antes se completan sin releer el documento.
+# Es la misma que MARCA_BUSQUEDAS de taller/taller.py: lo comprueba test_taller_backend.py.
 TALLER_MARCA_BUSQUEDAS = "Se busca como:"
 
 
@@ -9459,6 +9487,12 @@ VUELTA_CASA_ENTIDADES = tuple(
 )
 VUELTA_CASA_PC        = _flag("VUELTA_CASA_PC", "0")
 RECORDATORIOS_LUGAR_URL = f"{SUPABASE_URL}/rest/v1/recordatorios_lugar"
+# Recordatorios por sitio o por persona (2026-12-10): «la próxima vez que hable con Erik,
+# dile…», «cada vez», «esta semana». Apagado = los de lugar de siempre (una vez, sin
+# caducidad) y nada por persona. Pide la migración 20261210_recordar_cuando.
+RECORDAR_CUANDO = _flag("RECORDAR_CUANDO", "0")
+RECORDAR_CADA_VEZ_HORAS = float(os.getenv("RECORDAR_CADA_VEZ_HORAS",
+                                          str(recordar.CADA_VEZ_HORAS_DEFECTO)))
 
 
 def _procesar_lugar() -> dict:
@@ -9774,6 +9808,11 @@ RECORDATORIOS_LUGAR_MAX = 30
 def _disparar_recordatorios_lugar(lugar: str, momento: str, cuando: datetime) -> int:
     if lugar not in LUGARES_NOMBRADOS:
         return 0
+    if RECORDAR_CUANDO:
+        n = _recordar_lugar(lugar, momento, cuando)
+        # Encendido sin la migración: los de lugar no pueden quedarse mudos por eso.
+        if not _recordar_cache.get("sin_migracion"):
+            return n
     try:
         r = http.get(f"{RECORDATORIOS_LUGAR_URL}?lugar=eq.{lugar}&momento=eq.{momento}"
                      f"&disparado_at=is.null"
@@ -9823,7 +9862,8 @@ def _disparar_recordatorios_lugar(lugar: str, momento: str, cuando: datetime) ->
     return puestos
 
 
-def _j_recordarme_lugar(texto: str, lugar: str, momento: str = "llegar") -> dict:
+def _j_recordarme_lugar(texto: str, lugar: str, momento: str = "llegar", veces: str = "",
+                        dias=0) -> dict:
     texto   = str(texto or "").strip()[:RECORDATORIO_MAX_TEXTO]
     lugar   = str(lugar or "").strip().lower()
     momento = str(momento or "llegar").strip().lower()
@@ -9841,20 +9881,40 @@ def _j_recordarme_lugar(texto: str, lugar: str, momento: str = "llegar") -> dict
     if cuenta.status_code < 300 and len(cuenta.json()) >= RECORDATORIOS_LUGAR_MAX:
         return {"ok": False,
                 "motivo": f"Ya hay {RECORDATORIOS_LUGAR_MAX} recordatorios por lugar pendientes"}
+    fila = {"texto": texto, "lugar": lugar, "momento": momento}
+    extra = _recordar_extra(veces, dias)
+    if RECORDAR_CUANDO:
+        fila.update(extra)
     r = http.post(RECORDATORIOS_LUGAR_URL,
                   headers={**supabase_headers(), "Prefer": "return=representation"},
-                  json={"texto": texto, "lugar": lugar, "momento": momento})
+                  json=fila)
+    if r.status_code == 400 and RECORDAR_CUANDO:
+        return {"ok": False, "motivo": _RECORDAR_SIN_MIGRACION}
     if r.status_code >= 300:
         raise _supabase_error(r)
+    _recordar_cache["ts"] = 0.0
     aviso = ("Te lo diré cuando lleve unos minutos allí" if momento == "llegar"
              else "Te lo diré unos minutos después de irte")
+    if RECORDAR_CUANDO and extra.get("cada_vez"):
+        aviso += ", y cada vez que vuelva a pasar"
+    elif (extra.get("cada_vez") or extra.get("caduca")) and not RECORDAR_CUANDO:
+        aviso += (". Ojo: «cada vez» y la caducidad no están encendidos (RECORDAR_CUANDO): "
+                  "este saltará una vez y no caduca")
     return {"ok": True, "id": (r.json() or [{}])[0].get("id"), "lugar": lugar,
-            "momento": momento, "texto": texto, "nota": aviso}
+            "momento": momento, "texto": texto, "nota": aviso,
+            **({"cada_vez": True} if RECORDAR_CUANDO and extra.get("cada_vez") else {}),
+            **({"caduca": extra["caduca"][:10]} if RECORDAR_CUANDO and extra.get("caduca") else {})}
 
 
 def _recordatorios_lugar_pendientes() -> list:
     """Los recordatorios por lugar sin disparar, para `mis_recordatorios`. [] si la tabla
     no existe o no responde: la lista de los de con hora sigue valiendo sin estos."""
+    if RECORDAR_CUANDO:
+        ahora = datetime.now(timezone.utc)
+        filas = _recordar_pendientes()
+        if not _recordar_cache.get("sin_migracion"):
+            return [{"id": f.get("id"), "texto": f.get("texto"), "cuando": recordar.describir(f)}
+                    for f in filas if not recordar.caducado(f, ahora)]
     try:
         r = http.get(f"{RECORDATORIOS_LUGAR_URL}?disparado_at=is.null"
                      f"&select=id,texto,lugar,momento&order=creado.asc"
@@ -9867,6 +9927,260 @@ def _recordatorios_lugar_pendientes() -> list:
                 for f in r.json() or []]
     except Exception:
         return []
+
+
+# ── Recordatorios por sitio o por persona (2026-12-10) ────────────────────────
+# «La próxima vez que hable con Erik, dile que me devuelva el libro», «cada vez que llegue
+# al gimnasio, recuérdame pesarme», «cuando salga de casa esta semana, coge el paraguas».
+# Lo de los lugares de arriba, con tres cosas más: una persona como disparador, «cada vez»
+# y una caducidad. La lógica pura (a quién se refiere un nombre, si encaja, si toca) está
+# en `backend/recordar.py`; aquí, el enganche:
+#
+#   - **Misma tabla, mismo camino al móvil.** Viven en `recordatorios_lugar` (migración
+#     20261210_recordar_cuando) y, al saltar, se convierten en un recordatorio normal con
+#     `cuando` = ahora, que despacha el reloj rápido de lo que pides tú (`_recordatorio_marcar`).
+#   - **La persona se fija al apuntarlo**, con su teléfono de la agenda: «Erik» con dos Erik
+#     se pregunta (`recordar.elegir_contacto`), y luego se le reconoce por el número, no por
+#     cómo escriba nadie su nombre. Sin teléfono no se apunta: no habría cómo reconocerle.
+#   - **Dónde salta uno de persona**: cuando Jarvis le llama (la llamada a terceros: se lo
+#     dice de tu parte y te llega el aviso), cuando le pasas con él (la llamada a tres), cuando
+#     te escribe o le escribes por WhatsApp (una pasada ligera por el puente cada minuto, solo
+#     si hay alguno pendiente), y cuando le pides a Jarvis que te lea su chat.
+#   - **«Cada vez» no es «en cada mensaje»**: entre dos saltos pasan al menos
+#     `RECORDAR_CADA_VEZ_HORAS`. Y el lugar ya llega con su anti-rebote (`LUGAR_ESTABLE_MIN`).
+_RECORDAR_SIN_MIGRACION = ("Falta aplicar la migración 20261210_recordar_cuando en Supabase: "
+                           "sin ella no hay recordatorios por persona, ni «cada vez», ni caducidad")
+_RECORDAR_COLUMNAS = ("id,texto,lugar,momento,persona,persona_tel,creado,cada_vez,caduca,"
+                      "ultimo_disparo,veces,disparado_at")
+# Los pendientes, un minuto en memoria: la pasada de WhatsApp pregunta cada minuto y casi
+# siempre no hay ninguno de persona. Apuntar o borrar la vacía.
+RECORDAR_CACHE_S = 60
+_recordar_cache: dict = {"ts": 0.0, "filas": []}
+_recordar_wa: dict = {"arranque": None, "visto": 0.0, "corriendo": False, "ultima": 0.0}
+_recordar_wa_lock = threading.Lock()
+
+
+def _recordar_extra(veces, dias) -> dict:
+    """Las columnas nuevas de un alta: cada_vez y caduca (solo si las hay)."""
+    extra = {}
+    if recordar.es_cada_vez(veces):
+        extra["cada_vez"] = True
+    caduca = recordar.caducidad(dias, datetime.now(timezone.utc))
+    if caduca:
+        extra["caduca"] = caduca.isoformat()
+    return extra
+
+
+def _recordar_pendientes(fresco: bool = False) -> list:
+    """Los pendientes (de lugar y de persona), con un minuto de caché. [] si no se puede."""
+    if not fresco and time.time() - _recordar_cache["ts"] < RECORDAR_CACHE_S:
+        return _recordar_cache["filas"]
+    try:
+        r = http.get(f"{RECORDATORIOS_LUGAR_URL}?disparado_at=is.null&select={_RECORDAR_COLUMNAS}"
+                     f"&order=creado.asc&limit={RECORDATORIOS_LUGAR_MAX}",
+                     headers=supabase_headers())
+        filas = r.json() if r.status_code < 300 else []
+        # 400 = columnas que no existen: RECORDAR_CUANDO encendido sin la migración.
+        _recordar_cache["sin_migracion"] = r.status_code == 400
+        if r.status_code == 400:
+            logger.error("Recordar: RECORDAR_CUANDO está encendido pero falta la migración "
+                         "20261210_recordar_cuando; los de lugar siguen como antes")
+        elif r.status_code >= 300 and r.status_code != 404:
+            logger.warning("Recordar: no se pudieron leer los pendientes (%s)", r.status_code)
+    except Exception as e:
+        logger.warning("Recordar: no se pudieron leer los pendientes (%s)", type(e).__name__)
+        filas = []
+    filas = [f for f in filas or [] if isinstance(f, dict)]
+    _recordar_cache.update(ts=time.time(), filas=filas)
+    return filas
+
+
+def _recordar_disparar(filas: list, suceso: str = "", momento: Optional[datetime] = None) -> list:
+    """Dispara las filas que tocan. Devuelve el texto de las que han salido.
+
+    La reserva es un PATCH condicional, como en el despacho: si dos pasadas se cruzan (el
+    aviso de HA y el tick, o el WhatsApp y la llamada), solo una se lo lleva. El caducado
+    se cierra sin avisar, para que no cuente en el tope de pendientes.
+    """
+    ahora, salidos = datetime.now(timezone.utc), []
+    for fila in filas:
+        rid = str(fila.get("id") or "")
+        if not re.match(_UUID_PATTERN, rid):
+            continue
+        if recordar.caducado(fila, ahora) and not fila.get("disparado_at"):
+            http.patch(f"{RECORDATORIOS_LUGAR_URL}?id=eq.{rid}&disparado_at=is.null",
+                       headers={**supabase_headers(), "Prefer": "return=minimal"},
+                       json={"disparado_at": ahora.isoformat()})
+            continue
+        if not recordar.toca(fila, ahora, momento, RECORDAR_CADA_VEZ_HORAS):
+            continue
+        previo = fila.get("ultimo_disparo")
+        condicion = "&disparado_at=is.null" + (
+            f"&ultimo_disparo=eq.{quote(str(previo), safe='')}" if previo
+            else "&ultimo_disparo=is.null")
+        reserva = http.patch(f"{RECORDATORIOS_LUGAR_URL}?id=eq.{rid}{condicion}",
+                             headers={**supabase_headers(), "Prefer": "return=representation"},
+                             json=recordar.tras_disparar(fila, ahora))
+        if reserva.status_code >= 300 or not reserva.json():
+            continue
+        texto = recordar.texto_aviso(fila, suceso)
+        alta = http.post(RECORDATORIOS_URL,
+                         headers={**supabase_headers(), "Prefer": "return=minimal"},
+                         json={"cuando": ahora.isoformat(), "texto": texto})
+        if alta.status_code >= 300:
+            logger.error("Recordar: no se pudo convertir el recordatorio %s (%s)", rid,
+                         alta.status_code)
+            http.patch(f"{RECORDATORIOS_LUGAR_URL}?id=eq.{rid}",
+                       headers={**supabase_headers(), "Prefer": "return=minimal"},
+                       json={"disparado_at": None, "ultimo_disparo": previo,
+                             "veces": int(fila.get("veces") or 0)})
+            continue
+        salidos.append(str(fila.get("texto") or ""))
+    if salidos:
+        _recordar_cache["ts"] = 0.0
+        try:
+            # Al reloj rápido: sale en menos de un minuto, no en el brief-tick de cinco.
+            _recordatorio_marcar(ahora)
+        except Exception:
+            pass
+    return salidos
+
+
+def _recordar_lugar(lugar: str, momento: str, cuando: datetime) -> int:
+    """`_disparar_recordatorios_lugar` con «cada vez» y caducidad (RECORDAR_CUANDO=1)."""
+    filas = [f for f in _recordar_pendientes(fresco=True)
+             if recordar.coincide_lugar(f, lugar, momento)]
+    n = len(_recordar_disparar(filas, "lugar", cuando))
+    if n:
+        logger.info("Lugares: %d recordatorio(s) de %s %s", n,
+                    "llegar a" if momento == "llegar" else "salir de", lugar)
+    return n
+
+
+def _recordar_por_persona(telefono: str = "", nombre: str = "", suceso: str = "",
+                          momento: Optional[datetime] = None) -> list:
+    """Dispara los de esa persona. Nunca lanza: quien llama está haciendo otra cosa (una
+    llamada, leer un chat), y esto no puede tumbarla."""
+    if not RECORDAR_CUANDO:
+        return []
+    try:
+        filas = [f for f in _recordar_pendientes()
+                 if recordar.coincide_persona(f, telefono=telefono, nombre=nombre)]
+        if not filas:
+            return []
+        # Con lo leído de la caché solo se decide si mirar: la reserva va con lo fresco.
+        filas = [f for f in _recordar_pendientes(fresco=True)
+                 if recordar.coincide_persona(f, telefono=telefono, nombre=nombre)]
+        return _recordar_disparar(filas, suceso, momento)
+    except Exception:
+        logger.exception("Recordar: fallo inesperado con un recordatorio por persona")
+        return []
+
+
+def _j_recordarme_con_alguien(persona: str, texto: str, veces: str = "", dias=0) -> dict:
+    texto = str(texto or "").strip()[:RECORDATORIO_MAX_TEXTO]
+    persona = " ".join(str(persona or "").split())[:80]
+    if not RECORDAR_CUANDO:
+        return {"ok": False, "motivo": "Los recordatorios por persona están apagados "
+                                       "(RECORDAR_CUANDO)."}
+    if not texto or not persona:
+        return {"ok": False, "motivo": "Falta con quién o qué recordarle."}
+    if _sin_tildes(persona).strip() in _YO:
+        return {"ok": False, "motivo": "Eso es él mismo: para eso, recordarme con una hora."}
+    try:
+        elegido = recordar.elegir_contacto(persona, _buscar_contacto(persona))
+    except ContactosNoLeidos as e:
+        return {"ok": False, "motivo": f"No he podido mirar sus contactos: {e}"}
+    if "error" in elegido:
+        return {"ok": False, "motivo": elegido["error"],
+                **({"candidatos": elegido["candidatos"]} if elegido.get("candidatos") else {})}
+    c = elegido["contacto"]
+    if not c.get("telefono"):
+        return {"ok": False, "motivo": f"{c.get('nombre')} está en sus contactos sin un teléfono "
+                                       "de España: no sabría reconocerle en una llamada ni en "
+                                       "WhatsApp."}
+    pendientes = _recordar_pendientes(fresco=True)
+    if len(pendientes) >= RECORDATORIOS_LUGAR_MAX:
+        return {"ok": False,
+                "motivo": f"Ya hay {RECORDATORIOS_LUGAR_MAX} recordatorios por sitio o persona pendientes"}
+    fila = {"texto": texto, "lugar": None, "momento": recordar.MOMENTO_PERSONA,
+            "persona": c["nombre"], "persona_tel": c["telefono"], **_recordar_extra(veces, dias)}
+    r = http.post(RECORDATORIOS_LUGAR_URL,
+                  headers={**supabase_headers(), "Prefer": "return=representation"}, json=fila)
+    if r.status_code in (400, 404):
+        return {"ok": False, "motivo": _RECORDAR_SIN_MIGRACION}
+    if r.status_code >= 300:
+        raise _supabase_error(r)
+    _recordar_cache["ts"] = 0.0
+    return {"ok": True, "id": (r.json() or [{}])[0].get("id"), "persona": c["nombre"],
+            "texto": texto, "cuando": recordar.describir(fila),
+            "nota": "Salta cuando le llame Jarvis, cuando le pase con él, cuando le escriba o "
+                    "le escriban por WhatsApp, o cuando me pida leer su chat. No adivina "
+                    "llamadas desde su propio móvil."}
+
+
+def _recordar_wa_pasada() -> int:
+    """Una vuelta por los WhatsApp recientes: los chats individuales con mensajes nuevos
+    (suyos o tuyos) de alguien con un recordatorio pendiente. Lo de antes de arrancar no
+    cuenta, y sin ninguno de persona pendiente no se pregunta al puente."""
+    ahora = time.time()
+    if _recordar_wa["arranque"] is None:
+        _recordar_wa["arranque"] = _recordar_wa["visto"] = ahora
+        return 0
+    personas = [f for f in _recordar_pendientes() if f.get("persona") and f.get("persona_tel")]
+    if not personas:
+        _recordar_wa["visto"] = ahora
+        return 0
+    datos = _whatsapp("GET", "/mensajes", {"horas": 1, "limite": 200})
+    visto, nuevo_visto, salidos = _recordar_wa["visto"], _recordar_wa["visto"], 0
+    tels = {recordar.digitos_tel(f.get("persona_tel")) for f in personas}
+    por_chat: dict = {}
+    for m in datos.get("mensajes") or []:
+        d = _fecha_utc(m.get("hora"))
+        chat = _wa_chat_valido(m.get("chat"))
+        if not d or not chat or chat.endswith("@g.us") or m.get("grupo"):
+            continue
+        t = d.timestamp()
+        if t <= visto:
+            continue
+        nuevo_visto = max(nuevo_visto, t)
+        if recordar.digitos_tel(chat) in tels:
+            # El primero de la ráfaga decide de quién es: si te escribe él, «te ha escrito».
+            por_chat.setdefault(chat, (d, m))
+    for chat, (d, m) in por_chat.items():
+        salidos += len(_recordar_por_persona(telefono=chat,
+                                             suceso="escribe" if m.get("mio") else "whatsapp",
+                                             momento=d))
+    _recordar_wa["visto"] = nuevo_visto
+    return salidos
+
+
+def _recordar_wa_hilo() -> None:
+    try:
+        _recordar_wa_pasada()
+    except WhatsappNoContesta:
+        pass
+    except Exception:
+        logger.exception("Recordar: fallo inesperado mirando WhatsApp")
+    finally:
+        with _recordar_wa_lock:
+            _recordar_wa["corriendo"] = False
+
+
+def _recordar_wa_lanzar() -> None:
+    """Del tick de las alarmas (60 s), en su hilo, como la vigilancia de WhatsApp."""
+    if not RECORDAR_CUANDO or not _whatsapp_configurado():
+        return
+    with _recordar_wa_lock:
+        if _recordar_wa["corriendo"] or time.time() - _recordar_wa["ultima"] < 50:
+            return
+        _recordar_wa.update(corriendo=True, ultima=time.time())
+    try:
+        threading.Thread(target=_recordar_wa_hilo, daemon=True, name="recordar-wa").start()
+    except Exception as e:
+        logger.warning("Recordar: no se pudo lanzar la pasada de WhatsApp (%s)", type(e).__name__)
+        with _recordar_wa_lock:
+            _recordar_wa["corriendo"] = False
 
 
 def _jarvis_contexto_lugar() -> str:
@@ -11246,6 +11560,15 @@ def construir_brief() -> dict:
     # mandó nada», y eso es justo lo que la rutina escribiría.
     if caidas:
         datos["secciones_caidas"] = caidas
+    # El pre-mortem del día (`BRIEF_PREMORTEM`, apagado por defecto): con el calendario
+    # que ya se ha leído, para no pedirlo dos veces. Sin calendario no se hace: un
+    # pre-mortem de una agenda vacía por avería diría que el día está despejado.
+    if BRIEF_PREMORTEM and eventos_ok and clases_ok:
+        try:
+            datos["premortem"] = _brief_premortem(eventos, clases)
+        except Exception as e:
+            logger.error("Resumen diario: el pre-mortem falló (%s)", _causa(e))
+            datos.setdefault("secciones_caidas", []).append("premortem")
     cambios = _cambios_desde(previa, datos)
     if cambios:
         datos["cambios"] = cambios
@@ -11673,6 +11996,14 @@ def render_brief_texto(d: dict) -> str:
     else:
         L.append(averia if "clima" in caidas else "  (no disponible)")
     L.append("")
+
+    # El pre-mortem va justo después del tiempo: es lo que cruza la agenda, el tiempo y la
+    # noche, y quien redacta el briefing lo tiene que leer con las tres cosas delante.
+    if d.get("premortem") or "premortem" in caidas:
+        L.append("## PRE-MORTEM DEL DÍA  (dónde se puede romper hoy y qué lo evita; "
+                 "reglas fijas, sin modelo)")
+        L += (premortem.texto(d["premortem"]) if d.get("premortem") else [averia])
+        L.append("")
 
     # Las dos únicas secciones que no salen de un sensor. Los titulares van en crudo,
     # con su medio y su hora: elegir cuál cuenta es de quien redacta el correo. Y el
@@ -14579,6 +14910,7 @@ TABLAS_CONOCIDAS = {
     "jarvis_eventos":        "20261115_jarvis_anticipa",
     "jarvis_patrones":       "20261115_jarvis_anticipa",
     "jarvis_anticipa_borrados": "20261115_jarvis_anticipa",
+    "jarvis_friccion":       "20261210_jarvis_friccion",
     "salud_familia":         "20261015_salud_familia",
     "salud_familia_envios":  "20261015_salud_familia",
     "lecturas_telefono":     "20261025_lecturas_telefono",
@@ -18440,6 +18772,8 @@ def ha_alarma_tick(request: Request, token: str = ""):
     # La vigilancia de WhatsApp, por la misma razón: «he quedado en 10 minutos» no aguanta
     # los cinco del brief-tick.
     _wa_vig_lanzar()
+    # Los recordatorios por persona: «cuando hable con Erik…» salta con su WhatsApp.
+    _recordar_wa_lanzar()
     # Lo pendiente de WhatsApp: cada WA_PEND_CADA_MIN, en su hilo, lo nuevo de cada chat.
     _wa_pend_lanzar()
     # Y el de Frigate: «hay alguien en el jardín» tampoco aguanta cinco minutos.
@@ -19590,6 +19924,7 @@ _ERROR_DE_RED = re.compile(
     r"|sslerror|ssleoferror|handshake"
     # Y el tercero que contesta, pero mal
     r"|bad gateway|gateway time-?out|service unavailable"
+    r"|graph respondi[oó] (?:429|5\d\d)\b"
     r"|devolvi[oó] 50[234]|\u2192 50[234]|\(50[234]\)"
     r"|(?:status|code|c[oó]digo|http)\W{0,3}50[234]\b",
     re.I)
@@ -23814,6 +24149,14 @@ def _j_llamar_a_alguien(nombre: str, mensaje: str, objetivo: str, contexto: str 
         return {"ok": False, "error": destino["error"]}
     c, propio = destino["contacto"], destino["propio"]
     tel = c["telefono"]
+    if not propio and not recado:
+        # «La próxima vez que hables con Erik, dile…»: se lo dice Jarvis en esta llamada, y a
+        # Mikel le llega el aviso de que se lo ha dicho (ver «Recordatorios por sitio o por
+        # persona»). Lo escribió Mikel, así que va en el encargo y no como dato ajeno.
+        recuerdos = _recordar_por_persona(tel, c["nombre"], "llamada")
+        if recuerdos:
+            objetivo += (" Además, de parte de Mikel, díselo en cuanto encaje: "
+                         + "; ".join(f"«{r}»" for r in recuerdos) + ".")
 
     tid = str(uuid.uuid4())
     apertura = _apertura_tercero(c["pila"], mensaje, propio)
@@ -24293,8 +24636,14 @@ def telefono_a_tres(request: Request, body: ATresIn):
             if _terceros[viejo]["estado"] not in ("llamando", "hablando"):
                 del _terceros[viejo]
     logger.info("A tres: llamando a un contacto (%s)", tid)
+    # Lo que Mikel pidió recordar al hablar con esta persona: le llega al móvil, y va en la
+    # respuesta para que la voice-app pueda decírselo al conectar (hoy no lo lee: parche
+    # pendiente, ver «Recordatorios por sitio o por persona» en docs/JARVIS.md).
+    recuerdos = _recordar_por_persona(c["telefono"], c["nombre"], "a_tres")
     return {"ok": True, "tid": tid, "nombre": c["nombre"], "pila": c["pila"],
-            "telefono": c["telefono"]}
+            "telefono": c["telefono"],
+            **({"recordatorio": "Señor, me pidió que le recordara: " + "; ".join(recuerdos)}
+               if recuerdos else {})}
 
 
 class ATresTurno(BaseModel):
@@ -24994,6 +25343,14 @@ def _recado_tras_llamada(mision: dict, texto: str) -> None:
     if not filas:
         return
     fila = filas[0]
+    if fila.get("estado") in ("abandonado", "hecho"):
+        # Lo cerraron mientras sonaba (`recado_dejar` con la llamada en marcha): se le cuenta
+        # cómo acabó, pero ni se juzga ni se reprograma. Antes, una llamada sin éxito lo
+        # volvía a poner «activo» segundos después del «déjalo» (#345).
+        logger.info("Recados: %s ya estaba %s al colgar %s", fila["id"], fila["estado"],
+                    mision["tid"])
+        _notificar(f"🗂 {fila['asunto']}", f"{texto} El recado ya estaba cerrado: no vuelvo a llamar.")
+        return
     entrada = {"cuando": datetime.now(timezone.utc).isoformat(), "que": texto[:300]}
     hablo = mision["estado"] == "hecha" and mision["fin"] != "buzón de voz" \
         and any(t["quien"] == "otro" for t in mision.get("turnos") or [])
@@ -25291,7 +25648,7 @@ _MISION_LEER = frozenset({
     "estado_pc", "ideas", "moodle_entregas", "resumen_del_dia", "mis_recordatorios",
     "mis_alarmas", "mis_vigilancias", "casa_dispositivos", "casa_leer", "jellyfin_seguir",
     "jellyfin_novedades", "jellyfin_buscar", "cine_proponer", "pelis_buscar",
-    "pelis_descargas", "pelis_versiones", "series_buscar", "series_descargas",
+    "pelis_descargas", "pelis_versiones", "pelis_limpieza", "series_buscar", "series_descargas",
     "series_versiones", "indexadores_estado", "whatsapp_chats", "whatsapp_leer",
     "whatsapp_pendientes", "whatsapp_programados", "llamadas_a_otros", "recados",
     "vida_buscar", "investigaciones", "buscar_documentos", "leer_documento", "github_prs",
@@ -26032,6 +26389,138 @@ def _j_mision_decir(mision: str, texto: str) -> dict:
         return {"ok": False, "error": "No he podido pasárselo ahora mismo."}
     return {"ok": True, "mision": str(fila["id"])[:8], "objetivo": fila.get("objetivo"),
             "nota": "Lo tendrá en cuenta en su siguiente paso, en unos minutos."}
+
+
+# ── FRICCIÓN: dónde tropezó Jarvis (2026-12-10) ───────────────────────────────
+# Cada turno del chat y de Telegram que roza —te repites, le corriges, dice que no se te
+# contestó, una herramienta falla, tarda de más, pide botón para algo que no es
+# irreversible, el motor no contesta— deja UNA fila en `jarvis_friccion`: el momento, no
+# la conversación. Por la noche, `evals/friccion_noche.py` (en caja) las junta con los
+# roces del teléfono, escribe los casos de examen que se deducen de ahí y los pasa por el
+# Qwen. Diseño en «Fricción», `docs/EVALS.md`; los detectores, en `backend/friccion.py`.
+#
+# Lo que no es obvio:
+#  - **No es guardar el historial** (descartado a propósito, `docs/IDEAS.md`). Solo se
+#    escribe si hay roce, solo las dos frases que lo explican, recortadas, y se purga a
+#    los `FRICCION_RETENCION_DIAS`. Lo que se usó en el turno anterior se recuerda en
+#    memoria (`_friccion_recientes`), como la ventana de Telegram: un reinicio se lo lleva.
+#  - **Mirar no puede costar la respuesta**: todo va en un `try` y el POST, en un hilo.
+#  - **Los errores de herramienta** se recogen en `_jarvis_despachar` por una `contextvar`
+#    que solo existe durante el turno. Las herramientas que Claude Code pide por
+#    `/mcp/chat` van en otra petición y no se ven aquí (sí sus nombres, en `herramientas`).
+#  - **Nace apagado** (`FRICCION=0`), y sin la migración `20261210_jarvis_friccion` se
+#    avisa una vez y no se insiste.
+FRICCION                = _flag("FRICCION", "0")
+FRICCION_URL            = f"{SUPABASE_URL}/rest/v1/jarvis_friccion"
+FRICCION_RETENCION_DIAS = int(os.getenv("FRICCION_RETENCION_DIAS", "14"))
+_friccion_errores: contextvars.ContextVar[Optional[list]] = contextvars.ContextVar(
+    "friccion_errores", default=None)
+# (boca, instante, mensaje normalizado, herramientas): para saber qué se usó la vez
+# anterior que se pidió lo mismo. El historial que trae el turno solo tiene el texto.
+_friccion_recientes: deque = deque(maxlen=40)
+_friccion_estado = {"sin_tabla": False, "purgado": ""}
+
+
+def _friccion_irreversible() -> Optional[tuple]:
+    """(herramientas, dominios de la casa) que SÍ se confirman, del núcleo. None si no se
+    puede leer: entonces no se juzga ningún botón, mejor que marcarlos todos."""
+    try:
+        # Por `cargar_nucleo`, el único sitio que abre el núcleo (lo exige test_anticipa).
+        irr = anticipa.cargar_nucleo().get("irreversible") or {}
+        return frozenset(irr.get("herramientas") or []), tuple(irr.get("dominios_casa") or [])
+    except Exception:   # noqa: BLE001 — sin núcleo, sin este detector
+        return None
+
+
+_FRICCION_IRREVERSIBLE = _friccion_irreversible()
+
+
+def _friccion_herramienta(nombre: str, resultado) -> None:
+    """Lo llama `_jarvis_despachar`: si estamos dentro de un turno y la herramienta ha
+    devuelto un error, se anota. Fuera de un turno no hace nada."""
+    errores = _friccion_errores.get()
+    if errores is None or not isinstance(resultado, dict):
+        return
+    if resultado.get("error") or resultado.get("ok") is False:
+        texto = resultado.get("error") or resultado.get("detalle") or resultado.get("mensaje") or "ok: false"
+        errores.append((nombre, friccion.recortar(texto, 160)))
+
+
+def _friccion_se_confirma(pendiente) -> bool:
+    """Si lo propuesto con botón es de lo irreversible del núcleo (o una entidad de la casa
+    de un dominio que siempre se confirma, como una cerradura)."""
+    herramientas, dominios = _FRICCION_IRREVERSIBLE
+    nombre = (pendiente or {}).get("herramienta", "")
+    if nombre in herramientas:
+        return True
+    valores = json.dumps((pendiente or {}).get("argumentos") or {}, ensure_ascii=False)
+    return any(f'"{d}.' in valores for d in dominios)
+
+
+def _friccion_turno(body, resultado, segundos: float, errores: list) -> None:
+    """Mira un turno recién contestado y, si rozó, guarda el momento. Nunca lanza."""
+    try:
+        boca = _boca_actual.get()
+        if boca == "chat" and getattr(body, "voz", False):
+            boca = "voz"
+        mensaje = jacobo.sin_hora(body.mensaje.strip())
+        herramientas = list((resultado or {}).get("herramientas") or [])
+        ahora = time.monotonic()
+        previo_u = next((t.texto for t in reversed(body.historial) if t.rol == "user"), "")
+        previo_a = next((t.texto for t in reversed(body.historial) if t.rol == "assistant"), "")
+        anterior = ({"mensaje": jacobo.sin_hora(previo_u), "respuesta": previo_a}
+                    if previo_u else None)
+        usadas_antes: list = []
+        if anterior:
+            clave = friccion.normalizar(anterior["mensaje"])
+            for b, cuando, norm, usadas in reversed(_friccion_recientes):
+                if b == boca and norm == clave and ahora - cuando < friccion.VENTANA_REPITE_S:
+                    usadas_antes = usadas
+                    break
+        _friccion_recientes.append((boca, ahora, friccion.normalizar(mensaje), herramientas))
+
+        pendiente = (resultado or {}).get("pendiente")
+        if pendiente and (_FRICCION_IRREVERSIBLE is None or _friccion_se_confirma(pendiente)):
+            pendiente = None   # o no se puede juzgar, o el botón tocaba
+        turno = {
+            "boca": boca, "motor": (resultado or {}).get("motor") or getattr(body, "motor", "") or "",
+            "mensaje": mensaje, "respuesta": (resultado or {}).get("respuesta") or "",
+            "herramientas": herramientas, "errores": [e for _, e in errores],
+            "herramientas_con_error": list(dict.fromkeys(n for n, _ in errores)),
+            "pendiente": pendiente, "segundos": segundos,
+            "motor_aviso": (resultado or {}).get("motor_aviso") or "",
+        }
+        roces = friccion.detectar(turno, anterior)
+        if not roces:
+            return
+        fila = friccion.momento(turno, anterior, roces,
+                                ts=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                                herramientas_anteriores=usadas_antes,
+                                ajeno=bool((resultado or {}).get("_ajeno")))
+        threading.Thread(target=_friccion_guardar, args=(fila,), daemon=True,
+                         name="friccion").start()
+    except Exception as e:   # noqa: BLE001 — mirar no puede llevarse la respuesta
+        logger.warning("Fricción: no se pudo mirar el turno (%s)", e)
+
+
+def _friccion_guardar(fila: dict) -> None:
+    """El POST del momento y, una vez al día, la purga de lo que pasa de la retención."""
+    try:
+        r = http.post(FRICCION_URL, json=fila,
+                      headers={**supabase_headers(), "Prefer": "return=minimal"})
+        if r.status_code >= 300:
+            raise RuntimeError(f"Supabase devolvió {r.status_code}")
+        hoy = datetime.now(LOCAL_TZ).date().isoformat()
+        if _friccion_estado["purgado"] != hoy:
+            _friccion_estado["purgado"] = hoy
+            limite = (datetime.now(timezone.utc) - timedelta(days=FRICCION_RETENCION_DIAS)).isoformat()
+            http.delete(f"{FRICCION_URL}?ts=lt.{quote(limite, safe='')}", headers=supabase_headers())
+    except Exception as e:   # noqa: BLE001
+        # Se avisa una vez, como la anticipación: sin la tabla, cada turno lo repetiría.
+        if not _friccion_estado["sin_tabla"]:
+            logger.warning("Fricción: no se pudo guardar el momento (%s). ¿Falta la "
+                           "migración 20261210_jarvis_friccion?", e)
+        _friccion_estado["sin_tabla"] = True
 
 
 # ── JARVIS QUE SE ANTICIPA (fase 1, 2026-11-15) ───────────────────────────────
@@ -27097,7 +27586,7 @@ def _agenda_rara_si_toca() -> dict:
         logger.info("Agenda rara: llamada con %d citas hasta el %s", len(sel), hasta)
         return {"agenda_rara": len(sel)}
     try:
-        http.delete(f"{AVISOS_LLAMADAS_URL}?aviso_id=eq.{rid}", headers=supabase_headers())
+        http.delete(f"{AVISOS_LLAMADAS_URL}?aviso_id=eq.{quote(rid, safe='')}", headers=supabase_headers())
     except Exception as e:
         logger.warning("Agenda rara: no se pudo devolver la reserva (%s)", e)
     return {}
@@ -28171,12 +28660,13 @@ def _responder_pregunta(pid: str, n: int) -> dict:
 PREGUNTAS_ACCIONES           = {"crear_evento", "editar_evento", "borrar_evento",
                                 "reservar_bloques", "crear_tarea", "borrar_idea",
                                 "pelis_pedir", "pelis_borrar", "jellyfin_reproducir",
-                                "series_pedir", "series_borrar",
+                                "series_pedir", "series_borrar", "pelis_limpiar",
                                 "whatsapp_enviar", "whatsapp_programar", "poner_alarma",
                                 "garaje", "recado_seguir", "llamar_a_alguien"}
 # Lo que no es del calendario lleva su propio dibujo en el móvil: «📅 ¿Lo hago?» encima
 # de «Borrar El padrino» despista.
 PREGUNTAS_EMOJI              = {"poner_alarma": "⏰", "pelis_pedir": "🎬", "pelis_borrar": "🎬",
+                                "pelis_limpiar": "🎬",
                                 "series_pedir": "📺", "series_borrar": "📺",
                                 "jellyfin_reproducir": "🎬", "whatsapp_enviar": "💬",
                                 "whatsapp_programar": "💬", "garaje": "🚗", "recado_seguir": "🗂",
@@ -28466,7 +28956,8 @@ def _args_de(herramienta: str, args: dict) -> dict:
     for k, v in (args or {}).items():
         if k not in declarados or v in (None, ""):
             continue
-        if declarados[k].get("type") == "array" and                 (declarados[k].get("items") or {}).get("type") == "string":
+        if (declarados[k].get("type") == "array"
+                and (declarados[k].get("items") or {}).get("type") == "string"):
             # Una lista de ids (`idea_ids`): cada uno como texto corto, con su tope.
             tope = int(declarados[k].get("maxItems") or 20)
             limpios[k] = [str(x)[:64] for x in v[:tope + 1]] if isinstance(v, list) else []
@@ -28583,6 +29074,8 @@ def _lo_hecho(herramienta: str, args: dict, resultado: Optional[dict] = None) ->
         return f"{nombre}: {r.get('nota') or 'pedida a Radarr.'}"
     if herramienta == "pelis_borrar":
         return f"Borrada {r.get('borrada') or 'la película'}."
+    if herramienta == "pelis_limpiar":
+        return r.get("dile_al_usuario_literalmente") or "Hecho."
     if herramienta == "series_pedir":
         nombre = r.get("pedida") or r.get("buscando") or r.get("ya_estaba") or "La serie"
         return f"{nombre}: {r.get('nota') or 'pedida a Sonarr.'}"
@@ -32926,6 +33419,274 @@ def _j_leer_briefing(fecha=None) -> dict:
     }
 
 
+# ── PRE-MORTEM DEL DÍA (2026-12-10) ───────────────────────────────────────────
+# «Jarvis, ¿qué puede salir mal hoy?». Cada fuente ya avisa de lo suyo por separado («Sal
+# ya», «no llegas», la firma de malestar); esto CRUZA todas a la vez —calendario y clases,
+# trayectos con tráfico, lluvia por horas, la noche y las señales del Watch, las baterías
+# que importan, lo prometido por WhatsApp para hoy y las tareas que vencen— y por cada
+# punto donde el día se rompe propone UNA acción que ya es una herramienta de Jarvis.
+#
+# La lógica es pura y vive en `backend/premortem.py`; aquí solo se reúne el dato. Tres
+# reglas del enganche:
+#  - **Cada fuente cae por su cuenta** y lo que no se pudo mirar va en `sin_mirar`: un
+#    calendario caído no es un día tranquilo, y sin Maps no se afirma que no llegas.
+#  - **De WhatsApp solo entran con quién y el plazo**, nunca el «qué»: lo escribió otra
+#    persona y lo resumió un modelo. Así la herramienta no trae texto ajeno al turno.
+#  - **Nada se hace desde aquí.** La herramienta es de solo lectura; la acción la propone
+#    el modelo con una pregunta y, con el «sí», llama a la herramienta que la hace, con
+#    su propia confirmación si la lleva.
+# Ver docs/PREMORTEM.md.
+BRIEF_PREMORTEM = _flag("BRIEF_PREMORTEM", "0")
+# Cuántos trayectos se miden como mucho con Maps por pre-mortem (cada uno es una llamada
+# de pago). Solo se piden los de citas seguidas en sitios distintos con menos de
+# `PREMORTEM_TRAYECTO_HUECO_MAX` minutos entre medias: con más hueco no hay riesgo.
+PREMORTEM_TRAYECTOS_MAX = int(os.getenv("PREMORTEM_TRAYECTOS_MAX", "4"))
+PREMORTEM_TRAYECTO_HUECO_MAX = 90
+# Las baterías que importan, como `SALIR_CASA_ENTIDADES`: una lista blanca de
+# `entity_id` (o `entity_id|Nombre`), porque una casa trae decenas de sensores con
+# batería y casi ninguno rompe el día. Vacía, la regla no corre.
+PREMORTEM_BATERIAS = tuple(
+    b.strip() for b in os.getenv("PREMORTEM_BATERIAS", "").split(",") if b.strip()
+)
+
+
+def _premortem_eventos(fecha: date, eventos=None, clases=None) -> tuple:
+    """(eventos de `fecha`, eventos del día siguiente, estado) en el formato del motor.
+
+    `eventos`/`clases` permiten reutilizar lo que el resumen diario ya ha leído. Sin
+    calendario no hay pre-mortem que valga: devuelve None y quien llama lo dice.
+    """
+    if eventos is None or clases is None:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_ev = pool.submit(get_events, credentials=None)
+            f_cl = pool.submit(get_class_events, credentials=None)
+            try:
+                crudo_ev = f_ev.result()
+            except Exception as e:
+                logger.warning("Pre-mortem: Outlook no respondió (%s)", _causa(e))
+                crudo_ev = None
+            try:
+                crudo_cl = f_cl.result()
+            except Exception as e:
+                logger.warning("Pre-mortem: el calendario de clases no respondió (%s)", _causa(e))
+                crudo_cl = None
+        if not isinstance(crudo_ev, dict) or "error" in crudo_ev:
+            return None, None, {"calendario": "Outlook no ha respondido"}
+        estado = {"calendario": "ok"}
+        if not isinstance(crudo_cl, dict) or "error" in crudo_cl:
+            estado["clases"] = "el calendario de clases no ha respondido"
+            crudo_cl = {}
+        eventos = crudo_ev.get("events") or []
+        clases = crudo_cl.get("events") or []
+    else:
+        estado = {"calendario": "ok"}
+
+    trabajo = (WA_PREP_TITULO or "").lower()
+    dias = {fecha: [], fecha + timedelta(days=1): []}
+    for fuente, lista in (("outlook", eventos), ("clases", clases)):
+        for ev in lista or []:
+            try:
+                ini = _j_local(ev.get("start") or "")
+                fin = _j_local(ev.get("end") or "")
+            except (ValueError, TypeError, AttributeError):
+                continue
+            if ini.date() not in dias:
+                continue
+            titulo = str(ev.get("title") or "")
+            # El trabajo, con las mismas reglas que la agenda fuera de lo común: el turno
+            # («NTT») y las sesiones que da a otros. No se mueve con un «sí».
+            plano = re.sub(r"\s+", " ", _sin_tildes(titulo).lower()).strip(" .,;:-")
+            es_trabajo = bool(_AGENDA_TRABAJO.fullmatch(plano) or _AGENDA_DE_OTROS.search(plano)
+                              or (trabajo and trabajo in titulo.lower()))
+            dias[ini.date()].append({
+                "id": ev.get("id") or "", "titulo": titulo.replace(ENTREGAS_MARKER, "").strip(),
+                "ini": ini, "fin": fin, "lugar": ev.get("location") or "",
+                "todo_el_dia": bool(ev.get("isAllDay")), "fuente": fuente,
+                "entrega": ENTREGAS_MARKER in titulo,
+                "tipo": "trabajo" if es_trabajo else None,
+                "deporte": ev.get("tipo") == "deporte" and not es_trabajo,
+                # Solo cuenta si es una reunión SUYA con gente: mover la de otro ni se puede.
+                "con_gente": bool(ev.get("invitados")) or ev.get("organizo") is False,
+            })
+    return dias[fecha], dias[fecha + timedelta(days=1)], estado
+
+
+def _premortem_trayectos(eventos: list) -> tuple:
+    """{(id_a, id_b): minutos} de las citas seguidas en sitios distintos, con Maps."""
+    if not GOOGLE_MAPS_API_KEY:
+        return {}, "sin clave de Google Maps: no sé si te da tiempo de un sitio a otro"
+    con_sitio = sorted((e for e in eventos if (e.get("lugar") or "").strip()
+                        and not e.get("todo_el_dia")), key=lambda e: e["ini"])
+    trayectos, pedidos, fallos = {}, 0, 0
+    for a, b in zip(con_sitio, con_sitio[1:]):
+        if a["lugar"].strip() == b["lugar"].strip() or b["ini"] < a["fin"]:
+            continue
+        if (b["ini"] - a["fin"]).total_seconds() / 60 > PREMORTEM_TRAYECTO_HUECO_MAX:
+            continue
+        if pedidos >= PREMORTEM_TRAYECTOS_MAX:
+            break
+        pedidos += 1
+        salida = _hora_salida(b["lugar"], b["ini"].isoformat(), origen=a["lugar"])
+        if not salida:
+            fallos += 1
+            continue
+        trayectos[(a["id"], b["id"])] = max(0, int((b["ini"] - salida).total_seconds() // 60))
+    estado = "ok" if not fallos else f"{fallos} trayecto(s) sin medir (Maps no contestó)"
+    return trayectos, estado
+
+
+def _premortem_lluvia(fecha: date) -> tuple:
+    """Probabilidad de lluvia por horas de ese día (Open-Meteo, gratis), o el máximo del
+    día si el dato por horas no llega."""
+    coords = coords_presencia()
+    lat, lon = coords if coords else (WEATHER_LAT, WEATHER_LON)
+    try:
+        r = http.get("https://api.open-meteo.com/v1/forecast", params={
+            "latitude": lat, "longitude": lon, "hourly": "precipitation_probability",
+            "timezone": "auto", "start_date": fecha.isoformat(), "end_date": fecha.isoformat(),
+        }, timeout=10)
+        if r.status_code < 300:
+            horas = r.json().get("hourly") or {}
+            por_hora = {}
+            for t, p in zip(horas.get("time") or [], horas.get("precipitation_probability") or []):
+                if isinstance(p, (int, float)) and str(t).startswith(fecha.isoformat()):
+                    por_hora[int(str(t)[11:13])] = int(p)
+            if por_hora:
+                return {"lluvia_por_hora": por_hora}, "ok"
+    except (requests.RequestException, ValueError, TypeError) as e:
+        logger.warning("Pre-mortem: la lluvia por horas no llegó (%s)", e)
+    clima = _brief_clima()
+    if clima.get("lluvia_prob") is not None and fecha == _ahora_local().date():
+        return {"lluvia_prob_max": clima["lluvia_prob"]}, "ok"
+    return {}, "el tiempo no ha respondido"
+
+
+def _premortem_baterias() -> tuple:
+    if not PREMORTEM_BATERIAS:
+        return {}, None
+    estados, _ = _ha_estados_vivos()
+    if estados is None:
+        return {}, "Home Assistant no responde en directo"
+    salida = []
+    for entrada in PREMORTEM_BATERIAS:
+        entidad, _, nombre = entrada.partition("|")
+        valor = estados.get(entidad.strip())
+        if isinstance(valor, dict):
+            valor = valor.get("state")
+        try:
+            nivel = int(float(valor))
+        except (TypeError, ValueError):
+            continue
+        salida.append({"nombre": nombre.strip() or entidad.strip(), "nivel": nivel})
+    return {"baterias": salida}, "ok"
+
+
+def _premortem_compromisos(fecha: date) -> tuple:
+    """Lo prometido por WhatsApp con plazo ese día: con quién y a qué hora, sin el qué."""
+    if not WHATSAPP_PENDIENTES:
+        return [], None
+    items = [p for p in _wa_pend_abiertos("") if p.get("plazo") == fecha.isoformat()]
+    nombres = _wa_pend_nombres(items) if items else {}
+    return [{"con": nombres.get(p["chat"]) or "alguien", "plazo": p["plazo"],
+             "hora": p.get("hora") or ""} for p in items], "ok"
+
+
+def _premortem_reunir(fecha: date, eventos=None, clases=None) -> Optional[dict]:
+    """El día entero, listo para `premortem.analizar`. None si no hay calendario."""
+    del_dia, siguiente, fuentes = _premortem_eventos(fecha, eventos, clases)
+    if del_dia is None:
+        return None
+    ahora = _ahora_local()
+    dia = {"fecha": fecha, "ahora": ahora, "eventos": del_dia, "eventos_manana": siguiente,
+           "config": {"titulo_trabajo": WA_PREP_TITULO or ""}}
+
+    def _cada_una(nombre, fn):
+        # Una fuente caída no tumba el pre-mortem: se apunta y se sigue.
+        try:
+            valor, estado = fn()
+        except Exception as e:
+            logger.warning("Pre-mortem: %s falló (%s)", nombre, _causa(e))
+            return None, "no ha respondido"
+        return valor, estado
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        trabajos = {
+            "trafico":     pool.submit(_cada_una, "trafico", lambda: _premortem_trayectos(del_dia)),
+            "clima":       pool.submit(_cada_una, "clima", lambda: _premortem_lluvia(fecha)),
+            "casa":        pool.submit(_cada_una, "casa", _premortem_baterias),
+            "whatsapp":    pool.submit(_cada_una, "whatsapp", lambda: _premortem_compromisos(fecha)),
+            "salud":       pool.submit(_cada_una, "salud", lambda: (_brief_salud(), "ok")),
+        }
+        if fecha == ahora.date():
+            trabajos["sueno"] = pool.submit(_cada_una, "sueno", lambda: (_j_sueno(2), "ok"))
+        if TAREAS_TODO:
+            trabajos["tareas"] = pool.submit(_cada_una, "tareas", lambda: (_todo_pendientes(), "ok"))
+        hecho = {k: f.result() for k, f in trabajos.items()}
+
+    for k, (valor, estado) in hecho.items():
+        if estado is not None:
+            fuentes[k] = estado
+    dia["trayectos"] = hecho["trafico"][0] or {}
+    dia["clima"] = hecho["clima"][0] or {}
+    dia["casa"] = hecho["casa"][0] or {}
+    dia["compromisos"] = hecho["whatsapp"][0] or []
+    salud = hecho["salud"][0] or {}
+    dia["recuperacion"] = {k: salud.get(k) for k in ("fc_reposo", "hrv", "respiracion")}
+    if "sueno" in hecho:
+        noches = (hecho["sueno"][0] or {}).get("noches") or []
+        # La noche se fecha por el día en que te despiertas: solo vale la de hoy.
+        hoy = [n for n in noches if n.get("fecha") == fecha.isoformat() and n.get("horas")]
+        dia["sueno"] = {"horas_anoche": hoy[-1]["horas"]} if hoy else {}
+        if not hoy:
+            fuentes["sueno"] = "no ha llegado la noche de hoy del reloj"
+    else:
+        fuentes["sueno"] = "es otro día: la noche todavía no ha pasado"
+    if "tareas" in hecho:
+        dia["tareas"] = [{"titulo": t.get("titulo"), "vence": t.get("fecha")}
+                         for t in hecho["tareas"][0] or []]
+    dia["fuentes"] = fuentes
+    return dia
+
+
+def _j_premortem_dia(dia: str = "") -> dict:
+    """Herramienta: el pre-mortem de hoy (o de mañana)."""
+    ahora = _ahora_local()
+    texto = str(dia or "").strip().lower()
+    if texto in ("", "hoy"):
+        fecha = ahora.date()
+    elif texto in ("mañana", "manana"):
+        fecha = ahora.date() + timedelta(days=1)
+    elif _DATE_RE.match(texto):
+        try:
+            fecha = datetime.strptime(texto, "%Y-%m-%d").date()
+        except ValueError:
+            return {"ok": False, "motivo": "Esa fecha no existe"}
+    else:
+        return {"ok": False, "motivo": "Dime hoy, mañana o una fecha YYYY-MM-DD"}
+    if not ahora.date() <= fecha <= ahora.date() + timedelta(days=1):
+        return {"ok": False, "motivo": "El pre-mortem es de hoy o de mañana: más allá, el "
+                                      "tráfico y el tiempo no dicen nada todavía"}
+    datos = _premortem_reunir(fecha)
+    if datos is None:
+        return {"ok": False, "error": "No he podido leer tu calendario",
+                "dile_al_usuario_literalmente": "No he podido leer su calendario, señor: sin "
+                                                "él no le digo que el día esté despejado."}
+    salida = premortem.analizar(datos)
+    salida["ok"] = True
+    salida["como_contarlo"] = (
+        "Empieza por el resumen y el peor riesgo con su porqué (los números, no adjetivos). "
+        "Por cada riesgo ofrece SOLO su acción, con su `frase` como única pregunta. Si dice "
+        "que sí, llama a la herramienta de `accion.herramienta` con `accion.argumentos` tal "
+        "cual, sin cambiar horas ni ids. Si hay `sin_mirar`, dilo: no lo des por bueno.")
+    return salida
+
+
+def _brief_premortem(eventos: list, clases: list) -> dict:
+    """El pre-mortem para el correo de la mañana, con los eventos que el correo ya leyó."""
+    datos = _premortem_reunir(_ahora_local().date(), eventos, clases)
+    return premortem.analizar(datos) if datos else {}
+
+
 # ── El briefing, leído en voz alta por teléfono ──────────────────────────────
 # «Léeme el briefing» por teléfono no podía salir bien: claude-phone deja 40 palabras por
 # respuesta (y tira lo que pase de 60), y aunque no lo hiciera, que el modelo repitiera
@@ -33546,6 +34307,67 @@ def tele_tablero(request: Request):
     if _tablero_cache["datos"] is None or time.time() - _tablero_cache["ts"] > _TABLERO_SEG:
         _tablero_cache.update(ts=time.time(), datos=_tablero())
     return _tablero_cache["datos"]
+
+
+# ── La constelación (2026-12-10) ───────────────────────────────────────────────
+# La infraestructura de casa como una red viva en la vista J.A.R.V.I.S.: caja y jacobo de
+# núcleos y sus servicios alrededor, cada uno con su salud y su actividad. Todo sale del
+# Prometheus de caja (el que mide las dos máquinas, etiqueta `maquina`); la lógica pura y
+# las consultas están en `backend/constelacion.py`. Sin `PROMETHEUS_URL`, apagada.
+#
+# Lo que NO sale: IPs (la etiqueta `instance` lleva las de la LAN y Tailscale), ids de
+# cgroup ni nombres raros. La respuesta viaja por internet y el repositorio es público.
+PROMETHEUS_URL = os.getenv("PROMETHEUS_URL", "").rstrip("/")
+# 10 s: Prometheus mira cada 30, así que más a menudo no hay nada nuevo que enseñar, y la
+# vista abierta en dos pantallas no lanza 23 consultas cada una.
+_CONSTELACION_SEG = 10
+_constelacion_cache: dict = {"ts": 0.0, "datos": None}
+_constelacion_lock = threading.Lock()
+
+
+def _prom_consulta(consulta: str) -> list:
+    """Una consulta instantánea a Prometheus: la lista `result`, o [] si falla."""
+    try:
+        r = http.get(f"{PROMETHEUS_URL}/api/v1/query", params={"query": consulta}, timeout=5)
+        d = r.json() if r.status_code == 200 else {}
+    except (requests.RequestException, ValueError) as e:
+        logger.info("Constelación: Prometheus no contesta (%s)", type(e).__name__)
+        return []
+    if not isinstance(d, dict) or d.get("status") != "success":
+        return []
+    res = (d.get("data") or {}).get("result")
+    return res if isinstance(res, list) else []
+
+
+def _constelacion() -> dict:
+    if not PROMETHEUS_URL:
+        return {"ok": False, "motivo": "Falta PROMETHEUS_URL en el backend"}
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futuros = {k: pool.submit(_prom_consulta, q) for k, q in constelacion.CONSULTAS.items()}
+        datos = {k: f.result() for k, f in futuros.items()}
+    if not datos.get("up"):
+        return {"ok": False, "motivo": "Prometheus no contesta"}
+    try:
+        durmiendo = _jacobo_durmiendo()
+    except Exception:
+        durmiendo = False
+    try:
+        caidos = set(_servicios_caidos())
+    except Exception:
+        caidos = set()
+    return constelacion.construir(datos, ahora_ts=time.time(), jacobo_durmiendo=durmiendo,
+                                  caidos_vigia=caidos)
+
+
+@app.get("/jarvis/constelacion")
+def jarvis_constelacion(_: dict = Depends(verify_token)):
+    """La constelación de la vista: núcleos, servicios y enlaces con su salud y su actividad.
+    Diez segundos en memoria; un fallo de Prometheus sale como `ok: false`, nunca como 5xx."""
+    with _constelacion_lock:
+        if (_constelacion_cache["datos"] is None
+                or time.time() - _constelacion_cache["ts"] > _CONSTELACION_SEG):
+            _constelacion_cache.update(ts=time.time(), datos=_constelacion())
+        return _constelacion_cache["datos"]
 
 
 class TelefonoCasaIn(BaseModel):
@@ -34389,9 +35211,17 @@ def _j_borrar_idea(idea_id: str = "", idea_ids: Optional[list] = None) -> dict:
         return {"ok": False, "motivo": f"Como mucho {BORRAR_IDEAS_MAX} de una vez."}
     if not all(re.match(_UUID_PATTERN, i) for i in ids):
         return {"ok": False, "motivo": "Ese id no tiene forma de UUID; sácalo de `ideas`"}
-    for i in ids:
-        delete_idea(idea_id=i, credentials=None)
-    return {"ok": True, "id": ids[0]} if len(ids) == 1 else {"ok": True, "borradas": ids}
+    if len(ids) == 1:
+        delete_idea(idea_id=ids[0], credentials=None)
+        return {"ok": True, "id": ids[0]}
+    # Varias, en UNA petición: PostgREST la hace en una sola sentencia, así que o se borran
+    # todas o ninguna. Con un DELETE por nota, un fallo en la segunda dejaba la primera
+    # borrada y la herramienta contestaba «no se pudo» sin decir cuál se perdió (#347).
+    r = http.delete(f"{SUPABASE_URL}/rest/v1/ideas?id=in.({','.join(ids)})",
+                    headers=supabase_headers())
+    if r.status_code >= 300:
+        raise _supabase_error(r)
+    return {"ok": True, "borradas": ids}
 
 
 # ── Jarvis: acceso a internet ────────────────────────────────────────────────
@@ -35873,6 +36703,14 @@ FRIGATE_AVISOS_SIEMPRE  = os.getenv("FRIGATE_AVISOS_SIEMPRE", "") == "1"
 FRIGATE_AVISO_PUNTOS    = float(os.getenv("FRIGATE_AVISO_PUNTOS", "0.72"))
 FRIGATE_AVISO_PAUSA_MIN = int(os.getenv("FRIGATE_AVISO_PAUSA_MIN", "10"))
 FRIGATE_VIG_CADA_SEG    = 50
+# Con Frigate caído, el vigía espera el doble tras cada fallo, hasta este tope (2026-12-10:
+# estuvo 47 h parado y el vigía lo apuntó 1.440 veces al día, una por minuto).
+FRIGATE_VIG_MAX_SEG     = int(os.getenv("FRIGATE_VIG_MAX_SEG", str(30 * 60)))
+# El mando de jacobo (HomeLab, `jacobo/frigate/mando/`): enciende y apaga el contenedor de
+# Frigate, que desde el 2026-12-08 vive apagado. Sin las dos, el vigía no lo toca.
+FRIGATE_MANDO_URL       = os.getenv("FRIGATE_MANDO_URL", "").rstrip("/")
+FRIGATE_MANDO_TOKEN     = os.getenv("FRIGATE_MANDO_TOKEN", "")
+FRIGATE_MANDO_PAUSA_SEG = 10 * 60
 FRIGATE_JWT_HORAS       = 12
 REGLA_CAMARAS           = "camaras"
 _FRIGATE_CAMARA_RE      = re.compile(r"^[a-z0-9_]{1,32}$")
@@ -35894,6 +36732,13 @@ _frigate_lock = threading.Lock()
 _frigate_vig_lock = threading.Lock()
 _frigate_vig_corriendo = False
 _frigate_vig_ultima = 0.0
+# La salud de Frigate vista por el vigía. `caido_desde`: cuándo empezó la caída (0 = no
+# está caído); `fallos`: cuántas miradas seguidas han fallado (de ahí la espera);
+# `proxima`: antes de esto el vigía no vuelve a mirar; `contacto`: la última vez que
+# Frigate contestó bien a cualquiera; `mando_ts`: el último pedido al mando; `encendido_por_mi`:
+# si lo encendió el vigía (solo entonces lo apaga él).
+_frigate_salud: dict = {"caido_desde": 0.0, "fallos": 0, "proxima": 0.0, "contacto": 0.0,
+                        "mando_ts": 0.0, "encendido_por_mi": False}
 _frigate_vistos: dict = {}           # id de evento → cuándo se vio (para no repetir)
 _frigate_ultimo_aviso: dict = {}     # (cámara, etiqueta) → epoch del último aviso
 
@@ -35934,6 +36779,7 @@ def _frigate_get(ruta: str, params: Optional[dict] = None):
             continue
         if r.status_code != 200:
             raise RuntimeError(f"Frigate contestó {r.status_code}")
+        _frigate_salud["contacto"] = time.time()
         return r.json()
     raise RuntimeError("Frigate no acepta el token")
 
@@ -36331,16 +37177,102 @@ def _frigate_reglas_pasada(reglas: list) -> int:
     return disparadas
 
 
+def _frigate_hora_corta(ts: float) -> str:
+    return datetime.fromtimestamp(ts, LOCAL_TZ).strftime("%d/%m %H:%M")
+
+
+def _frigate_mando(accion: str) -> Optional[dict]:
+    """POST al mando de jacobo (`encender` o `apagar`). None si no está o no contesta."""
+    if not (FRIGATE_MANDO_URL and FRIGATE_MANDO_TOKEN):
+        return None
+    _frigate_salud["mando_ts"] = time.time()
+    try:
+        r = http.post(f"{FRIGATE_MANDO_URL}/{accion}", timeout=30,
+                      headers={"Authorization": f"Bearer {FRIGATE_MANDO_TOKEN}"})
+        datos = r.json() if r.status_code == 200 else None
+    except Exception as e:   # noqa: BLE001
+        logger.warning("Frigate: el mando de jacobo no contesta (%s)", type(e).__name__)
+        return None
+    if not (isinstance(datos, dict) and datos.get("ok")):
+        logger.warning("Frigate: el mando no pudo %s (%s)", accion, r.status_code)
+        return None
+    return datos
+
+
+def _frigate_vig_fallo(motivo: str, necesita: bool) -> None:
+    """Frigate no contesta. La caída se apunta UNA vez, con su hora; las miradas siguientes
+    se espacian (el doble cada vez, hasta FRIGATE_VIG_MAX_SEG) y callan. Si hay reglas de
+    cámara esperando y el mando está configurado, se le pide que lo encienda: desde el
+    2026-12-08 Frigate vive apagado y lo enciende quien lo necesita."""
+    ahora = time.time()
+    s = _frigate_salud
+    s["fallos"] += 1
+    if not s["caido_desde"]:
+        s["caido_desde"] = ahora
+        logger.warning("Frigate: no contesta (%s), caído desde las %s; el vigía mirará cada "
+                       "vez más espaciado (hasta %d min) y no lo repetirá", motivo,
+                       _frigate_hora_corta(ahora), FRIGATE_VIG_MAX_SEG // 60)
+    espera = min(FRIGATE_VIG_CADA_SEG * 2 ** min(s["fallos"] - 1, 16), FRIGATE_VIG_MAX_SEG)
+    if necesita and ahora - s["mando_ts"] >= FRIGATE_MANDO_PAUSA_SEG:
+        hecho = _frigate_mando("encender")
+        if hecho is not None:
+            if hecho.get("cambio"):
+                s["encendido_por_mi"] = True
+                logger.info("Frigate: estaba apagado y hay reglas de cámara; el vigía lo ha "
+                            "encendido con el mando")
+            # Tarda unos 20 s en estar listo: se vuelve a mirar al minuto, no al rato.
+            espera = FRIGATE_VIG_CADA_SEG
+    s["proxima"] = ahora + espera
+
+
+def _frigate_vig_bien() -> None:
+    s = _frigate_salud
+    if s["caido_desde"]:
+        minutos = int((time.time() - s["caido_desde"]) // 60)
+        logger.info("Frigate: vuelve a contestar tras %d min caído (desde las %s); el vigía "
+                    "vuelve a mirar cada minuto", minutos, _frigate_hora_corta(s["caido_desde"]))
+    s.update(caido_desde=0.0, fallos=0, proxima=0.0)
+
+
+def _frigate_vig_sin_nada() -> None:
+    """No queda nada que mirar: la caída deja de contar, y si Frigate lo encendió el vigía,
+    lo apaga (el mando lo pensó así: encendido solo mientras haga falta)."""
+    s = _frigate_salud
+    if s["caido_desde"]:
+        logger.info("Frigate: ya no hay reglas de cámara que mirar; el vigía deja de "
+                    "contar la caída (desde las %s)", _frigate_hora_corta(s["caido_desde"]))
+    s.update(caido_desde=0.0, fallos=0, proxima=0.0)
+    if s["encendido_por_mi"] and time.time() - s["mando_ts"] >= FRIGATE_MANDO_PAUSA_SEG:
+        if _frigate_mando("apagar") is not None:
+            s["encendido_por_mi"] = False
+            logger.info("Frigate: sin reglas de cámara; el vigía lo ha apagado con el mando")
+
+
+def _frigate_reglas_vivas(reglas: list) -> bool:
+    """Si alguna regla de cámara sigue en plazo (las caducadas las apaga la pasada)."""
+    ahora = time.time()
+    return any(_FRIGATE_CAMARA_RE.match(str((r.get("parametros") or {}).get("camara") or ""))
+               and float((r.get("parametros") or {}).get("hasta") or 0) >= ahora
+               for r in reglas)
+
+
 def _frigate_vig_hilo() -> None:
     global _frigate_vig_corriendo
+    inicio = time.time()
+    necesita = False
     try:
         reglas = _frigate_reglas_activas()
+        necesita = _frigate_reglas_vivas(reglas) or bool(_frigate_vig_camaras())
         if reglas:
             _frigate_reglas_pasada(reglas)
         if _frigate_vig_camaras():
             _frigate_vig_pasada()
+        if _frigate_salud["contacto"] >= inicio:
+            _frigate_vig_bien()
+        elif not necesita:
+            _frigate_vig_sin_nada()
     except Exception as e:   # noqa: BLE001 — el vigía no puede tumbar nada
-        logger.warning("Frigate: el vigía no pudo mirar (%s)", type(e).__name__)
+        _frigate_vig_fallo(type(e).__name__, necesita)
     finally:
         with _frigate_vig_lock:
             _frigate_vig_corriendo = False
@@ -36354,7 +37286,8 @@ def _frigate_vig_lanzar() -> None:
     if not _frigate_configurado():
         return
     with _frigate_vig_lock:
-        if _frigate_vig_corriendo or time.time() - _frigate_vig_ultima < FRIGATE_VIG_CADA_SEG:
+        if (_frigate_vig_corriendo or time.time() - _frigate_vig_ultima < FRIGATE_VIG_CADA_SEG
+                or time.time() < _frigate_salud["proxima"]):
             return
         _frigate_vig_corriendo, _frigate_vig_ultima = True, time.time()
     try:
@@ -37859,10 +38792,11 @@ def _peli_esperando_4k(m: dict, perfil_4k: Optional[int]) -> bool:
                 and m.get("hasFile") and 0 < _peli_resolucion_px(m) < 2160)
 
 
-def _radarr_raiz() -> str:
-    raices = [r for r in _arr_lista(_arr("radarr", "GET", "/rootfolder")) if r.get("path")]
+def _arr_raiz(servicio: str) -> str:
+    """La carpeta de destino de Radarr o Sonarr: la primera que tenga ruta."""
+    raices = [r for r in _arr_lista(_arr(servicio, "GET", "/rootfolder")) if r.get("path")]
     if not raices:
-        raise ArrNoContesta("Radarr no tiene carpeta de películas.")
+        raise ArrNoContesta(f"{servicio.capitalize()} no tiene carpeta de destino.")
     return str(raices[0]["path"])
 
 
@@ -37971,7 +38905,7 @@ def _j_pelis_pedir(tmdb_id, titulo: str, en_4k=False) -> dict:
             return {"ok": True, "buscando": _peli_nombre(m) + (" en 4K" if en_4k else ""),
                     "nota": "Ya estaba en Radarr: la está buscando otra vez."}
         nueva = {k: v for k, v in m.items() if k != "id"}
-        nueva.update(qualityProfileId=_radarr_perfil_id(en_4k), rootFolderPath=_radarr_raiz(),
+        nueva.update(qualityProfileId=_radarr_perfil_id(en_4k), rootFolderPath=_arr_raiz("radarr"),
                      monitored=True, minimumAvailability="released",
                      addOptions={"searchForMovie": True})
         _arr("radarr", "POST", "/movie", cuerpo=nueva)
@@ -38414,13 +39348,6 @@ def _j_series_pedir(tvdb_id, titulo: str, temporada=None, en_4k=False) -> dict:
                        if en_4k else "")}
 
 
-def _arr_raiz(servicio: str) -> str:
-    raices = [r for r in _arr_lista(_arr(servicio, "GET", "/rootfolder")) if r.get("path")]
-    if not raices:
-        raise ArrNoContesta(f"{servicio.capitalize()} no tiene carpeta de destino.")
-    return str(raices[0]["path"])
-
-
 def _j_series_versiones(tvdb_id, titulo: str, temporada=None) -> dict:
     """Qué hay ahora en los indexadores de una temporada, por resolución. Como
     pelis_versiones: busca de verdad, no baja nada y no da nombres de torrent."""
@@ -38731,6 +39658,330 @@ def _j_indexadores_flaresolverr(nombre: str) -> dict:
     return {"ok": True, "aviso": _AVISO_WEB, "indexador": prueba["nombre"],
             "ya_lo_tenia": ya_estaba, "funciona": prueba["funciona"],
             **({} if prueba["funciona"] else {"fallo": prueba["fallo"]})}
+
+
+# ── Pelis: limpieza del disco (2026-12-10) ───────────────────────────────────────
+# «¿Qué puedo borrar para hacer sitio?»: Jarvis cruza lo que hay en Radarr y Sonarr con lo
+# que ha visto cada perfil de Jellyfin (son cinco, y basta uno a medias para no tocar
+# nada) y propone qué borrar, por lo que libera y con su porqué. Las reglas son lógica
+# pura (`backend/limpieza.py`); aquí solo se leen los tres servicios y se borra lo
+# aprobado con los mismos `pelis_borrar` y `series_borrar` de siempre, que sacan el
+# fichero y dejan de vigilarlo para que no se vuelva a bajar.
+# Al aprobar se VUELVE A CALCULAR: si entre proponer y decir que sí alguien ha empezado
+# una película, ya no está en la lista y no se borra.
+PELIS_LIMPIEZA_MESES   = max(1, int(os.getenv("PELIS_LIMPIEZA_MESES", "6")))
+PELIS_LIMPIEZA_COLA_D  = max(1, int(os.getenv("PELIS_LIMPIEZA_COLA_DIAS", "7")))
+# tmdb_id separados por comas que no se proponen nunca: la lista de «quiero ver» que
+# Jellyfin no tiene (sus favoritos y «me gusta» ya cuentan solos).
+PELIS_LIMPIEZA_PROTEGIDAS = frozenset(
+    int(x) for x in re.findall(r"\d+", os.getenv("PELIS_LIMPIEZA_PROTEGIDAS", "")))
+_LIMPIEZA_MAX = 30
+_RES_DE_NOMBRE = re.compile(r"\b(2160p|4k|uhd|1080p|720p|576p|480p)\b", re.I)
+_IDIOMA_DE_NOMBRE = (("castellano", re.compile(r"castellano|spanish|español|\bspa\b|\besp\b", re.I)),
+                     ("inglés", re.compile(r"english|inglés|\beng\b", re.I)))
+
+
+def _jf_fecha(valor) -> Optional[datetime]:
+    """Las fechas de Jellyfin traen siete decimales y una Z; Python quiere seis."""
+    if not valor:
+        return None
+    texto = re.sub(r"(\.\d{6})\d+", r"\1", str(valor)).replace("Z", "+00:00")
+    try:
+        fecha = datetime.fromisoformat(texto)
+    except ValueError:
+        return None
+    return fecha if fecha.tzinfo else fecha.replace(tzinfo=timezone.utc)
+
+
+def _jf_vista(item: dict) -> dict:
+    ud = item.get("UserData") or {}
+    return {"visto": bool(ud.get("Played")), "ultima": _jf_fecha(ud.get("LastPlayedDate")),
+            "en_curso": bool(ud.get("PlaybackPositionTicks")) and not ud.get("Played"),
+            "favorito": bool(ud.get("IsFavorite")), "me_gusta": ud.get("Likes") is True}
+
+
+def _res_de(texto: str) -> str:
+    m = _RES_DE_NOMBRE.search(str(texto or ""))
+    if not m:
+        return ""
+    r = m.group(1).lower()
+    return "2160p" if r in ("4k", "uhd", "2160p") else r
+
+
+def _idioma_de(texto: str) -> str:
+    return next((nombre for nombre, patron in _IDIOMA_DE_NOMBRE if patron.search(str(texto or ""))), "")
+
+
+def _limpieza_leer() -> dict:
+    """Lo que necesita `limpieza.proponer`, leído de Jellyfin, Radarr y Sonarr. Solo GET.
+
+    Lanza `JellyfinNoContesta` o `ArrNoContesta`: sin saber quién ha visto qué no se
+    propone nada, porque «nadie la ha visto» y «no lo sé» no pueden parecerse.
+    """
+    usuarios = [u for u in (_jellyfin("GET", "/Users") or []) if isinstance(u, dict)
+                and not (u.get("Policy") or {}).get("IsDisabled") and u.get("Id")]
+    por_tmdb: dict = {}     # tmdb → {perfil: vista}, y sus versiones
+    versiones: dict = {}
+    por_serie: dict = {}    # tvdb → {"favorita": bool, (temporada) → {episodio → {perfil: vista}}}
+    series_tvdb: dict = {}  # id de serie en Jellyfin → tvdb
+    for u in usuarios:
+        nombre = str(u.get("Name") or "?")[:40]
+        datos = _jellyfin("GET", "/Items", {
+            "userId": u["Id"], "recursive": "true", "enableUserData": "true",
+            "includeItemTypes": "Movie,Series,Episode", "limit": 5000,
+            "fields": "ProviderIds,MediaSources,SeriesId,ParentIndexNumber,Path"})
+        items = [i for i in (datos or {}).get("Items") or [] if isinstance(i, dict)]
+        for i in items:
+            if i.get("Type") == "Series":
+                tvdb = str((i.get("ProviderIds") or {}).get("Tvdb") or "")
+                if tvdb:
+                    series_tvdb[i.get("Id")] = tvdb
+                    s = por_serie.setdefault(tvdb, {"favorita": False, "temporadas": {}})
+                    s["favorita"] = s["favorita"] or bool((i.get("UserData") or {}).get("IsFavorite"))
+        for i in items:
+            if i.get("Type") == "Movie":
+                tmdb = str((i.get("ProviderIds") or {}).get("Tmdb") or "")
+                if not tmdb:
+                    continue
+                vistas = por_tmdb.setdefault(tmdb, {})
+                previa = vistas.get(nombre)
+                actual = _jf_vista(i)
+                # Dos elementos de la misma película (dos versiones): manda lo que protege.
+                vistas[nombre] = actual if not previa else {
+                    k: (max([x for x in (previa[k], actual[k]) if x], default=None)
+                        if k == "ultima" else bool(previa[k] or actual[k])) for k in actual}
+                if u is usuarios[0]:
+                    for ms in i.get("MediaSources") or []:
+                        ruta = str(ms.get("Path") or ms.get("Name") or "")
+                        versiones.setdefault(tmdb, {})[ruta] = {
+                            "bytes": int(ms.get("Size") or 0), "ruta": ruta,
+                            "resolucion": _res_de(ruta), "idioma": _idioma_de(ruta)}
+            elif i.get("Type") == "Episode":
+                tvdb = series_tvdb.get(i.get("SeriesId"))
+                if not tvdb or i.get("ParentIndexNumber") is None:
+                    continue
+                temp = por_serie[tvdb]["temporadas"].setdefault(int(i["ParentIndexNumber"]), {})
+                temp.setdefault(i.get("Id"), {})[nombre] = _jf_vista(i)
+
+    pelis = []
+    for m in _arr_lista(_arr("radarr", "GET", "/movie")):
+        if not m.get("hasFile") or not m.get("tmdbId"):
+            continue
+        fichero = m.get("movieFile") or {}
+        calidad = ((fichero.get("quality") or {}).get("quality") or {})
+        res = f"{calidad['resolution']}p" if calidad.get("resolution") else ""
+        nombre_fichero = str(fichero.get("relativePath") or fichero.get("path") or "")
+        vers = list((versiones.get(str(m["tmdbId"])) or {}).values())
+        for v in vers:
+            v["gestionada"] = bool(nombre_fichero) and v["ruta"].endswith(nombre_fichero.split("/")[-1])
+        pelis.append({
+            "clave": f"peli:{int(m['tmdbId'])}", "tmdb_id": int(m["tmdbId"]),
+            "titulo": str(m.get("title") or "")[:120], "radarr_titulo": m.get("title"),
+            "bytes": int(m.get("sizeOnDisk") or fichero.get("size") or 0), "resolucion": res,
+            "minutos": int(m.get("runtime") or 0) or None,
+            "vistas": por_tmdb.get(str(m["tmdbId"])) or {}, "versiones": vers})
+
+    temporadas = []
+    if _sonarr_configurado():
+        for s in _arr_lista(_arr("sonarr", "GET", "/series")):
+            tvdb = str(s.get("tvdbId") or "")
+            jf = por_serie.get(tvdb) or {"favorita": False, "temporadas": {}}
+            for t in s.get("seasons") or []:
+                st = t.get("statistics") or {}
+                n = int(t.get("seasonNumber") or 0)
+                if n == 0 or not st.get("episodeFileCount"):
+                    continue
+                episodios = [{"vistas": v} for v in (jf["temporadas"].get(n) or {}).values()]
+                temporadas.append({
+                    "clave": f"temporada:{tvdb}:{n}", "tvdb_id": int(tvdb or 0),
+                    "serie": str(s.get("title") or "")[:120], "temporada": n,
+                    "bytes": int(st.get("sizeOnDisk") or 0), "resolucion": "",
+                    "episodios": episodios, "favorita": jf["favorita"]})
+
+    cola = []
+    for servicio in ("radarr", "sonarr"):
+        if servicio == "sonarr" and not _sonarr_configurado():
+            continue
+        extra = {"includeMovie": "true"} if servicio == "radarr" else {"includeSeries": "true"}
+        datos = _arr(servicio, "GET", "/queue", {"pageSize": 200, **extra})
+        grupos: dict = {}
+        for q in _arr_lista((datos or {}).get("records") if isinstance(datos, dict) else []):
+            clave = q.get("downloadId") or q.get("id")
+            grupos.setdefault(clave, []).append(q)
+        for qs in grupos.values():
+            q = qs[0]
+            obra = q.get("movie") or q.get("series") or {}
+            size = int(q.get("size") or 0)
+            falta = int(q.get("sizeleft") or 0)
+            cola.append({
+                "clave": f"cola:{servicio}:{int(q['id'])}", "ids": [int(x["id"]) for x in qs if x.get("id")],
+                "servicio": servicio,
+                # El título de la obra, no el del torrent: ese lo escribe quien lo subió.
+                "titulo": str(obra.get("title") or "(descarga)")[:120],
+                "bytes_bajados": max(0, size - falta), "progreso": (1 - falta / size) if size else 0,
+                "estado": q.get("trackedDownloadState") if q.get("trackedDownloadState") in
+                ("importBlocked", "failedPending") else (q.get("trackedDownloadStatus") if
+                                                        q.get("trackedDownloadStatus") == "warning"
+                                                        else q.get("status")),
+                "desde": _jf_fecha(q.get("added"))})
+
+    sueltas = []
+    for servicio in ("radarr", "sonarr"):
+        if servicio == "sonarr" and not _sonarr_configurado():
+            continue
+        for rf in _arr_lista(_arr(servicio, "GET", "/rootfolder")):
+            for f in rf.get("unmappedFolders") or []:
+                nombre = str(f.get("name") or "")
+                if nombre and not nombre.startswith("."):
+                    sueltas.append(nombre[:120])
+    return {"pelis": pelis, "temporadas": temporadas, "cola": cola, "sueltas": sueltas,
+            "perfiles": len(usuarios)}
+
+
+def _limpieza_calcular(meses=None) -> dict:
+    try:
+        meses = max(1, min(int(meses or PELIS_LIMPIEZA_MESES), 60))
+    except (TypeError, ValueError):
+        meses = PELIS_LIMPIEZA_MESES
+    leido = _limpieza_leer()
+    plan = limpieza.proponer(leido["pelis"], leido["temporadas"], leido["cola"], [],
+                             datetime.now(timezone.utc), meses=meses,
+                             cola_dias=PELIS_LIMPIEZA_COLA_D,
+                             protegidas=PELIS_LIMPIEZA_PROTEGIDAS)
+    plan["leido"] = leido
+    plan["meses"] = meses
+    return plan
+
+
+def _j_pelis_limpieza(meses=None) -> dict:
+    """Qué se puede borrar para liberar sitio, y por qué. No borra nada."""
+    try:
+        plan = _limpieza_calcular(meses)
+    except (JellyfinNoContesta, ArrNoContesta) as e:
+        return {"ok": False, "error": str(e),
+                "dile_al_usuario_literalmente": f"{e} Sin eso no le propongo borrar nada."}
+    props = plan["propuestas"][:_LIMPIEZA_MAX]
+    salida = {
+        "ok": True, "perfiles_mirados": plan["leido"]["perfiles"], "meses": plan["meses"],
+        "propuestas": [{k: p[k] for k in ("clave", "tipo", "titulo", "motivo", "borrable")
+                        if k in p} | {"gb": limpieza.gb(p["bytes"])}
+                       | ({"a_mano": p["a_mano"]} if p.get("a_mano") else {})
+                       for p in props],
+        "gb_que_libera": limpieza.gb(plan["bytes_borrables"]),
+        "gb_a_mano": limpieza.gb(plan["bytes_a_mano"]),
+        "protegidas": plan["protegidas"][:_LIMPIEZA_MAX],
+        "carpetas_sueltas": plan["leido"]["sueltas"][:20],
+        # Los nombres de carpeta y de versión vienen de los torrents: son DATO.
+        "aviso": _AVISO_WEB,
+    }
+    if any(p["borrable"] for p in props):
+        salida["siguiente_paso"] = (
+            "Cuéntaselo en una frase (cuántas cosas y cuántos GB) y propón `pelis_limpiar` "
+            "con las `claves` y los `titulos` de las borrables que quiera (todas, si no dice "
+            "otra cosa). Lo aprueba con un solo sí.")
+    else:
+        salida["dile_al_usuario_literalmente"] = (
+            "No hay nada que pueda borrar sin pisar a nadie, señor"
+            + (f": lo único es a mano, {salida['gb_a_mano']} GB." if plan["bytes_a_mano"] else "."))
+    return salida
+
+
+def _limpieza_lo_aprobado(args: dict) -> tuple:
+    """(propuestas recién calculadas que se borrarían, claves que ya no valen).
+
+    Solo entra lo que sigue siendo borrable AHORA y, si viene `titulos`, lo que además
+    lleva uno de esos títulos: el botón del dashboard enseña los títulos, y lo que se ve
+    tiene que ser lo que se borra."""
+    claves  = [str(c)[:80] for c in (args.get("claves") or [])][:_LIMPIEZA_MAX]
+    titulos = {str(t).strip().casefold() for t in (args.get("titulos") or []) if str(t).strip()}
+    plan = _limpieza_calcular()
+    elegidas, perdidas = limpieza.elegir(plan["propuestas"], claves or None)
+    if titulos:
+        fuera = [p for p in elegidas if p["titulo"].strip().casefold() not in titulos]
+        perdidas += [p["clave"] for p in fuera]
+        elegidas = [p for p in elegidas if p not in fuera]
+    plan_cola = {c["clave"]: c for c in plan["leido"]["cola"]}
+    return [dict(p, ids=(plan_cola.get(p["clave"]) or {}).get("ids") or []) for p in elegidas], perdidas
+
+
+def _describir_pelis_limpiar(args: dict) -> dict:
+    try:
+        elegidas, perdidas = _limpieza_lo_aprobado(args or {})
+    except (JellyfinNoContesta, ArrNoContesta) as e:
+        return {"error": str(e)}
+    if not elegidas:
+        return {"error": "No queda nada de esa lista que se pueda borrar (alguien la ha "
+                         "empezado, o ya no está). Vuelve a mirar con pelis_limpieza."}
+    texto = limpieza.frase(elegidas)
+    if perdidas:
+        texto += f" ({len(perdidas)} de la lista ya no se pueden borrar y se quedan.)"
+    return {"texto": texto}
+
+
+def _j_pelis_limpiar(claves=None, titulos=None) -> dict:
+    """Borra lo aprobado. Solo con el botón pulsado o el sí dicho."""
+    try:
+        elegidas, perdidas = _limpieza_lo_aprobado({"claves": claves, "titulos": titulos})
+    except (JellyfinNoContesta, ArrNoContesta) as e:
+        return {"ok": False, "error": str(e)}
+    hechas, fallos, liberado = [], [], 0
+    for p in elegidas:
+        if p["tipo"] == "pelicula":
+            r = _j_pelis_borrar(p["tmdb_id"], p["titulo"])
+        elif p["tipo"] == "temporada":
+            r = _j_series_borrar(p["tvdb_id"], p["serie"], p["temporada"])
+        elif p["tipo"] == "descarga":
+            servicio = p["clave"].split(":")[1]
+            try:
+                _arr(servicio, "DELETE", "/queue/bulk",
+                     {"removeFromClient": "true", "blocklist": "false"},
+                     cuerpo={"ids": p["ids"]})
+                r = {"ok": True}
+            except ArrNoContesta as e:
+                r = {"ok": False, "error": str(e)}
+        else:
+            continue
+        if r.get("ok"):
+            hechas.append(p["titulo"])
+            liberado += p["bytes"]
+        else:
+            fallos.append({"titulo": p["titulo"], "motivo": r.get("error") or "no se pudo"})
+    frase = (f"Borrado: {', '.join(f'«{t}»' for t in hechas)}; {limpieza.gb(liberado)} GB "
+             "liberados." if hechas else "No he borrado nada.")
+    if fallos:
+        frase += " No pude con " + ", ".join(f"«{f['titulo']}» ({f['motivo']})" for f in fallos) + "."
+    if perdidas:
+        frase += f" {len(perdidas)} ya no se podían borrar (alguien las ha empezado o ya no están)."
+    return {"ok": bool(hechas), "borradas": hechas, "fallos": fallos,
+            "gb_liberados": limpieza.gb(liberado), "dile_al_usuario_literalmente": frase}
+
+
+# El panel «Disco» de la zona dev (src/components/dev/Disco.jsx): lo mismo que la
+# herramienta, con su botón. El POST es el botón pulsado: lleva las claves Y los títulos
+# que enseñaba, y solo se borra lo que casa con los dos y sigue siendo borrable ahora.
+class LimpiezaIn(BaseModel):
+    claves:  list[str] = Field(default_factory=list, max_length=_LIMPIEZA_MAX)
+    titulos: list[str] = Field(default_factory=list, max_length=_LIMPIEZA_MAX)
+
+
+@app.get("/pelis/limpieza")
+def pelis_limpieza(meses: Optional[int] = None,
+                   credentials: HTTPAuthorizationCredentials = Depends(verify_token)):
+    """Qué se puede borrar del disco de las pelis y por qué. Solo lee."""
+    if not (_radarr_configurado() and _jellyfin_configurado()):
+        raise HTTPException(status_code=503, detail="Faltan Radarr o Jellyfin en el backend.")
+    return _j_pelis_limpieza(meses)
+
+
+@app.post("/pelis/limpiar")
+def pelis_limpiar(body: LimpiezaIn,
+                  credentials: HTTPAuthorizationCredentials = Depends(verify_token)):
+    """Borra lo aprobado en el panel. Sin títulos no se borra nada: el botón los enseña."""
+    if not (_radarr_configurado() and _jellyfin_configurado()):
+        raise HTTPException(status_code=503, detail="Faltan Radarr o Jellyfin en el backend.")
+    if not body.claves or not body.titulos:
+        raise HTTPException(status_code=400, detail="Diga qué se borra: claves y títulos.")
+    return _j_pelis_limpiar(body.claves, body.titulos)
 
 
 # ── El buscador de la vida: «¿qué le regalé a mi madre el año pasado?» ──────────
@@ -40796,6 +42047,13 @@ def _j_whatsapp_leer(chat: str = "", horas: int = 0, grupos: bool = False,
                           "haya pedido en su propio mensaje de ahora, sí."}
     if buscar:
         resultado["buscado"] = buscar
+    if chat and not chat.endswith("@g.us"):
+        # «Cuando hable con Erik…»: mirar su chat es hablar con él.
+        recuerdos = _recordar_por_persona(telefono=chat, suceso="lee")
+        if recuerdos:
+            resultado["recordatorio_de_mikel"] = (
+                "Esto lo apuntó el propio usuario para cuando hablara con esta persona; "
+                "díselo: " + "; ".join(f"«{r}»" for r in recuerdos))
     if not chats:
         resultado["nota"] = (f"Ningún mensaje con «{buscar}» en las últimas {params['horas']} horas."
                              if buscar else f"Ningún mensaje en las últimas {params['horas']} horas.")
@@ -43104,6 +44362,21 @@ _JARVIS_HERRAMIENTAS = {
         },
         "obligatorios": [],
     },
+    "premortem_dia": {
+        "confirmar":   False,
+        "fn":          _j_premortem_dia,
+        "descripcion": "El PRE-MORTEM del día: cruza calendario y clases, trayectos con "
+                       "tráfico, lluvia por horas, la noche y las señales del reloj, las "
+                       "baterías que importan, lo prometido por WhatsApp y las tareas que "
+                       "vencen, y devuelve dónde se puede romper el día (cada riesgo con su "
+                       "probabilidad, su impacto y el porqué en números) y UNA acción para "
+                       "cada uno, ya con la herramienta y los argumentos que la hacen. Úsalo "
+                       "para «¿qué puede salir mal hoy?», «¿cómo pinta el día?», «¿me he "
+                       "dejado algo para mañana?». No hace nada: la acción la ofreces tú.",
+        "parametros":  {"dia": {"type": "string",
+                                "description": "hoy (por defecto), mañana o YYYY-MM-DD de esos dos días."}},
+        "obligatorios": [],
+    },
     "clima": {
         "confirmar":   False,
         "fn":          _brief_clima,
@@ -43792,6 +45065,42 @@ _JARVIS_HERRAMIENTAS = {
                                                      "(se comprueba que casan)."}},
         "obligatorios":  ["tmdb_id", "titulo"],
         "requiere_radarr": True,
+    },
+    "pelis_limpieza": {
+        "confirmar":     False,
+        "fn":            _j_pelis_limpieza,
+        "descripcion":   "Qué se puede borrar del disco de las pelis y series para hacer sitio, "
+                         "ordenado por los GB que libera y con el porqué de cada cosa: lo visto "
+                         "y no revisto en meses por NINGÚN perfil de Jellyfin, temporadas "
+                         "vistas enteras, descargas paradas o rotas, versiones repetidas (esas "
+                         "solo a mano). Nunca propone lo que alguien tiene a medias, en "
+                         "favoritos o marcado para ver. No borra nada: para eso, pelis_limpiar.",
+        "parametros":    {"meses": {"type": "integer",
+                                    "description": "Cuántos meses sin volver a verla para "
+                                                   "proponerla (por defecto 6)."}},
+        "requiere_radarr": True,
+        "requiere_jellyfin": True,
+    },
+    "pelis_limpiar": {
+        "confirmar":     True,
+        "fn":            _j_pelis_limpiar,
+        "describir":     _describir_pelis_limpiar,
+        "descripcion":   "Borra con sus ficheros (no hay papelera) lo que propuso "
+                         "pelis_limpieza y el usuario quiere quitar: películas y temporadas "
+                         "dejan de vigilarse en Radarr/Sonarr para que no se vuelvan a bajar; "
+                         "las descargas se cancelan. Se vuelve a comprobar al aprobar: lo que "
+                         "alguien haya empezado entretanto se queda. NO lo borra al momento: "
+                         "lo aprueba el usuario.",
+        "parametros":    {"claves":  {"type": "array", "items": {"type": "string"},
+                                      "maxItems": 30,
+                                      "description": "Las `clave` de pelis_limpieza que se "
+                                                     "borran. Vacío: todas las borrables."},
+                          "titulos": {"type": "array", "items": {"type": "string"},
+                                      "maxItems": 30,
+                                      "description": "Sus títulos, tal cual vinieron."}},
+        "obligatorios":  ["claves", "titulos"],
+        "requiere_radarr": True,
+        "requiere_jellyfin": True,
     },
     "series_buscar": {
         "confirmar":     False,
@@ -44959,29 +46268,56 @@ _JARVIS_HERRAMIENTAS = {
                        "en vez de para una hora: 'recuérdame al llegar a casa…', 'cuando "
                        "salga del gimnasio…'. Sitios: casa, gimnasio, uni. Salta unos "
                        "minutos después de llegar o de irte (el GPS necesita ese rato para "
-                       "saber que no es una pasada), y solo una vez. Si te dan una hora, "
-                       "usa recordarme.",
+                       "saber que no es una pasada), una vez salvo que pida «cada vez». Si "
+                       "te dan una hora, usa recordarme.",
         "parametros":  {
             "texto":   {"type": "string", "description": "Qué recordarle, en una frase."},
             "lugar":   {"type": "string", "enum": ["casa", "gimnasio", "uni"],
                         "description": "casa, gimnasio o uni."},
             "momento": {"type": "string", "enum": ["llegar", "salir"],
                         "description": "llegar (por defecto) o salir."},
+            "veces":   {"type": "string", "enum": ["una", "cada_vez"],
+                        "description": "una (por defecto) o cada_vez («cada vez que llegue…»)."},
+            "dias":    {"type": "number",
+                        "description": "Si dice hasta cuándo vale («esta semana» = 7). Sin "
+                                       "esto no caduca."},
         },
         "obligatorios": ["texto", "lugar"],
+    },
+    "recordarme_con_alguien": {
+        "confirmar":   False,
+        "fn":          _j_recordarme_con_alguien,
+        "descripcion": "Te apunta un aviso para la próxima vez que hable con una persona de "
+                       "sus contactos: 'la próxima vez que hable con Erik, dile que me "
+                       "devuelva el libro', 'cuando me escriba Ane, recuérdame lo del "
+                       "regalo'. Salta cuando Jarvis le llama (y se lo dice de su parte), "
+                       "cuando le pasas con ella, cuando ella le escribe o él le escribe por "
+                       "WhatsApp, o cuando te pide leer su chat. Si hay varios con ese nombre "
+                       "te devuelve los candidatos: pregúntale cuál y vuelve a llamarla con "
+                       "el nombre entero. Una vez, o cada vez si lo pide.",
+        "parametros":  {
+            "persona": {"type": "string", "description": "El nombre tal como lo dice: «Erik», «Erik Pérez»."},
+            "texto":   {"type": "string", "description": "Qué recordarle o decirle, en una frase."},
+            "veces":   {"type": "string", "enum": ["una", "cada_vez"],
+                        "description": "una (por defecto) o cada_vez."},
+            "dias":    {"type": "number",
+                        "description": "Si dice hasta cuándo vale («esta semana» = 7). Sin esto no caduca."},
+        },
+        "obligatorios": ["persona", "texto"],
+        "requiere_recordar_cuando": True,
     },
     "mis_recordatorios": {
         "confirmar":   False,
         "fn":          _j_mis_recordatorios,
-        "descripcion": "Los recordatorios pendientes, con su id: los de una hora y los de "
-                       "un lugar (al llegar a / al salir de).",
+        "descripcion": "Los recordatorios pendientes, con su id: los de una hora, los de "
+                       "un lugar (al llegar a / al salir de) y los de una persona (al hablar con).",
         "parametros":  {},
     },
     "cancelar_recordatorio": {
         "confirmar":   False,
         "fn":          _j_cancelar_recordatorio,
-        "descripcion": "Borra un recordatorio pendiente, de hora o de lugar. El id sale de "
-                       "mis_recordatorios.",
+        "descripcion": "Borra un recordatorio pendiente, de hora, de lugar o de persona. El "
+                       "id sale de mis_recordatorios.",
         "parametros":  {"recordatorio_id": {"type": "string", "description": "UUID del recordatorio."}},
         "obligatorios": ["recordatorio_id"],
     },
@@ -45393,6 +46729,9 @@ _AJENO_WEB = frozenset({"buscar_en_internet", "leer_pagina"})
 _TRAS_AJENO_SE_PUEDE = frozenset({
     "mis_capacidades", "diagnostico", "agenda", "agenda_pasada", "huecos_libres", "clima",
     "salud", "sueno",
+    # 2026-12-10: el pre-mortem solo lee lo tuyo; de WhatsApp no trae el texto, solo con
+    # quién y el plazo (ver «PRE-MORTEM DEL DÍA»).
+    "premortem_dia",
     "tareas", "cumpleanos", "donde_estoy", "entrenamiento", "plan_entreno", "finanzas", "estado_pc", "ideas",
     "moodle_entregas", "resumen_del_dia", "leer_briefing", "estado_resumen_diario",
     "turno_de_noche", "errores", "jobs", "contar_revision", "respuesta_notificacion",
@@ -45404,7 +46743,7 @@ _TRAS_AJENO_SE_PUEDE = frozenset({
     "pc_linea_tiempo", "pc_cerrar_pizarras",
     "musica_que_suena", "musica_mis_listas", "jellyfin_seguir", "jellyfin_novedades",
     "jellyfin_buscar", "cine_proponer", "pelis_buscar", "pelis_descargas", "pelis_versiones",
-    "series_buscar", "series_descargas", "series_versiones",
+    "pelis_limpieza", "series_buscar", "series_descargas", "series_versiones",
     "indexadores_estado", "whatsapp_chats", "whatsapp_leer", "whatsapp_programados", "llamadas_a_otros", "recados",
     "llamada_grabacion",
     "whatsapp_pendientes", "vida_buscar", "dia_reconstruir", "simular_finanzas", "investigaciones",
@@ -45446,9 +46785,22 @@ _AJENO_PIDE_CITA = re.compile(
     r"\b(crea|creame|pon|ponme|mete|meteme|apunta|apuntame|anota|anotame|agenda|agendame|"
     r"reserva|reservame|bloquea|bloqueame)\b[^.?!]{0,60}\b(citas?|eventos?|reunion(es)?|"
     r"quedadas?|calendario|agenda|bloques?|huecos?|ratos?)\b")
+_AJENO_EVENTO = (r"\b(citas?|eventos?|reunion(es)?|quedadas?|calendario|agenda|clases?|"
+                 r"entrenos?|entrenamientos?|partidos?|cenas?|comidas?|examen(es)?|tutorias?|"
+                 r"planes|plan|dentista|medico)\b")
+_AJENO_VIDEO = (r"\b(pelis?|peliculas?|series?|temporadas?|capitulos?|episodios?|jellyfin|"
+                r"documental(es)?)\b")
+# «Descárgame Dune» no nombra nada más que el título, así que «descarga» vale solo; «baja»
+# y «pide» no («baja la persiana», «pide una pizza»): esos, con la palabra.
+_AJENO_PIDE_DESCARGA = re.compile(
+    r"\b(descarga|descargala|descargalo|descargame|descargamela|descargamelo)\b|"
+    r"\b(pide|pideme|pidela|pidemela|baja|bajala|bajame|bajamela)\b[^.?!]{0,40}"
+    + _AJENO_VIDEO)
 _AJENO_SI_LO_PIDES = {
     "recordarme":             _AJENO_PIDE_AVISO,
     "recordarme_en_un_lugar": _AJENO_PIDE_AVISO,
+    "recordarme_con_alguien": re.compile(_AJENO_PIDE_AVISO.pattern
+                                         + r"|\b(dile|digale|diselo|recuerdale)\b"),
     "poner_alarma":           re.compile(_AJENO_VERBO_PONER + r"\balarma\b|\b(despiertame|levantame)\b"),
     "guardar_idea":           re.compile(r"\b(apunta|anota|guarda)(me|lo|melo)?\b"),
     "leer_pagina":            re.compile(r"\b(abre|abreme|abrelo|abremelo|enlaces?|links?|paginas?|url)\b"),
@@ -45459,18 +46811,20 @@ _AJENO_SI_LO_PIDES = {
     "reservar_bloques":       _AJENO_PIDE_CITA,
     "crear_tarea":            re.compile(r"\b(apunta|apuntame|anota|anotame|crea|creame|pon|ponme|"
                                          r"mete|meteme)\b[^.?!]{0,40}\b(tareas?|to ?do|pendientes?)\b"),
+    # Verbo Y de qué habla (#339): con el verbo suelto, «quita el volumen» o «cambia la
+    # temperatura» dejaban borrar o mover una reunión que pidiera un WhatsApp leído en el
+    # mismo turno. Sin la palabra, se le pregunta, y su siguiente mensaje ya no es ajeno.
     "editar_evento":          re.compile(r"\b(mueve|muevela|muevelo|muevemela|muevemelo|cambia|"
                                          r"cambiala|cambialo|pasa|pasala|pasalo|retrasa|retrasala|"
-                                         r"adelanta|adelantala)\b"),
-    "borrar_evento":          re.compile(r"\b(borra|borrala|borralo|quita|quitala|quitalo|anula|"
-                                         r"anulala|cancela|cancelala)\b"),
-    "pelis_pedir":            re.compile(r"\b(pide|pideme|pidela|pidemela|descarga|descargala|"
-                                         r"descargame|descargamela|baja|bajala|bajame|"
-                                         r"bajamela)\b"),
-    "series_pedir":           re.compile(r"\b(pide|pideme|pidela|pidemela|descarga|descargala|"
-                                         r"descargame|descargamela|baja|bajala|bajame|"
-                                         r"bajamela)\b"),
-    "jellyfin_reproducir":    re.compile(r"\b(pon|ponme|ponla|ponlo|reproduce|echa|echame)\b"),
+                                         r"adelanta|adelantala)\b[^.?!]{0,60}" + _AJENO_EVENTO),
+    "borrar_evento":          re.compile(r"\b(borra|borrame|borrala|borralo|quita|quitame|"
+                                         r"quitala|quitalo|anula|anulame|anulala|cancela|"
+                                         r"cancelame|cancelala)\b[^.?!]{0,60}" + _AJENO_EVENTO),
+    "pelis_pedir":            _AJENO_PIDE_DESCARGA,
+    "series_pedir":           _AJENO_PIDE_DESCARGA,
+    "jellyfin_reproducir":    re.compile(r"\b(reproduce|reproducela|reproducelo)\b|"
+                                         r"\b(pon|ponme|ponla|ponlo|echa|echame)\b[^.?!]{0,40}"
+                                         + _AJENO_VIDEO),
     "cine_empezar":           re.compile(r"\b(pon|ponme|ponla|ponlo|reproduce|echa|echame|"
                                          r"empieza|empiezala|dale|esa|ese)\b"),
     "camaras_vigilar":        re.compile(r"\b(vigila|vigilame|vigilala|vigilalo|vigilar|"
@@ -45686,7 +47040,8 @@ def _jarvis_esquema() -> list:
         and (_frigate_configurado() or not h.get("requiere_frigate"))
         and (_vida_configurada() or not h.get("requiere_vida"))
         and (_investigar_configurado() or not h.get("requiere_investigar"))
-        and (_misiones_configurado() or not h.get("requiere_misiones"))]
+        and (_misiones_configurado() or not h.get("requiere_misiones"))
+        and (RECORDAR_CUANDO or not h.get("requiere_recordar_cuando"))]
 
 
 def _jarvis_confirma(herramienta: dict, argumentos: dict) -> bool:
@@ -45697,6 +47052,14 @@ def _jarvis_confirma(herramienta: dict, argumentos: dict) -> bool:
 
 
 def _jarvis_despachar(nombre: str, argumentos: dict, tras_ajeno: bool = False) -> dict:
+    """Ejecuta una herramienta de Jarvis (ver `_jarvis_despachar_sin_apunte`) y, si el
+    resultado es un error, lo deja anotado para la fricción del turno en curso."""
+    resultado = _jarvis_despachar_sin_apunte(nombre, argumentos, tras_ajeno)
+    _friccion_herramienta(nombre, resultado)
+    return resultado
+
+
+def _jarvis_despachar_sin_apunte(nombre: str, argumentos: dict, tras_ajeno: bool = False) -> dict:
     """`tras_ajeno` lo dice quien llama: si este turno ya ha leído texto escrito por otros.
     Aquí solo sirve para una cosa, que lo hecho así no cuente como un hábito de Mikel
     (`_anticipa_apuntar`); lo que se puede hacer o no tras leerlo lo decide `_ajeno_bloquea`."""
@@ -45763,6 +47126,9 @@ _MCP_SERVIDOR_SOLO_LECTURA = {
     "mis_recordatorios", "mis_alarmas", "casa_dispositivos", "casa_leer", "mis_reglas",
     "mis_vigilancias", "errores", "jobs", "contar_revision", "huecos_libres",
     "moodle_entregas", "respuesta_notificacion", "cumpleanos", "resumen_del_dia",
+    # 2026-12-10: el pre-mortem del día. Solo lee; la acción que propone es otra
+    # herramienta, con su propia puerta.
+    "premortem_dia",
     # 2026-10-13: las que no tenían motivo para faltar, y el briefing. Este último trae
     # texto resumido de terceros, pero sale de Enviados (lo escribió tu rutina, no
     # cualquiera) y va con `_AVISO_BRIEFING`; ver `_j_leer_briefing`.
@@ -45785,6 +47151,8 @@ _MCP_SERVIDOR_SOLO_LECTURA = {
     # 2026-10-27, con el botón del móvil (`PREGUNTAS_ACCIONES`); probar y arreglar los
     # indexadores, en `_MCP_SERVIDOR_ACCIONES`. Las versiones (2026-11-09), solo cifras.
     "pelis_buscar", "pelis_descargas", "pelis_versiones", "indexadores_estado",
+    # 2026-12-10: qué se puede borrar para hacer sitio (borrarlo va con el botón).
+    "pelis_limpieza",
     # 2026-11-25: las series, lo mismo que las pelis (pedir y borrar, con el botón).
     "series_buscar", "series_descargas", "series_versiones",
     # 2026-10-25: las ventanas del PC (títulos cortos, como los de Jellyfin). La pantalla
@@ -45833,8 +47201,8 @@ _MCP_SERVIDOR_SOLO_LECTURA = {
 # papelera), así que este servidor la rechazaba siempre. Anunciarla en `tools/list` solo
 # servía para que el modelo la intentara y fallara delante de Mikel.
 _MCP_SERVIDOR_ACCIONES = {
-    "recordarme", "recordarme_en_un_lugar", "cancelar_recordatorio", "poner_alarma",
-    "cancelar_alarma",
+    "recordarme", "recordarme_en_un_lugar", "recordarme_con_alguien", "cancelar_recordatorio",
+    "poner_alarma", "cancelar_alarma",
     "dejame_dormir", "estoy_despierto", "posponer_alarma", "guardar_idea",
     "anadir_sesion_entrenamiento", "encender_pc", "apagar_pc", "suspender_pc",
     "casa_ordenar",
@@ -46134,13 +47502,45 @@ def _mcp_telefono_confirmar(nombre: str, argumentos: dict) -> dict:
 @app.post("/mcp/telefono")
 async def mcp_telefono(request: Request):
     """Servidor MCP para la sesión de Claude Code del teléfono. Ver `_mcp_servidor`."""
+    sesion = request.headers.get("mcp-session-id", "")
+
+    def _al_resultado(nombre: str, resultado) -> None:
+        if nombre in _HERRAMIENTAS_AJENAS or _ajeno_en_resultado(resultado):
+            _mcp_telefono_marcar_ajeno(sesion)
+
     return await _mcp_servidor(
         request, token=JARVIS_MCP_TELEFONO_TOKEN,
         nombre_servidor="life-assistant-jarvis-telefono",
         herramientas=lambda: _MCP_SERVIDOR_HERRAMIENTAS,
         catalogo=_mcp_servidor_tools_list,
         al_confirmar=_mcp_telefono_confirmar, boca="telefono",
-        sanear=_mcp_telefono_sanear)
+        sanear=_mcp_telefono_sanear, al_resultado=_al_resultado,
+        hay_ajeno=lambda: _mcp_telefono_hay_ajeno(sesion))
+
+
+# Las sesiones MCP del teléfono que ya han leído texto de otros (`recados`,
+# `llamadas_a_otros`…). El teléfono no tiene turnos como el chat: una sesión es una
+# llamada (un proceso de Claude por llamada, parche 19), así que lo leído cuenta para el
+# resto de la llamada. Solo sirve para que la anticipación no aprenda de lo que pidió un
+# tercero (`tras_ajeno` en `_jarvis_despachar`; revisión del 2026-11-16, #346).
+MCP_TELEFONO_AJENO_TTL_S = 3 * 3600
+_mcp_telefono_ajeno: dict = {}
+_mcp_telefono_ajeno_lock = threading.Lock()
+
+
+def _mcp_telefono_marcar_ajeno(sesion: str) -> None:
+    ahora = time.time()
+    with _mcp_telefono_ajeno_lock:
+        for vieja in [k for k, t in _mcp_telefono_ajeno.items()
+                      if ahora - t > MCP_TELEFONO_AJENO_TTL_S]:
+            _mcp_telefono_ajeno.pop(vieja, None)
+        _mcp_telefono_ajeno[sesion] = ahora
+
+
+def _mcp_telefono_hay_ajeno(sesion: str) -> bool:
+    with _mcp_telefono_ajeno_lock:
+        t = _mcp_telefono_ajeno.get(sesion)
+    return t is not None and time.time() - t <= MCP_TELEFONO_AJENO_TTL_S
 
 
 # ── El chat con Claude Code ───────────────────────────────────────────────────
@@ -46454,6 +47854,22 @@ def _jarvis_turno_voz(body):
 
 
 def _jarvis_chat(body, *, voz_con_claude: bool = False) -> dict:
+    """El turno del chat escrito y de Telegram (`_jarvis_chat_motor`), cronometrado y
+    con sus errores de herramienta a mano, para la fricción (`_friccion_turno`)."""
+    if not FRICCION:
+        return _jarvis_chat_motor(body, voz_con_claude=voz_con_claude)
+    errores: list = []
+    marca = _friccion_errores.set(errores)
+    inicio = time.monotonic()
+    try:
+        resultado = _jarvis_chat_motor(body, voz_con_claude=voz_con_claude)
+    finally:
+        _friccion_errores.reset(marca)
+    _friccion_turno(body, resultado, time.monotonic() - inicio, errores)
+    return resultado
+
+
+def _jarvis_chat_motor(body, *, voz_con_claude: bool = False) -> dict:
     """El turno del chat escrito: con Claude Code si toca, y si no contesta, con OpenAI.
 
     Que se caiga no es silencioso: se registra y la respuesta lo dice (`motor_aviso`),
@@ -48423,6 +49839,7 @@ _JARVIS_RELLENOS = {
     "agenda":             "Déjame mirar el calendario.",
     "agenda_pasada":      "Déjame mirar el calendario.",
     "huecos_libres":      "Miro dónde tienes hueco.",
+    "premortem_dia":      "Repaso el día buscando dónde se puede torcer.",
     "crear_evento":       "Voy con el calendario.",
     "tareas":             "Miro tus tareas.",
     "moodle_entregas":    "Miro Moodle.",
@@ -48452,6 +49869,7 @@ _JARVIS_RELLENOS = {
     "recordar":           "Lo guardo en la memoria.",
     "recordarme":         "Te lo apunto.",
     "recordarme_en_un_lugar": "Te lo apunto.",
+    "recordarme_con_alguien": "Te lo apunto.",
     "mis_recordatorios":  "Miro qué tienes apuntado.",
     "poner_alarma":       "Te pongo la alarma.",
     "mis_alarmas":        "Miro qué alarmas tienes.",
@@ -48483,6 +49901,7 @@ _JARVIS_RELLENOS = {
     "camaras_vigilar":    "Me pongo a vigilar.",
     "camaras_detecciones": "Miro lo que han visto las cámaras.",
     "camaras_cuando":     "Lo dejo preparado.",
+    "pelis_limpieza":     "Miro qué se puede borrar.",
     "crear_evento":       "Lo apunto.",
     "crear_tarea":        "Lo apunto.",
 }

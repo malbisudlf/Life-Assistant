@@ -41,3 +41,12 @@ def test_post_y_otros_hosts_no_se_reintentan(monkeypatch):
     s, llamadas, _ = _sesion(monkeypatch, [429])
     assert s.get("https://example.com/x").status_code == 429
     assert len(llamadas) == 1
+
+
+def test_la_sesion_admite_mas_conexiones_por_host():
+    # Con las 10 de serie, los hilos que piden a Supabase a la vez tiraban conexiones
+    # («Connection pool is full») y la siguiente pagaba un TLS nuevo.
+    s = main._SesionConTimeout()
+    for esquema in ("https://", "http://"):
+        assert s.get_adapter(esquema + "x.supabase.co")._pool_maxsize == main._SesionConTimeout.POOL_POR_HOST
+    assert main.http.get_adapter("https://x.supabase.co")._pool_maxsize >= 32

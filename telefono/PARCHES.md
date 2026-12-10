@@ -1489,6 +1489,14 @@ Dos trampas que costaron una tarde:
 - **whisper-server no avisa por stdout de que está listo**: lo escribe con búfer y sin
   terminal no llega nunca. `servidor.py` pregunta al puerto hasta que contesta, y mira
   stderr solo para saber si ha cogido la GPU.
+- **Si un whisper-server muere, deja dicho por qué** (2026-12-10). Ese día el `turbo` murió
+  con código -6 (un `abort()` de whisper.cpp) en mitad de una llamada; Docker levantó el
+  oído en 10 s, pero la frase fue a OpenAI y la voz de jacobo, que cargaba los modelos a la
+  vez, tardó 4,5 s en una de 218 caracteres (lo normal: ~0,9 s) y se pasó a Fish. Como su
+  stderr se tiraba, no quedó la causa. Ahora `vigila()` guarda sus 15 últimas líneas y las
+  escribe con el «se ha parado». Se copia a mano como siempre:
+  `scp telefono/oido/servidor.py jacobo:~/oido/servicio/` y, en jacobo,
+  `cd ~/oido/servicio && docker compose up -d --build` (reinicia el oído: unos 10 s sordo).
 
 ## El parche 32: llamar a otras personas por la línea fija (O2)
 
@@ -2481,6 +2489,12 @@ docker logs voice-app 2>&1 | grep "segunda escucha"     # en la próxima pregunt
 ```
 
 Vuelta atrás: la imagen `antes-p56`.
+
+**Retoque sin número (2026-12-10, revisión #347): «nunca» es un no.** En el backend
+(`_SN_NO`) y en el dashboard (`SN_NO`) ya lo era; aquí estaba en `MATIZA` y devolvía
+`null`. Pasa a `PALABRAS_NO` en `lib/confirmacion.js` (caso nuevo en
+`test/parche50.test.js`). **Sin aplicar en caja todavía**: se copia `lib/confirmacion.js`
+y se reconstruye la voice-app como en el 56.
 
 ## Avería del 2026-11-18: FreeSWITCH sin perfil SIP, y nadie se enteró
 

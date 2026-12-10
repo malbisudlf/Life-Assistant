@@ -312,7 +312,8 @@ Esta es la lista de comandos, y es cerrada:
 | Reiniciar la propia centralita | `docker compose -f ~/.claude-phone/docker-compose.yml restart voice-app` |
 
 Y esta es la lista de herramientas MCP de acción, también cerrada — todas de bajo riesgo
-y reversibles: `recordarme`, `recordarme_en_un_lugar`, `cancelar_recordatorio`,
+y reversibles: `recordarme`, `recordarme_en_un_lugar`, `recordarme_con_alguien` (si
+está encendido `RECORDAR_CUANDO`), `cancelar_recordatorio`,
 `poner_alarma`, `cancelar_alarma`, `posponer_alarma`, `dejame_dormir`,
 `estoy_despierto`, `guardar_idea`, `anadir_sesion_entrenamiento`,
 `encender_pc`, `apagar_pc`, `suspender_pc`, `casa_ordenar`, `recordar`, `olvidar`,

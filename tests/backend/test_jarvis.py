@@ -483,6 +483,8 @@ class TestJarvisDespachador:
         monkeypatch.setattr(main, "JARVIS_CLAUDE_TOKEN", "x" * 32)
         # Y las misiones, que nacen apagadas.
         monkeypatch.setattr(main, "MISIONES", True)
+        # Y los recordatorios por persona, que nacen apagados.
+        monkeypatch.setattr(main, "RECORDAR_CUANDO", True)
         esquema = main._jarvis_esquema()
         nombres = {h["function"]["name"] for h in esquema}
         # Todas menos las internas, que solo ejecuta un botón y no se anuncian a ningún modelo.

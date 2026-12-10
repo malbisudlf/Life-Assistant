@@ -276,3 +276,122 @@ def test_hasta_la_luz_del_garaje_se_confirma():
     # «garaje» en el nombre basta para confirmarse (`_CASA_NOMBRE_DELICADO`): no se deja preparado.
     assert main._frigate_casa_rechazo("light.turn_on", "light.garaje")
     assert main._frigate_casa_rechazo("light.turn_on", "light.entrada") == ""
+
+
+# ── El vigía con Frigate caído (2026-12-10) ─────────────────────────────────
+# Frigate estuvo 47 h parado (el mando lo apaga desde el 2026-12-08) y el vigía escribió
+# «no pudo mirar» 1.440 veces al día. Ahora: un aviso al caer, esperas que se doblan, uno
+# al volver, y el mando lo enciende si hay reglas que lo necesitan.
+
+@pytest.fixture
+def caido(cuando, monkeypatch, caplog):
+    import requests
+    monkeypatch.setattr(main, "_frigate_salud", {"caido_desde": 0.0, "fallos": 0, "proxima": 0.0,
+                                                 "contacto": 0.0, "mando_ts": 0.0,
+                                                 "encendido_por_mi": False})
+    monkeypatch.setattr(main, "_frigate_vig_corriendo", False)
+    monkeypatch.setattr(main, "_frigate_vig_ultima", 0.0)
+    monkeypatch.setattr(main, "FRIGATE_MANDO_URL", "")
+    monkeypatch.setattr(main, "FRIGATE_MANDO_TOKEN", "")
+    estado = {"vivo": False}
+
+    def _eventos(url, **k):
+        if not estado["vivo"]:
+            raise requests.ConnectionError("conexión rechazada")
+        return FakeResponse([])
+    cuando.add("GET", "/api/events", _eventos)
+    monkeypatch.setattr(main, "_frigate_reglas_activas",
+                        lambda fresco=False: [_regla(camara="salon", etiquetas=["person"],
+                                                     veces="siempre")])
+    cuando.estado = estado
+    caplog.set_level("INFO", logger="life-assistant")
+    return cuando
+
+
+def _lineas(caplog, trozo):
+    return [r for r in caplog.records if trozo in r.getMessage()]
+
+
+def test_caido_se_cuenta_una_vez_y_espera_cada_vez_mas(caido, caplog):
+    esperas = []
+    for _ in range(4):
+        antes = time.time()
+        main._frigate_vig_hilo()
+        esperas.append(main._frigate_salud["proxima"] - antes)
+    assert len(_lineas(caplog, "caído desde")) == 1
+    assert not _lineas(caplog, "no pudo mirar")
+    # 50 s, 100, 200, 400: cada fallo dobla la espera.
+    assert [round(e / main.FRIGATE_VIG_CADA_SEG) for e in esperas] == [1, 2, 4, 8]
+    assert main._frigate_salud["fallos"] == 4 and main._frigate_salud["caido_desde"]
+
+
+def test_la_espera_tiene_tope(caido):
+    main._frigate_salud["fallos"] = 40
+    antes = time.time()
+    main._frigate_vig_hilo()
+    assert main._frigate_salud["proxima"] - antes <= main.FRIGATE_VIG_MAX_SEG + 1
+
+
+def test_lanzar_respeta_la_espera(caido, monkeypatch):
+    lanzados = []
+    monkeypatch.setattr(main.threading, "Thread",
+                        lambda **k: type("H", (), {"start": lambda s: lanzados.append(1)})())
+    main._frigate_salud["proxima"] = time.time() + 600
+    main._frigate_vig_lanzar()
+    assert not lanzados
+    main._frigate_salud["proxima"] = 0.0
+    main._frigate_vig_lanzar()
+    assert lanzados == [1]
+
+
+def test_al_volver_lo_dice_una_vez_y_vuelve_al_minuto(caido, caplog):
+    main._frigate_vig_hilo()
+    main._frigate_vig_hilo()
+    caido.estado["vivo"] = True
+    main._frigate_vig_hilo()
+    main._frigate_vig_hilo()
+    assert len(_lineas(caplog, "vuelve a contestar")) == 1
+    assert main._frigate_salud == {**main._frigate_salud, "caido_desde": 0.0, "fallos": 0,
+                                   "proxima": 0.0}
+
+
+def test_sin_reglas_que_mirar_deja_de_contar(caido, monkeypatch, caplog):
+    main._frigate_vig_hilo()
+    monkeypatch.setattr(main, "_frigate_reglas_activas", lambda fresco=False: [])
+    main._frigate_vig_hilo()
+    assert main._frigate_salud["caido_desde"] == 0.0
+    assert not _lineas(caplog, "vuelve a contestar")    # no ha contestado: no se dice
+
+
+def test_el_mando_lo_enciende_si_hay_reglas(caido, monkeypatch, caplog):
+    monkeypatch.setattr(main, "FRIGATE_MANDO_URL", "http://jacobo.test:8972")
+    monkeypatch.setattr(main, "FRIGATE_MANDO_TOKEN", "llave")
+    caido.add("POST", "/encender", FakeResponse({"ok": True, "cambio": True, "encendido": True}))
+    antes = time.time()
+    main._frigate_vig_hilo()
+    pedidos = caido.called("POST", "jacobo.test:8972/encender")
+    assert len(pedidos) == 1 and pedidos[0][2]["headers"]["Authorization"] == "Bearer llave"
+    assert main._frigate_salud["encendido_por_mi"] is True
+    # Tras encenderlo se vuelve a mirar al minuto, no tras la espera doblada.
+    assert main._frigate_salud["proxima"] - antes <= main.FRIGATE_VIG_CADA_SEG + 1
+    # Y no se le insiste en cada mirada: una vez cada FRIGATE_MANDO_PAUSA_SEG.
+    main._frigate_vig_hilo()
+    assert len(caido.called("POST", "/encender")) == 1
+
+
+def test_sin_reglas_apaga_solo_lo_que_encendio_el(caido, monkeypatch):
+    monkeypatch.setattr(main, "FRIGATE_MANDO_URL", "http://jacobo.test:8972")
+    monkeypatch.setattr(main, "FRIGATE_MANDO_TOKEN", "llave")
+    monkeypatch.setattr(main, "_frigate_reglas_activas", lambda fresco=False: [])
+    caido.add("POST", "/apagar", FakeResponse({"ok": True, "cambio": True}))
+    main._frigate_vig_hilo()
+    assert not caido.called("POST", "/apagar")          # no lo encendió él: no lo toca
+    main._frigate_salud.update(encendido_por_mi=True, mando_ts=0.0)
+    main._frigate_vig_hilo()
+    assert len(caido.called("POST", "/apagar")) == 1
+    assert main._frigate_salud["encendido_por_mi"] is False
+
+
+def test_sin_mando_no_se_llama_a_nada(caido):
+    main._frigate_vig_hilo()
+    assert not caido.called("POST", "/encender")

@@ -23,6 +23,8 @@ class TestLoIrreversible:
         "Eliminar", "Borrar conversación", "Delete", "Publicar", "Post", "Tramitar pedido",
         "Desinstalar", "Transferir", "Firmar", "Suscribirse", "Vaciar papelera",
         "Responder a todos", "Darse de baja", "Restablecer",
+        # Los que se escapaban (#352): el botón de un formulario y la compra a secas.
+        "Submit", "Confirmar", "Confirm", "Finalizar pedido", "Confirmar compra",
     ])
     def test_no_se_pulsa(self, nombre):
         assert manos.es_irreversible(nombre)

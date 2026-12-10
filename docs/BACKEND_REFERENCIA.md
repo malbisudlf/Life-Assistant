@@ -63,6 +63,7 @@ falla si alguna ruta de `main.py` no aparece en este fichero.
 | `POST /telefono/apunte` | servicio (`JARVIS_MCP_TELEFONO_TOKEN`) | «Jarvis, apunta eso» (parche 47): la voice-app manda lo que la escucha pasiva oyó en el último minuto y medio (`texto`) y se guarda como una idea, marcada «Apunte de viva voz». No pasa por el Claude del teléfono. Devuelve solo `ok` |
 | `GET /hud/paneles` · `PUT /hud/paneles` · `DELETE /hud/paneles/{id}` | usuario (JWT) | Las recetas de los paneles que Jarvis ha dibujado en su vista (`hud_panel`): leerlas, reponerlas tras un despliegue (solo si no hay ninguna; se validan como en la herramienta) y quitar una |
 | `GET /hud/datos` | usuario (JWT) | Los datos de una fuente de un panel (`fuente`, `dias`, `destino` para el tráfico, `param` para `dia` —una fecha— y `simulacion` —sus supuestos—): una serie por día, una lista, una cifra, la línea de un día, el abanico de una simulación o la maqueta de la casa (`casa`). Solo fuentes del catálogo `HUD_FUENTES`; **400** si el `param` no vale |
+| `GET /jarvis/constelacion` | usuario (JWT) | La constelación de la vista J.A.R.V.I.S.: caja y jacobo de núcleos, sus servicios (contenedores) con estado `arriba`/`degradado`/`caido`/`dormido`/`sin_datos`, métricas, incidencias y actividad 0-1, y los enlaces (el túnel caja↔jacobo con bytes/s y latencia, uno por servicio). Del Prometheus de caja (`PROMETHEUS_URL`), 10 s en memoria. Sin IPs ni ids de cgroup. Sin la variable o con Prometheus caído, `ok: false` y su `motivo` (nunca 5xx). Ver «La constelación» en `docs/JARVIS.md` |
 | `POST /casa/holograma/luces` | usuario (JWT) | `{area, encender}`: tocar una habitación de la maqueta. Todas sus `light.*`, cada una por `_j_casa_ordenar`. **403** si es la habitación de otro (privada), **404** si el área no está en la maqueta, **503** sin Home Assistant en directo |
 | `GET /telefono/tercero/{tid}/guion` | servicio (`TELEFONO_TERCEROS_TOKEN`) | Las frases del guion que Claude preparó mientras sonaba (`{"frases": […], "listo": bool}`), para que la voice-app genere su voz antes de que hagan falta. 404 si no existe la llamada. Ver `docs/LLAMADAS_TERCEROS.md` |
 | `POST /telefono/a-tres` | servicio (`TELEFONO_TERCEROS_TOKEN`) | La llamada a tres (parche 53): a quién marca la voice-app cuando Mikel dice «ponme con Erik». Cuerpo `{nombre, dicho, call_id}`; solo un contacto con número de persona en España, con la línea libre y si el nombre sale en `dicho` (lo que acaba de decir Mikel). `{ok, tid, nombre, pila, telefono}` o `{ok: false, frase}` con lo que se le dice. Sin franja horaria. Ver `docs/LLAMADAS_TERCEROS.md` |
@@ -157,7 +158,8 @@ falla si alguna ruta de `main.py` no aparece en este fichero.
 | `GET /router/trabajos/{id}/eventos` | JWT | Los eventos del trabajo desde `desde`, retransmitidos (SSE) hasta que termine: `ruta`, `texto`, `pensando`, `herramienta`, `herramienta_fin`, `aviso`, `fin`, `error`, `cancelado`; cada uno con su `n` para reengancharse. Latido como comentario SSE cada 15 s; `corte` si se pierde el router a mitad |
 | `POST /router/trabajos/{id}/cancelar` | JWT | Para un trabajo (mata el proceso de Claude Code o corta a Qwen) |
 | `GET /router/proyectos` | JWT | Las carpetas de `~/claude` en caja que son repositorios git: donde puede trabajar Opus |
-| `GET /router/estado` | JWT | Si el router contesta, si Qwen está encendido y cuántos trabajos hay en marcha. Nunca falla: `router: false` con `detalle` || `GET /programador/proyectos` | JWT | Los proyectos del programador para el panel de la vista J.A.R.V.I.S. (lo mismo que `ver_proyectos`), o `configurado: false`. Crear uno va por `/jarvis/ejecutar` con `encargar_proyecto` |
+| `GET /router/estado` | JWT | Si el router contesta, si Qwen está encendido y cuántos trabajos hay en marcha. Nunca falla: `router: false` con `detalle` |
+| `GET /programador/proyectos` | JWT | Los proyectos del programador para el panel de la vista J.A.R.V.I.S. (lo mismo que `ver_proyectos`), o `configurado: false`. Crear uno va por `/jarvis/ejecutar` con `encargar_proyecto` |
 | `POST /programador/mensaje` | JWT | `{mensaje, proyecto}`: lo mismo que `hablar_con_el_programador`, firmado. 503 sin programador |
 | `GET /auth/spotify/login` | JWT | La URL del consentimiento de Spotify, con `state` firmado (`oauth_state_spotify`). 503 sin app configurada |
 | `GET /auth/spotify/callback` | `state` firmado | Canjea el código y guarda el refresh token en `oauth_tokens` (`provider = spotify`). Devuelve una página, no JSON: la abre el navegador |
@@ -165,6 +167,8 @@ falla si alguna ruta de `main.py` no aparece en este fichero.
 | `WS /voz/oido` | JWT en el primer mensaje (`{"token"}`), nunca en la URL | Puente entre la llamada del navegador y el oído de jacobo (`/escucha`): pasa el PCM y los `fin`/`reinicia`, pone la llave (`OIDO_TOKEN`) y devuelve parciales y finales. `{"tipo":"listo"}` al conectar; `error` con `sin_oido`, `jacobo_no_contesta` o `jacobo_se_cerro` para que el cliente caiga a Scribe. Ver `docs/JARVIS_VOZ.md` |
 | `POST /voz/token` | JWT | Dice con qué voz se habla y emite el permiso si hace falta. Devuelve `proveedor`: `azure` (sin token — su audio va por `/voz/decir`) o `elevenlabs` (token de un solo uso, 15 min, para el WebSocket). Azure va primero cuando está configurado. 503 si no hay ninguna. Rate limit por IP. Ver `docs/JARVIS_VOZ.md` |
 | `POST /voz/decir` | JWT | Sintetiza UNA frase con Azure Speech y la devuelve como `audio/mpeg`. El texto va escapado a SSML: lo escribe el modelo a partir de lo que oye, así que entra como dato y nunca como marcado. 503 si Azure no está configurado, 502 si no contesta o devuelve un 200 vacío. Rate limit por IP |
+| `GET /pelis/limpieza?meses=` | JWT | Qué se puede borrar del disco de las pelis y por qué (lo mismo que `pelis_limpieza`): propuestas por GB, protegidas y carpetas sueltas. Solo lee. 503 sin Radarr o Jellyfin. Ver `docs/PELIS.md` |
+| `POST /pelis/limpiar` | JWT | `{claves, titulos}`: el botón del panel «Disco». Recalcula y borra solo lo que casa con las dos listas y sigue siendo borrable (lo mismo que `pelis_limpiar`). 400 sin claves o sin títulos |
 
 **CORS**: los orígenes permitidos salen de `CORS_ORIGINS` (por defecto
 `http://localhost:5173` y el dominio de Vercel). Si añades otro origen de producción,
@@ -264,7 +268,8 @@ huecos; no se aplica al comprobar choques). Las tres son de `huecos_libres` y
 **Opcionales**: `PRESENCE_TTL_MINUTES`, `PRESENCE_MAX_GAP_HOURS`,
 `ZONAS_GIMNASIO`, `ZONAS_UNI`, `LUGAR_ESTABLE_MIN`, `GIMNASIO_SESION_MIN`,
 `GIMNASIO_SESION_HORAS`, `SALIR_YA_ESTAS_MIN`, `VUELTA_CASA_ENTIDADES`, `VUELTA_CASA_PC`
-(los lugares — ver «Lugares» en `docs/JARVIS.md`),
+(los lugares — ver «Lugares» en `docs/JARVIS.md`), `RECORDAR_CUANDO`,
+`RECORDAR_CADA_VEZ_HORAS` (los recordatorios por sitio o por persona, ídem),
 `RELOJ_AVISO`, `RELOJ_AVISO_HORA`, `RELOJ_AVISO_NOCHES`,
 `AVISOS_MOVIL`, `AVISO_MOVIL_VIVO`, `AVISO_MOVIL_RESCATE`,
 `INGESTA_VIGILAR`, `INGESTA_AVISO_HORAS`, `INGESTA_CORREO_HORAS`, `INGESTA_VIGILA_CADA_MIN`,
@@ -276,6 +281,9 @@ huecos; no se aplica al comprobar choques). Las tres son de `huecos_libres` y
 `BRIEF_CLIMA_ESPERA`, `BRIEF_FT`, `BRIEF_FT_FEEDS`, `BRIEF_FT_MAX` (los titulares de
 economía y del Financial Times, el término del día y el clima del resumen — ver
 `docs/BRIEF.md`),
+`BRIEF_PREMORTEM`, `PREMORTEM_TRAYECTOS_MAX`, `PREMORTEM_BATERIAS` (el pre-mortem del
+día: la sección del correo, apagada por defecto, los trayectos que se miden con Maps y
+las baterías que cuentan — ver `docs/PREMORTEM.md`),
 `RUTINA_FIRE_URL`, `RUTINA_FIRE_TOKEN`, `BRIEF_RUTINA_DESDE`, `RUTINA_BETA`,
 `REVISION_TOKEN`, `ARREGLO_FIRE_URL`, `ARREGLO_FIRE_TOKEN` (la revisión nocturna
 accionable: sin ellas, el issue de la noche sigue saliendo pero no avisa ni se puede
@@ -359,6 +367,7 @@ Variables nuevas: `JARVIS_TOKEN`, `ENCARGO_MAX_CHARS`, `GASTO_PERSIST`,
 `RADARR_PERFIL`, `RADARR_PERFIL_4K`, `PROWLARR_URL`, `PROWLARR_API_KEY`, `ARR_TIMEOUT`, `ARR_PRUEBA_TIMEOUT`,
 `PROGRAMADOR_URL`,
 `PROGRAMADOR_TOKEN`, `PROGRAMADOR_AVISO_TOKEN`, `PROGRAMADOR_DUENOS`, `PROGRAMADOR_TIMEOUT`,
-`PC_MCP_URL`, `PC_MCP_TOKEN`, `PC_MCP_ESPERA_S`, `PC_VISION_MODELO`.
+`PC_MCP_URL`, `PC_MCP_TOKEN`, `PC_MCP_ESPERA_S`, `PC_VISION_MODELO`,
+`FRICCION`, `FRICCION_RETENCION_DIAS`.
 Todas documentadas una a una en `backend/.env.example`.
 

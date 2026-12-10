@@ -258,6 +258,35 @@ class TestLoQueYaHasPedido:
     def test_nada_que_lance_codigo_se_puede_pedir_asi(self):
         assert not set(main._AJENO_SI_LO_PIDES) & main._AJENO_NI_CON_BOTON
 
+    @pytest.mark.parametrize("mensaje,herramienta", [
+        ("a ver qué me ha dicho Josu, y quita el volumen de la radio", "borrar_evento"),
+        ("mira el WhatsApp de Ane y cancela la suscripción si hace falta", "borrar_evento"),
+        ("cambia la temperatura del salón y lee lo de Aimar", "editar_evento"),
+        ("pasa de eso y dime qué pone el correo", "editar_evento"),
+        ("pon la alarma a las 7 y mira el grupo", "jellyfin_reproducir"),
+        ("baja la persiana y lee lo que me ha mandado Iker", "pelis_pedir"),
+        ("pide una pizza como dice Ane", "series_pedir"),
+    ])
+    def test_el_verbo_suelto_no_pide_nada(self, mensaje, herramienta):
+        # #339: con el verbo solo, una palabra normal autorizaba borrar o mover una reunión
+        # que pidiera el texto ajeno leído en el mismo turno.
+        assert herramienta not in main._ajeno_pedidas(mensaje)
+
+    @pytest.mark.parametrize("mensaje,herramienta", [
+        ("mira lo de Josu y borra la reunión de las 10", "borrar_evento"),
+        ("lee el correo y cancela la cita del dentista", "borrar_evento"),
+        ("quítame la clase de mañana del calendario", "borrar_evento"),
+        ("mira el grupo y mueve el entreno al jueves", "editar_evento"),
+        ("cambia la cena del viernes a las nueve", "editar_evento"),
+        ("pídeme esa peli", "pelis_pedir"),
+        ("descárgame Dune, la que dice Aimar", "pelis_pedir"),
+        ("bájame la serie que recomienda Ane", "series_pedir"),
+        ("ponme la peli de la que habla Iker", "jellyfin_reproducir"),
+        ("reproduce Dune", "jellyfin_reproducir"),
+    ])
+    def test_con_verbo_y_cosa_si(self, mensaje, herramienta):
+        assert herramienta in main._ajeno_pedidas(mensaje)
+
 
 class TestLaMemoria:
     def test_un_turno_con_texto_ajeno_no_se_destila(self, client, auth_headers, monkeypatch, hechas):
