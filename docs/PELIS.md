@@ -56,6 +56,51 @@ tests, en `tests/backend/test_pelis.py`.
 | `indexadores_probar` | No | `POST /indexer/test` (uno) o `/indexer/testall` (todos: 77 s con trece el 2026-10-26) |
 | `indexadores_flaresolverr` | No | Al indexador que Cloudflare bloquea le pone la etiqueta del proxy FlareSolverr (`PUT /indexer/{id}?forceSave=true`) y lo vuelve a probar |
 
+## Limpieza del disco (2026-12-10)
+
+«¿Qué puedo borrar para hacer sitio?». Jarvis cruza Radarr y Sonarr con lo que ha visto
+**cada perfil** de Jellyfin y propone qué borrar, ordenado por los GB que libera y con
+el porqué de cada cosa. Las reglas son lógica pura en `backend/limpieza.py` (tests con
+bibliotecas inventadas en `tests/backend/test_limpieza.py`); el enganche, en «Pelis:
+limpieza del disco» de `main.py`.
+
+| Herramienta | Confirma | Qué hace |
+|---|---|---|
+| `pelis_limpieza` | No | Lee (solo GET) los usuarios de Jellyfin no deshabilitados y lo que ha visto cada uno (`/Users`, `/Items` con `UserData`), `GET /movie`, `/series`, `/queue` y `/rootfolder` de Radarr y Sonarr, y devuelve las propuestas, lo protegido y las carpetas sueltas |
+| `pelis_limpiar` | **Sí** | Vuelve a calcular y borra lo aprobado que siga siendo borrable: películas con `pelis_borrar`, temporadas con `series_borrar` (fichero fuera y dejan de vigilarse, para que no se vuelvan a bajar) y descargas con `DELETE /queue/bulk` (sin vetar la versión) |
+
+**Qué se propone**
+
+- Películas **vistas y no revistas en `PELIS_LIMPIEZA_MESES`** (6) por NINGÚN perfil. Lo
+  que nadie ha visto no se toca. Una marcada como vista sin fecha cuenta como vieja.
+- **Temporadas vistas enteras** por alguien, con el último capítulo de hace más de esos
+  meses y nadie a medias.
+- **Descargas paradas** más de `PELIS_LIMPIEZA_COLA_DIAS` (7) o rotas (avisos,
+  fallidas, sin poder importar).
+- **Versiones repetidas** (1080p y 4K de la misma, o un idioma sustituido): se dicen,
+  con cómo borrarlas desde Jellyfin, pero **van a mano** (`borrable: false`): Radarr solo
+  conoce un fichero por película. Las carpetas que Radarr/Sonarr no conocen
+  (`unmappedFolders`) salen aparte, en `carpetas_sueltas`, también a mano.
+- Cada motivo dice quién la vio, hace cuánto, el peso y la resolución, y los GB por hora
+  desde 12.
+
+**Qué no se propone nunca**: lo que UN perfil tiene a medias, en favoritos o con «me
+gusta» (lo más parecido a «quiero ver» que tiene Jellyfin), y los `tmdb_id` de
+`PELIS_LIMPIEZA_PROTEGIDAS`. Sin Jellyfin no se propone nada: «nadie la ha visto» y «no
+lo sé» no pueden parecerse.
+
+**El sí.** Un solo botón (o un «sí» hablado) para todo o una parte: `pelis_limpiar`
+lleva las `claves` y los `titulos`, y al ejecutar **se vuelve a calcular**: lo que
+alguien haya empezado entretanto, o lo que no casa con un título del botón, se queda.
+
+**El panel** es la pestaña «Disco de pelis» de la zona dev (`src/components/dev/Disco.jsx`,
+`GET /pelis/limpieza` y `POST /pelis/limpiar`). Va en Life Assistant y no en Cartelera
+porque aquí está todo lo que hace falta: la lógica, la clave de servidor de Jellyfin con
+la que se ve lo de los cinco perfiles (Cartelera entra con el usuario de quien la abre y
+solo ve lo suyo) y el borrado por Radarr/Sonarr con `pelis_borrar`/`series_borrar`.
+Cartelera borra por Seerr, es de toda la casa y no se autentica contra este backend:
+llevarlo allí sería duplicar las reglas en otro repo, sin remoto.
+
 ## En 4K (2026-11-09)
 
 Mortadelo bajó en 1080p y Jarvis no sabía decir en qué resolución estaba ni pedirla en 4K.
@@ -131,14 +176,14 @@ Lo que cambia respecto a las pelis:
 
 ## El teléfono
 
-Las de mirar (`pelis_buscar`, `pelis_descargas`, `pelis_versiones`, `indexadores_estado`, y las
-mismas de series) **entran** en
+Las de mirar (`pelis_buscar`, `pelis_descargas`, `pelis_versiones`, `pelis_limpieza`,
+`indexadores_estado`, y las mismas de series) **entran** en
 `_MCP_SERVIDOR_SOLO_LECTURA`, con el criterio de Jellyfin: poco texto ajeno, recortado y
 marcado como dato.
 
 Desde el 2026-10-27 («los mismos permisos que el Jarvis de Telegram») también lo demás:
 
-- **Pedir y borrar** (pelis y series) van al móvil con el botón «Sí, hazlo» (`PREGUNTAS_ACCIONES`, el
+- **Pedir y borrar** (pelis y series, y `pelis_limpiar` desde el 2026-12-10) van al móvil con el botón «Sí, hazlo» (`PREGUNTAS_ACCIONES`, el
   mismo camino que el calendario: «Lo que se confirma en el móvil» en `docs/JARVIS.md`).
   La frase la escribe `describir` con los datos de Radarr, igual que el botón de
   Telegram, y el «sí» ejecuta lo guardado. Las dos se pueden confirmar además hablando

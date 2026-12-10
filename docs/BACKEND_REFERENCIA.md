@@ -167,6 +167,8 @@ falla si alguna ruta de `main.py` no aparece en este fichero.
 | `WS /voz/oido` | JWT en el primer mensaje (`{"token"}`), nunca en la URL | Puente entre la llamada del navegador y el oído de jacobo (`/escucha`): pasa el PCM y los `fin`/`reinicia`, pone la llave (`OIDO_TOKEN`) y devuelve parciales y finales. `{"tipo":"listo"}` al conectar; `error` con `sin_oido`, `jacobo_no_contesta` o `jacobo_se_cerro` para que el cliente caiga a Scribe. Ver `docs/JARVIS_VOZ.md` |
 | `POST /voz/token` | JWT | Dice con qué voz se habla y emite el permiso si hace falta. Devuelve `proveedor`: `azure` (sin token — su audio va por `/voz/decir`) o `elevenlabs` (token de un solo uso, 15 min, para el WebSocket). Azure va primero cuando está configurado. 503 si no hay ninguna. Rate limit por IP. Ver `docs/JARVIS_VOZ.md` |
 | `POST /voz/decir` | JWT | Sintetiza UNA frase con Azure Speech y la devuelve como `audio/mpeg`. El texto va escapado a SSML: lo escribe el modelo a partir de lo que oye, así que entra como dato y nunca como marcado. 503 si Azure no está configurado, 502 si no contesta o devuelve un 200 vacío. Rate limit por IP |
+| `GET /pelis/limpieza?meses=` | JWT | Qué se puede borrar del disco de las pelis y por qué (lo mismo que `pelis_limpieza`): propuestas por GB, protegidas y carpetas sueltas. Solo lee. 503 sin Radarr o Jellyfin. Ver `docs/PELIS.md` |
+| `POST /pelis/limpiar` | JWT | `{claves, titulos}`: el botón del panel «Disco». Recalcula y borra solo lo que casa con las dos listas y sigue siendo borrable (lo mismo que `pelis_limpiar`). 400 sin claves o sin títulos |
 
 **CORS**: los orígenes permitidos salen de `CORS_ORIGINS` (por defecto
 `http://localhost:5173` y el dominio de Vercel). Si añades otro origen de producción,

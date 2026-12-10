@@ -216,6 +216,7 @@ Ficheros clave:
 | `backend/check_config.py` | Comprueba que la configuración del backend está completa |
 | `backend/boveda.py` | El diario de la bóveda de Obsidian **sin modelo**: lógica pura con una lista blanca de hechos (`HECHOS_PERMITIDOS`), escritura atómica y rutas que no salen de la bóveda. Escrito y **sin enganchar**: el diario que corre lo escribe Codex. Ver «El diario de la bóveda» en `docs/JARVIS.md` |
 | `backend/anticipa.py` | La lógica pura de la anticipación: qué se apunta, qué es un patrón, la confianza y cuándo toca sugerir. Sin red ni reloj; el enganche está en `main.py`. Ver `docs/JARVIS_ANTICIPA.md` |
+| `backend/limpieza.py` | La lógica pura de la limpieza del disco de las pelis: qué se propone borrar, por qué y qué protege (a medias, favoritos, para ver). Sin red ni reloj; el enganche (`pelis_limpieza`, `pelis_limpiar`) está en `main.py`. Ver `docs/PELIS.md` |
 | `backend/nucleo_seguridad.json` | **El núcleo de seguridad: solo lo cambia Mikel, a mano.** Qué puede sugerir Jarvis por un patrón, qué es irreversible y qué rutas y símbolos no puede tocar un parche suyo. Jarvis lo lee; ninguna herramienta lo escribe |
 | `espejo/` | El espejo de parches (`docs/JARVIS_PARCHES_ESPEJO.md`): `espejo.py` (la puerta, el informe y el rastro), `espejo.sh` y `comparar.py` (las pruebas en una copia sin red, EN `caja`) y `canario.sh` (encender un parche un día y apagarlo solo si falla) |
 
