@@ -28467,7 +28467,8 @@ def _args_de(herramienta: str, args: dict) -> dict:
     for k, v in (args or {}).items():
         if k not in declarados or v in (None, ""):
             continue
-        if declarados[k].get("type") == "array" and                 (declarados[k].get("items") or {}).get("type") == "string":
+        if (declarados[k].get("type") == "array"
+                and (declarados[k].get("items") or {}).get("type") == "string"):
             # Una lista de ids (`idea_ids`): cada uno como texto corto, con su tope.
             tope = int(declarados[k].get("maxItems") or 20)
             limpios[k] = [str(x)[:64] for x in v[:tope + 1]] if isinstance(v, list) else []
