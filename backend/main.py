@@ -27097,7 +27097,7 @@ def _agenda_rara_si_toca() -> dict:
         logger.info("Agenda rara: llamada con %d citas hasta el %s", len(sel), hasta)
         return {"agenda_rara": len(sel)}
     try:
-        http.delete(f"{AVISOS_LLAMADAS_URL}?aviso_id=eq.{rid}", headers=supabase_headers())
+        http.delete(f"{AVISOS_LLAMADAS_URL}?aviso_id=eq.{quote(rid, safe='')}", headers=supabase_headers())
     except Exception as e:
         logger.warning("Agenda rara: no se pudo devolver la reserva (%s)", e)
     return {}
