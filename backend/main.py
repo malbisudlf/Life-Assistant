@@ -58,6 +58,8 @@ import zipfile
 # La lógica pura de la anticipación (docs/JARVIS_ANTICIPA.md): sin red, sin reloj.
 import anticipa
 import jacobo
+# La constelación de la vista J.A.R.V.I.S.: de lo que dice Prometheus a nodos y enlaces.
+import constelacion
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("life-assistant")
@@ -33546,6 +33548,67 @@ def tele_tablero(request: Request):
     if _tablero_cache["datos"] is None or time.time() - _tablero_cache["ts"] > _TABLERO_SEG:
         _tablero_cache.update(ts=time.time(), datos=_tablero())
     return _tablero_cache["datos"]
+
+
+# ── La constelación (2026-12-10) ───────────────────────────────────────────────
+# La infraestructura de casa como una red viva en la vista J.A.R.V.I.S.: caja y jacobo de
+# núcleos y sus servicios alrededor, cada uno con su salud y su actividad. Todo sale del
+# Prometheus de caja (el que mide las dos máquinas, etiqueta `maquina`); la lógica pura y
+# las consultas están en `backend/constelacion.py`. Sin `PROMETHEUS_URL`, apagada.
+#
+# Lo que NO sale: IPs (la etiqueta `instance` lleva las de la LAN y Tailscale), ids de
+# cgroup ni nombres raros. La respuesta viaja por internet y el repositorio es público.
+PROMETHEUS_URL = os.getenv("PROMETHEUS_URL", "").rstrip("/")
+# 10 s: Prometheus mira cada 30, así que más a menudo no hay nada nuevo que enseñar, y la
+# vista abierta en dos pantallas no lanza 23 consultas cada una.
+_CONSTELACION_SEG = 10
+_constelacion_cache: dict = {"ts": 0.0, "datos": None}
+_constelacion_lock = threading.Lock()
+
+
+def _prom_consulta(consulta: str) -> list:
+    """Una consulta instantánea a Prometheus: la lista `result`, o [] si falla."""
+    try:
+        r = http.get(f"{PROMETHEUS_URL}/api/v1/query", params={"query": consulta}, timeout=5)
+        d = r.json() if r.status_code == 200 else {}
+    except (requests.RequestException, ValueError) as e:
+        logger.info("Constelación: Prometheus no contesta (%s)", type(e).__name__)
+        return []
+    if not isinstance(d, dict) or d.get("status") != "success":
+        return []
+    res = (d.get("data") or {}).get("result")
+    return res if isinstance(res, list) else []
+
+
+def _constelacion() -> dict:
+    if not PROMETHEUS_URL:
+        return {"ok": False, "motivo": "Falta PROMETHEUS_URL en el backend"}
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futuros = {k: pool.submit(_prom_consulta, q) for k, q in constelacion.CONSULTAS.items()}
+        datos = {k: f.result() for k, f in futuros.items()}
+    if not datos.get("up"):
+        return {"ok": False, "motivo": "Prometheus no contesta"}
+    try:
+        durmiendo = _jacobo_durmiendo()
+    except Exception:
+        durmiendo = False
+    try:
+        caidos = set(_servicios_caidos())
+    except Exception:
+        caidos = set()
+    return constelacion.construir(datos, ahora_ts=time.time(), jacobo_durmiendo=durmiendo,
+                                  caidos_vigia=caidos)
+
+
+@app.get("/jarvis/constelacion")
+def jarvis_constelacion(_: dict = Depends(verify_token)):
+    """La constelación de la vista: núcleos, servicios y enlaces con su salud y su actividad.
+    Diez segundos en memoria; un fallo de Prometheus sale como `ok: false`, nunca como 5xx."""
+    with _constelacion_lock:
+        if (_constelacion_cache["datos"] is None
+                or time.time() - _constelacion_cache["ts"] > _CONSTELACION_SEG):
+            _constelacion_cache.update(ts=time.time(), datos=_constelacion())
+        return _constelacion_cache["datos"]
 
 
 class TelefonoCasaIn(BaseModel):
