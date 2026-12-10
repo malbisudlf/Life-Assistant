@@ -1014,7 +1014,8 @@ está en la sección «Lugares» de `backend/main.py`, y la lógica pura del das
   tú—, que entrega el despachador de siempre. Solo saltan si se apuntaron **antes** de
   esa llegada o salida: si no, un «al llegar a casa» dicho en casa sonaría al momento, y un
   reinicio que reprocesa la llegada los sonaría todos. `mis_recordatorios` y
-  `cancelar_recordatorio` cubren los dos tipos.
+  `cancelar_recordatorio` cubren los dos tipos. Con `RECORDAR_CUANDO=1`, además «cada
+  vez» y caducidad: ver la sección siguiente.
 - **Jarvis lo sabe sin preguntar** (`_jarvis_contexto_lugar`, en el prompt de sistema):
   dónde estás, desde cuándo y, en la uni, si estás en clase. Va en el prompt y no solo en
   `donde_estoy` porque cambia CÓMO contestar: en clase o entre dos series una respuesta de
@@ -1026,6 +1027,55 @@ está en la sección «Lugares» de `backend/main.py`, y la lógica pura del das
   (`_tramos_sin_lugar`) y queda un error en el registro diciendo qué falta.
 - **Lo que se descartó**: callar la firma de malestar por la FC del gimnasio. Mira la FC
   en reposo, la HRV y la respiración de cada día, que no se mueven por estar entrenando.
+
+### Recordatorios por sitio o por persona (2026-12-10)
+
+«La próxima vez que hable con Erik, dile que me devuelva el libro», «cada vez que llegue al
+gimnasio, recuérdame pesarme», «cuando salga de casa esta semana, que coja el paraguas».
+Encima de los recordatorios por lugar de arriba: la misma tabla (`recordatorios_lugar`,
+ampliada por la migración `20261210_recordar_cuando`), el mismo camino al móvil (al saltar
+se convierten en un recordatorio normal sin regla, y el reloj rápido de lo que pides tú lo
+manda en menos de un minuto) y el mismo anti-rebote del GPS (`LUGAR_ESTABLE_MIN`: una
+llegada o una salida solo cuenta cuando el lugar firme cambia). **Nace apagado**
+(`RECORDAR_CUANDO=0`): apagado, los de lugar se comportan exactamente como antes y la
+herramienta de persona ni se ofrece. La lógica pura vive en `backend/recordar.py`; el
+enganche, en «Recordatorios por sitio o por persona» de `backend/main.py`.
+
+- **Herramientas.** `recordarme_con_alguien` (persona, texto, `veces` = una/cada_vez,
+  `dias` = hasta cuándo vale) y, en `recordarme_en_un_lugar`, los mismos `veces` y `dias`.
+  Listar y borrar, con `mis_recordatorios` y `cancelar_recordatorio`, que ya miraban esta
+  tabla. Las dos de apuntar están en el teléfono (`_MCP_SERVIDOR_ACCIONES`).
+- **A quién se refiere un nombre.** Se resuelve AL APUNTARLO, contra tus contactos (los de
+  las llamadas a terceros: Outlook + iCloud, `_buscar_contacto`). Si hay dos Erik, no se
+  adivina: vuelve con los candidatos y Jarvis pregunta cuál (el nombre exacto guardado sí
+  desempata). Se guarda el nombre de la agenda y su teléfono, y desde ahí **se le reconoce
+  por el número**, no por cómo escriba nadie su nombre. Sin teléfono de España no se apunta.
+- **Dónde salta uno de persona:**
+  - Jarvis le llama (`llamar_a_alguien`): va en el encargo de la llamada («de parte de
+    Mikel, díselo») y te llega «Llamo a Erik y se lo digo de su parte: …». Se consume al
+    lanzar la llamada, aunque no la coja: el aviso ya te ha llegado.
+  - La llamada a tres (`POST /telefono/a-tres`): te llega al móvil y la respuesta lleva
+    `recordatorio` con la frase para decírtela al conectar. **La voice-app aún no la lee**
+    (haría falta un parche del 53); hasta entonces, solo el aviso.
+  - WhatsApp: una pasada ligera cada minuto desde el tick de las alarmas
+    (`_recordar_wa_lanzar`), **solo si hay alguno de persona pendiente**, que mira la
+    última hora del puente: un mensaje nuevo suyo («Erik le ha escrito…») o tuyo («Está
+    escribiendo a Erik…») en su chat individual. No depende de `WHATSAPP_VIGILANCIA` y no
+    pasa ningún texto a ningún modelo: solo mira quién y cuándo. Los grupos no cuentan.
+  - Pedirle a Jarvis que lea su chat (`whatsapp_leer` con ese chat): el resultado lleva
+    `recordatorio_de_mikel`.
+  - Lo que **no** ve: que le llames o te llame desde tu propio móvil, y que abras su chat
+    en el teléfono sin escribir nada.
+- **Una vez o cada vez.** Uno de una vez se cierra con `disparado_at`. Uno de «cada vez»
+  sigue vivo y apunta `ultimo_disparo`; no vuelve a saltar en `RECORDAR_CADA_VEZ_HORAS`
+  (4 por defecto), para que una conversación de veinte mensajes o tres llegadas en una
+  tarde no sean veinte avisos. La reserva es un PATCH condicional sobre ese
+  `ultimo_disparo`, como la del despacho.
+- **Caducidad.** `dias` pone `caduca`; uno caducado se cierra sin avisar la próxima vez que
+  se mira y deja de salir en `mis_recordatorios`.
+- **Lo que no salta por algo de antes.** Como los de lugar: nada salta por un suceso
+  anterior a apuntarlo (un mensaje de Erik de hace una hora no dispara el que acabas de
+  pedir), y la pasada de WhatsApp no mira lo que llegó antes de arrancar el backend.
 
 ### La llegada a casa (2026-11-11)
 

@@ -264,7 +264,8 @@ huecos; no se aplica al comprobar choques). Las tres son de `huecos_libres` y
 **Opcionales**: `PRESENCE_TTL_MINUTES`, `PRESENCE_MAX_GAP_HOURS`,
 `ZONAS_GIMNASIO`, `ZONAS_UNI`, `LUGAR_ESTABLE_MIN`, `GIMNASIO_SESION_MIN`,
 `GIMNASIO_SESION_HORAS`, `SALIR_YA_ESTAS_MIN`, `VUELTA_CASA_ENTIDADES`, `VUELTA_CASA_PC`
-(los lugares — ver «Lugares» en `docs/JARVIS.md`),
+(los lugares — ver «Lugares» en `docs/JARVIS.md`), `RECORDAR_CUANDO`,
+`RECORDAR_CADA_VEZ_HORAS` (los recordatorios por sitio o por persona, ídem),
 `RELOJ_AVISO`, `RELOJ_AVISO_HORA`, `RELOJ_AVISO_NOCHES`,
 `AVISOS_MOVIL`, `AVISO_MOVIL_VIVO`, `AVISO_MOVIL_RESCATE`,
 `INGESTA_VIGILAR`, `INGESTA_AVISO_HORAS`, `INGESTA_CORREO_HORAS`, `INGESTA_VIGILA_CADA_MIN`,
