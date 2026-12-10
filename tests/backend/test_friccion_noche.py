@@ -37,7 +37,7 @@ MOMENTOS = [
      "herramientas": [], "herramientas_anteriores": [], "errores": [], "segundos": 3.0},
     {"ts": "2026-12-09T21:00:00+00:00", "boca": "chat", "tipos": ["lento"],
      "peticion": "pon algo para ver", "anterior": "", "respuesta": "Le propongo tres.",
-     "herramientas": ["pelis_proponer"], "herramientas_anteriores": [], "errores": [], "segundos": 48.2},
+     "herramientas": ["pelis_buscar"], "herramientas_anteriores": [], "errores": [], "segundos": 48.2},
 ]
 LLAMADAS = [{"sesion": {"id": "llamada-inventada", "inicio": "2026-12-09T17:20:00Z", "turnos": [
     {"dicho": "abre la puerta del garaje", "voz": "No puedo hacer eso.", "herramientas": ["casa_leer"], "errores": [], "segundos": 3},
