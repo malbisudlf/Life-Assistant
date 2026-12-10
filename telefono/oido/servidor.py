@@ -42,6 +42,7 @@ API:
 """
 
 import asyncio
+import collections
 import hmac
 import json
 import logging
@@ -112,12 +113,20 @@ async def arranca_whisper(app, nombre, puerto, modelo):
 async def vigila(nombre, proc, vista):
     """Lee su stderr (lo de Vulkan va por ahí, sin búfer) para saber si usa la GPU, lo vacía
     para que la tubería no se llene y lo bloquee, y tumba el servicio si muere: que Docker
-    lo levante entero es mejor que seguir medio sordo."""
+    lo levante entero es mejor que seguir medio sordo.
+
+    Guarda sus últimas líneas y las escribe al morir: el 2026-12-10 el «final» murió con
+    código -6 (un abort de whisper.cpp, que explica el porqué en stderr) en mitad de una
+    llamada, y como su stderr se tiraba no quedó ni rastro de la causa."""
+    ultimas = collections.deque(maxlen=15)
     while linea := await proc.stderr.readline():
         if b"using Vulkan0 backend" in linea:
             vista["gpu"] = True
+        if linea.strip():
+            ultimas.append(linea.decode("utf-8", "replace").rstrip()[:300])
     await proc.wait()
-    log.error("whisper-server %s se ha parado (código %s): salgo", nombre, proc.returncode)
+    log.error("whisper-server %s se ha parado (código %s): salgo. Lo último que dijo:\n%s",
+              nombre, proc.returncode, "\n".join(ultimas) or "(nada)")
     os._exit(1)
 
 
