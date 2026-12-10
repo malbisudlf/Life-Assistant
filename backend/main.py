@@ -45458,6 +45458,17 @@ _AJENO_PIDE_CITA = re.compile(
     r"\b(crea|creame|pon|ponme|mete|meteme|apunta|apuntame|anota|anotame|agenda|agendame|"
     r"reserva|reservame|bloquea|bloqueame)\b[^.?!]{0,60}\b(citas?|eventos?|reunion(es)?|"
     r"quedadas?|calendario|agenda|bloques?|huecos?|ratos?)\b")
+_AJENO_EVENTO = (r"\b(citas?|eventos?|reunion(es)?|quedadas?|calendario|agenda|clases?|"
+                 r"entrenos?|entrenamientos?|partidos?|cenas?|comidas?|examen(es)?|tutorias?|"
+                 r"planes|plan|dentista|medico)\b")
+_AJENO_VIDEO = (r"\b(pelis?|peliculas?|series?|temporadas?|capitulos?|episodios?|jellyfin|"
+                r"documental(es)?)\b")
+# «Descárgame Dune» no nombra nada más que el título, así que «descarga» vale solo; «baja»
+# y «pide» no («baja la persiana», «pide una pizza»): esos, con la palabra.
+_AJENO_PIDE_DESCARGA = re.compile(
+    r"\b(descarga|descargala|descargalo|descargame|descargamela|descargamelo)\b|"
+    r"\b(pide|pideme|pidela|pidemela|baja|bajala|bajame|bajamela)\b[^.?!]{0,40}"
+    + _AJENO_VIDEO)
 _AJENO_SI_LO_PIDES = {
     "recordarme":             _AJENO_PIDE_AVISO,
     "recordarme_en_un_lugar": _AJENO_PIDE_AVISO,
@@ -45471,18 +45482,20 @@ _AJENO_SI_LO_PIDES = {
     "reservar_bloques":       _AJENO_PIDE_CITA,
     "crear_tarea":            re.compile(r"\b(apunta|apuntame|anota|anotame|crea|creame|pon|ponme|"
                                          r"mete|meteme)\b[^.?!]{0,40}\b(tareas?|to ?do|pendientes?)\b"),
+    # Verbo Y de qué habla (#339): con el verbo suelto, «quita el volumen» o «cambia la
+    # temperatura» dejaban borrar o mover una reunión que pidiera un WhatsApp leído en el
+    # mismo turno. Sin la palabra, se le pregunta, y su siguiente mensaje ya no es ajeno.
     "editar_evento":          re.compile(r"\b(mueve|muevela|muevelo|muevemela|muevemelo|cambia|"
                                          r"cambiala|cambialo|pasa|pasala|pasalo|retrasa|retrasala|"
-                                         r"adelanta|adelantala)\b"),
-    "borrar_evento":          re.compile(r"\b(borra|borrala|borralo|quita|quitala|quitalo|anula|"
-                                         r"anulala|cancela|cancelala)\b"),
-    "pelis_pedir":            re.compile(r"\b(pide|pideme|pidela|pidemela|descarga|descargala|"
-                                         r"descargame|descargamela|baja|bajala|bajame|"
-                                         r"bajamela)\b"),
-    "series_pedir":           re.compile(r"\b(pide|pideme|pidela|pidemela|descarga|descargala|"
-                                         r"descargame|descargamela|baja|bajala|bajame|"
-                                         r"bajamela)\b"),
-    "jellyfin_reproducir":    re.compile(r"\b(pon|ponme|ponla|ponlo|reproduce|echa|echame)\b"),
+                                         r"adelanta|adelantala)\b[^.?!]{0,60}" + _AJENO_EVENTO),
+    "borrar_evento":          re.compile(r"\b(borra|borrame|borrala|borralo|quita|quitame|"
+                                         r"quitala|quitalo|anula|anulame|anulala|cancela|"
+                                         r"cancelame|cancelala)\b[^.?!]{0,60}" + _AJENO_EVENTO),
+    "pelis_pedir":            _AJENO_PIDE_DESCARGA,
+    "series_pedir":           _AJENO_PIDE_DESCARGA,
+    "jellyfin_reproducir":    re.compile(r"\b(reproduce|reproducela|reproducelo)\b|"
+                                         r"\b(pon|ponme|ponla|ponlo|echa|echame)\b[^.?!]{0,40}"
+                                         + _AJENO_VIDEO),
     "cine_empezar":           re.compile(r"\b(pon|ponme|ponla|ponlo|reproduce|echa|echame|"
                                          r"empieza|empiezala|dale|esa|ese)\b"),
     "camaras_vigilar":        re.compile(r"\b(vigila|vigilame|vigilala|vigilalo|vigilar|"
