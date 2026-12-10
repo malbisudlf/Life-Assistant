@@ -12,7 +12,7 @@ SI = ["sí", "Sí, hazlo", "sí, dale", "Dale caña", "venga, va", "Por supuesto
       # Parche 56: insistiendo con el subjuntivo.
       "¡Que lo mandes! ¡Hostia! ¡Sí, mándalo!", "que lo envíes"]
 NO = ["no", "No, déjalo", "mejor no", "ni de coña", "cancélalo", "olvídalo", "no lo hagas",
-      "ahora no", "para, para", "que va"]
+      "ahora no", "para, para", "que va", "nunca", "no, nunca"]
 NADA = ["", "sí, pero a las once", "espera", "no sé", "perfecto", "eso es", "correcto",
         "exacto", "si puedes, mira el calendario", "vale, y añade también el logo", "la pastilla",
         "el regalo", "sí no", "cambia la hora", "llama a Erik mejor", "¿qué hora es?",

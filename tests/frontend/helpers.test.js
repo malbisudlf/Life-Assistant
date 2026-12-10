@@ -2478,7 +2478,7 @@ describe("confirmar hablando", () => {
                          "quítalas todas", "mándaselo", "Hazlo ya, por favor", "Sí señor"]) {
       expect(esConfirmacionHablada(dicho)).toBe(true);
     }
-    for (const dicho of ["ni de coña", "cancélalo", "ahora no", "que va"]) {
+    for (const dicho of ["ni de coña", "cancélalo", "ahora no", "que va", "nunca"]) {
       expect(esNegacionHablada(dicho)).toBe(true);
     }
     // Las palabras de lo propuesto cuentan; las de otra cosa, no.

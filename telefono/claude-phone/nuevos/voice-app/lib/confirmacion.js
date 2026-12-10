@@ -69,7 +69,7 @@ const PALABRAS_SI = new Set((
 ).split(' '));
 const PALABRAS_NO = new Set((
   'no nop dejalo deja cancela cancelalo cancelala anula anulalo olvidalo olvidate quita para ' +
-  'negativo'
+  'negativo nunca'
 ).split(' '));
 const RELLENO = new Set((
   'anda ando tio tia hombre joder hostia ostia cono ya pues eh ah oye mira bueno perfecto que ' +
@@ -83,7 +83,9 @@ const RELLENO_CORTO = new Set([
   'eh', 'ah', 'oye', 'mira', 'bueno', 'perfecto', 'que', 'senor', 'ahora', 'mismo'
 ]);
 // Lo que convierte un sí en otra cosa: esto nunca se vuelve a preguntar, va a Claude.
-const MATIZA = new Set(['pero', 'mejor', 'espera', 'cambia', 'aunque', 'antes', 'despues', 'nunca',
+// «Nunca» no matiza: es un no, como en el backend y en el dashboard (las tres copias van a
+// la vez; revisión del 2026-11-19, #347).
+const MATIZA = new Set(['pero', 'mejor', 'espera', 'cambia', 'aunque', 'antes', 'despues',
   'nada', 'luego', 'otro', 'otra']);
 // Parche 50: frases hechas que se reducen a una palabra antes de mirar palabra a palabra.
 const FRASES_HECHAS = [

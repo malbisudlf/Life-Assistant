@@ -2482,6 +2482,12 @@ docker logs voice-app 2>&1 | grep "segunda escucha"     # en la próxima pregunt
 
 Vuelta atrás: la imagen `antes-p56`.
 
+**Retoque sin número (2026-12-10, revisión #347): «nunca» es un no.** En el backend
+(`_SN_NO`) y en el dashboard (`SN_NO`) ya lo era; aquí estaba en `MATIZA` y devolvía
+`null`. Pasa a `PALABRAS_NO` en `lib/confirmacion.js` (caso nuevo en
+`test/parche50.test.js`). **Sin aplicar en caja todavía**: se copia `lib/confirmacion.js`
+y se reconstruye la voice-app como en el 56.
+
 ## Avería del 2026-11-18: FreeSWITCH sin perfil SIP, y nadie se enteró
 
 De las 15:19 a las 16:13 (hora de Madrid) **todas las llamadas fallaron con 503**, las de Mikel
