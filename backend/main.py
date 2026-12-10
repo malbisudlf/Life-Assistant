@@ -37860,10 +37860,11 @@ def _peli_esperando_4k(m: dict, perfil_4k: Optional[int]) -> bool:
                 and m.get("hasFile") and 0 < _peli_resolucion_px(m) < 2160)
 
 
-def _radarr_raiz() -> str:
-    raices = [r for r in _arr_lista(_arr("radarr", "GET", "/rootfolder")) if r.get("path")]
+def _arr_raiz(servicio: str) -> str:
+    """La carpeta de destino de Radarr o Sonarr: la primera que tenga ruta."""
+    raices = [r for r in _arr_lista(_arr(servicio, "GET", "/rootfolder")) if r.get("path")]
     if not raices:
-        raise ArrNoContesta("Radarr no tiene carpeta de películas.")
+        raise ArrNoContesta(f"{servicio.capitalize()} no tiene carpeta de destino.")
     return str(raices[0]["path"])
 
 
@@ -37972,7 +37973,7 @@ def _j_pelis_pedir(tmdb_id, titulo: str, en_4k=False) -> dict:
             return {"ok": True, "buscando": _peli_nombre(m) + (" en 4K" if en_4k else ""),
                     "nota": "Ya estaba en Radarr: la está buscando otra vez."}
         nueva = {k: v for k, v in m.items() if k != "id"}
-        nueva.update(qualityProfileId=_radarr_perfil_id(en_4k), rootFolderPath=_radarr_raiz(),
+        nueva.update(qualityProfileId=_radarr_perfil_id(en_4k), rootFolderPath=_arr_raiz("radarr"),
                      monitored=True, minimumAvailability="released",
                      addOptions={"searchForMovie": True})
         _arr("radarr", "POST", "/movie", cuerpo=nueva)
@@ -38413,13 +38414,6 @@ def _j_series_pedir(tvdb_id, titulo: str, temporada=None, en_4k=False) -> dict:
                     + ("" if t is not None else " Las temporadas nuevas también se bajarán.")
                     + (" Solo vale 4K: si no hay, se queda esperando a que salga."
                        if en_4k else "")}
-
-
-def _arr_raiz(servicio: str) -> str:
-    raices = [r for r in _arr_lista(_arr(servicio, "GET", "/rootfolder")) if r.get("path")]
-    if not raices:
-        raise ArrNoContesta(f"{servicio.capitalize()} no tiene carpeta de destino.")
-    return str(raices[0]["path"])
 
 
 def _j_series_versiones(tvdb_id, titulo: str, temporada=None) -> dict:
