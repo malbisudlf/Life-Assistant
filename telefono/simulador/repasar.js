@@ -8,6 +8,7 @@
  *   node telefono/simulador/repasar.js                      # mira y escribe el informe
  *   node telefono/simulador/repasar.js --pensar --avisar    # lo de cada noche
  *   node telefono/simulador/repasar.js --horas 72           # más atrás
+ *   node telefono/simulador/repasar.js --json --horas 24    # solo mirar, en JSON, sin escribir nada
  *
  * Tres pasos, y solo el segundo gasta algo:
  *   1. **Mirar** (`friccion.js`, sin modelo): las transcripciones de las sesiones del
@@ -43,12 +44,13 @@ function opciones(argv) {
   const casa = os.homedir();
   const o = { horas: 24, trabajo: path.join(casa, 'telefono-jarvis'), sesiones: '',
               salida: path.join(casa, 'telefono-repaso'), backend: 'http://127.0.0.1:8080',
-              modelo: 'claude-sonnet-5-5', pensar: false, avisar: false,
+              modelo: 'claude-sonnet-5-5', pensar: false, avisar: false, json: false,
               simulador: path.join(casa, 'telefono-simulador') };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--pensar') o.pensar = true;
     else if (a === '--avisar') o.avisar = true;
+    else if (a === '--json') o.json = true;
     else if (a.indexOf('--') === 0 && a.slice(2) in o) {
       const v = argv[++i];
       o[a.slice(2)] = (typeof o[a.slice(2)] === 'number') ? parseInt(v, 10) : v;
@@ -188,6 +190,13 @@ function simulacionDeAnoche(dir, ahora) {
 async function principal() {
   const o = opciones(process.argv.slice(2));
   const llamadas = mirar(o.sesiones, o.horas);
+  // Para la fricción de la noche (`evals/friccion_noche.py`): las llamadas con roces tal
+  // cual las ve friccion.js, por stdout y sin tocar ni el informe ni los casos. Así los
+  // roces del teléfono se cuentan con el criterio de aquí y no con otro.
+  if (o.json) {
+    process.stdout.write(JSON.stringify(llamadas.filter(function (l) { return l.roces.length; })) + '\n');
+    return;
+  }
   const conRoces = llamadas.filter(function (l) { return l.roces.length; });
   const todos = conRoces.flatMap(function (l) { return l.roces; });
   const turnos = llamadas.flatMap(function (l) { return l.sesion.turnos.map(function (t) { return t.segundos; }); })

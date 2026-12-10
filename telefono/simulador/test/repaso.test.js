@@ -107,3 +107,19 @@ test('mirar: solo las llamadas recientes y con algún turno; los casos no se rep
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('--json: las llamadas con roces por stdout, sin escribir nada', function () {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'repaso-json-'));
+  const sesiones = path.join(dir, 'sesiones');
+  const salida = path.join(dir, 'salida');
+  fs.mkdirSync(sesiones);
+  fs.writeFileSync(path.join(sesiones, 'abc.jsonl'), llamada().join('\n'));
+  const { execFileSync } = require('child_process');
+  const out = execFileSync(process.execPath, [path.join(__dirname, '..', 'repasar.js'), '--json',
+    '--sesiones', sesiones, '--salida', salida, '--horas', '1000000'], { encoding: 'utf8' });
+  const llamadas = JSON.parse(out);
+  assert.strictEqual(llamadas.length, 1);
+  assert.ok(llamadas[0].roces.length > 0);
+  assert.ok(llamadas[0].sesion.turnos[0].dicho);
+  assert.ok(!fs.existsSync(salida), 'con --json no se escribe el informe');
+});
