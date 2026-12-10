@@ -147,7 +147,8 @@ def clasificar(ev: dict, titulo_trabajo: str = "") -> str:
         return "clase"
     if titulo_trabajo and titulo_trabajo in titulo.lower():
         return "trabajo"
-    if _tiene(titulo, _PALABRAS_ENTRENO):
+    # `deporte` es lo que ya dice el backend del evento (su calendario o su asunto).
+    if ev.get("deporte") or _tiene(titulo, _PALABRAS_ENTRENO):
         return "entreno"
     return "otro"
 
@@ -638,7 +639,8 @@ def normalizar(dia: dict) -> dict:
                   "ini": ini, "fin": fin if fin > ini else ini + timedelta(minutes=1),
                   "lugar": (e.get("lugar") or "").strip(), "con_gente": bool(e.get("con_gente")),
                   "hecha": bool(e.get("hecha")), "fuente": e.get("fuente") or "outlook",
-                  "entrega": bool(e.get("entrega")), "tipo": e.get("tipo")}
+                  "entrega": bool(e.get("entrega")), "deporte": bool(e.get("deporte")),
+                  "tipo": e.get("tipo")}
         salida["tipo"] = clasificar(salida, trabajo)
         return salida
 

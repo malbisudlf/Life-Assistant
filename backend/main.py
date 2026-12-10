@@ -58,6 +58,7 @@ import zipfile
 # La lógica pura de la anticipación (docs/JARVIS_ANTICIPA.md): sin red, sin reloj.
 import anticipa
 import jacobo
+import premortem
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("life-assistant")
@@ -11246,6 +11247,15 @@ def construir_brief() -> dict:
     # mandó nada», y eso es justo lo que la rutina escribiría.
     if caidas:
         datos["secciones_caidas"] = caidas
+    # El pre-mortem del día (`BRIEF_PREMORTEM`, apagado por defecto): con el calendario
+    # que ya se ha leído, para no pedirlo dos veces. Sin calendario no se hace: un
+    # pre-mortem de una agenda vacía por avería diría que el día está despejado.
+    if BRIEF_PREMORTEM and eventos_ok and clases_ok:
+        try:
+            datos["premortem"] = _brief_premortem(eventos, clases)
+        except Exception as e:
+            logger.error("Resumen diario: el pre-mortem falló (%s)", _causa(e))
+            datos.setdefault("secciones_caidas", []).append("premortem")
     cambios = _cambios_desde(previa, datos)
     if cambios:
         datos["cambios"] = cambios
@@ -11673,6 +11683,14 @@ def render_brief_texto(d: dict) -> str:
     else:
         L.append(averia if "clima" in caidas else "  (no disponible)")
     L.append("")
+
+    # El pre-mortem va justo después del tiempo: es lo que cruza la agenda, el tiempo y la
+    # noche, y quien redacta el briefing lo tiene que leer con las tres cosas delante.
+    if d.get("premortem") or "premortem" in caidas:
+        L.append("## PRE-MORTEM DEL DÍA  (dónde se puede romper hoy y qué lo evita; "
+                 "reglas fijas, sin modelo)")
+        L += (premortem.texto(d["premortem"]) if d.get("premortem") else [averia])
+        L.append("")
 
     # Las dos únicas secciones que no salen de un sensor. Los titulares van en crudo,
     # con su medio y su hora: elegir cuál cuenta es de quien redacta el correo. Y el
@@ -32926,6 +32944,268 @@ def _j_leer_briefing(fecha=None) -> dict:
     }
 
 
+# ── PRE-MORTEM DEL DÍA (2026-12-10) ───────────────────────────────────────────
+# «Jarvis, ¿qué puede salir mal hoy?». Cada fuente ya avisa de lo suyo por separado («Sal
+# ya», «no llegas», la firma de malestar); esto CRUZA todas a la vez —calendario y clases,
+# trayectos con tráfico, lluvia por horas, la noche y las señales del Watch, las baterías
+# que importan, lo prometido por WhatsApp para hoy y las tareas que vencen— y por cada
+# punto donde el día se rompe propone UNA acción que ya es una herramienta de Jarvis.
+#
+# La lógica es pura y vive en `backend/premortem.py`; aquí solo se reúne el dato. Tres
+# reglas del enganche:
+#  - **Cada fuente cae por su cuenta** y lo que no se pudo mirar va en `sin_mirar`: un
+#    calendario caído no es un día tranquilo, y sin Maps no se afirma que no llegas.
+#  - **De WhatsApp solo entran con quién y el plazo**, nunca el «qué»: lo escribió otra
+#    persona y lo resumió un modelo. Así la herramienta no trae texto ajeno al turno.
+#  - **Nada se hace desde aquí.** La herramienta es de solo lectura; la acción la propone
+#    el modelo con una pregunta y, con el «sí», llama a la herramienta que la hace, con
+#    su propia confirmación si la lleva.
+# Ver docs/PREMORTEM.md.
+BRIEF_PREMORTEM = _flag("BRIEF_PREMORTEM", "0")
+# Cuántos trayectos se miden como mucho con Maps por pre-mortem (cada uno es una llamada
+# de pago). Solo se piden los de citas seguidas en sitios distintos con menos de
+# `PREMORTEM_TRAYECTO_HUECO_MAX` minutos entre medias: con más hueco no hay riesgo.
+PREMORTEM_TRAYECTOS_MAX = int(os.getenv("PREMORTEM_TRAYECTOS_MAX", "4"))
+PREMORTEM_TRAYECTO_HUECO_MAX = 90
+# Las baterías que importan, como `SALIR_CASA_ENTIDADES`: una lista blanca de
+# `entity_id` (o `entity_id|Nombre`), porque una casa trae decenas de sensores con
+# batería y casi ninguno rompe el día. Vacía, la regla no corre.
+PREMORTEM_BATERIAS = tuple(
+    b.strip() for b in os.getenv("PREMORTEM_BATERIAS", "").split(",") if b.strip()
+)
+
+
+def _premortem_eventos(fecha: date, eventos=None, clases=None) -> tuple:
+    """(eventos de `fecha`, eventos del día siguiente, estado) en el formato del motor.
+
+    `eventos`/`clases` permiten reutilizar lo que el resumen diario ya ha leído. Sin
+    calendario no hay pre-mortem que valga: devuelve None y quien llama lo dice.
+    """
+    if eventos is None or clases is None:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_ev = pool.submit(get_events, credentials=None)
+            f_cl = pool.submit(get_class_events, credentials=None)
+            try:
+                crudo_ev = f_ev.result()
+            except Exception as e:
+                logger.warning("Pre-mortem: Outlook no respondió (%s)", _causa(e))
+                crudo_ev = None
+            try:
+                crudo_cl = f_cl.result()
+            except Exception as e:
+                logger.warning("Pre-mortem: el calendario de clases no respondió (%s)", _causa(e))
+                crudo_cl = None
+        if not isinstance(crudo_ev, dict) or "error" in crudo_ev:
+            return None, None, {"calendario": "Outlook no ha respondido"}
+        estado = {"calendario": "ok"}
+        if not isinstance(crudo_cl, dict) or "error" in crudo_cl:
+            estado["clases"] = "el calendario de clases no ha respondido"
+            crudo_cl = {}
+        eventos = crudo_ev.get("events") or []
+        clases = crudo_cl.get("events") or []
+    else:
+        estado = {"calendario": "ok"}
+
+    trabajo = (WA_PREP_TITULO or "").lower()
+    dias = {fecha: [], fecha + timedelta(days=1): []}
+    for fuente, lista in (("outlook", eventos), ("clases", clases)):
+        for ev in lista or []:
+            try:
+                ini = _j_local(ev.get("start") or "")
+                fin = _j_local(ev.get("end") or "")
+            except (ValueError, TypeError, AttributeError):
+                continue
+            if ini.date() not in dias:
+                continue
+            titulo = str(ev.get("title") or "")
+            dias[ini.date()].append({
+                "id": ev.get("id") or "", "titulo": titulo.replace(ENTREGAS_MARKER, "").strip(),
+                "ini": ini, "fin": fin, "lugar": ev.get("location") or "",
+                "todo_el_dia": bool(ev.get("isAllDay")), "fuente": fuente,
+                "entrega": ENTREGAS_MARKER in titulo,
+                "deporte": ev.get("tipo") == "deporte" and trabajo not in titulo.lower(),
+                # Solo cuenta si es una reunión SUYA con gente: mover la de otro ni se puede.
+                "con_gente": bool(ev.get("invitados")) or ev.get("organizo") is False,
+            })
+    return dias[fecha], dias[fecha + timedelta(days=1)], estado
+
+
+def _premortem_trayectos(eventos: list) -> tuple:
+    """{(id_a, id_b): minutos} de las citas seguidas en sitios distintos, con Maps."""
+    if not GOOGLE_MAPS_API_KEY:
+        return {}, "sin clave de Google Maps: no sé si te da tiempo de un sitio a otro"
+    con_sitio = sorted((e for e in eventos if (e.get("lugar") or "").strip()
+                        and not e.get("todo_el_dia")), key=lambda e: e["ini"])
+    trayectos, pedidos, fallos = {}, 0, 0
+    for a, b in zip(con_sitio, con_sitio[1:]):
+        if a["lugar"].strip() == b["lugar"].strip() or b["ini"] < a["fin"]:
+            continue
+        if (b["ini"] - a["fin"]).total_seconds() / 60 > PREMORTEM_TRAYECTO_HUECO_MAX:
+            continue
+        if pedidos >= PREMORTEM_TRAYECTOS_MAX:
+            break
+        pedidos += 1
+        salida = _hora_salida(b["lugar"], b["ini"].isoformat(), origen=a["lugar"])
+        if not salida:
+            fallos += 1
+            continue
+        trayectos[(a["id"], b["id"])] = max(0, int((b["ini"] - salida).total_seconds() // 60))
+    estado = "ok" if not fallos else f"{fallos} trayecto(s) sin medir (Maps no contestó)"
+    return trayectos, estado
+
+
+def _premortem_lluvia(fecha: date) -> tuple:
+    """Probabilidad de lluvia por horas de ese día (Open-Meteo, gratis), o el máximo del
+    día si el dato por horas no llega."""
+    coords = coords_presencia()
+    lat, lon = coords if coords else (WEATHER_LAT, WEATHER_LON)
+    try:
+        r = http.get("https://api.open-meteo.com/v1/forecast", params={
+            "latitude": lat, "longitude": lon, "hourly": "precipitation_probability",
+            "timezone": "auto", "start_date": fecha.isoformat(), "end_date": fecha.isoformat(),
+        }, timeout=10)
+        if r.status_code < 300:
+            horas = r.json().get("hourly") or {}
+            por_hora = {}
+            for t, p in zip(horas.get("time") or [], horas.get("precipitation_probability") or []):
+                if isinstance(p, (int, float)) and str(t).startswith(fecha.isoformat()):
+                    por_hora[int(str(t)[11:13])] = int(p)
+            if por_hora:
+                return {"lluvia_por_hora": por_hora}, "ok"
+    except (requests.RequestException, ValueError, TypeError) as e:
+        logger.warning("Pre-mortem: la lluvia por horas no llegó (%s)", e)
+    clima = _brief_clima()
+    if clima.get("lluvia_prob") is not None and fecha == _ahora_local().date():
+        return {"lluvia_prob_max": clima["lluvia_prob"]}, "ok"
+    return {}, "el tiempo no ha respondido"
+
+
+def _premortem_baterias() -> tuple:
+    if not PREMORTEM_BATERIAS:
+        return {}, None
+    estados, _ = _ha_estados_vivos()
+    if estados is None:
+        return {}, "Home Assistant no responde en directo"
+    salida = []
+    for entrada in PREMORTEM_BATERIAS:
+        entidad, _, nombre = entrada.partition("|")
+        valor = estados.get(entidad.strip())
+        if isinstance(valor, dict):
+            valor = valor.get("state")
+        try:
+            nivel = int(float(valor))
+        except (TypeError, ValueError):
+            continue
+        salida.append({"nombre": nombre.strip() or entidad.strip(), "nivel": nivel})
+    return {"baterias": salida}, "ok"
+
+
+def _premortem_compromisos(fecha: date) -> tuple:
+    """Lo prometido por WhatsApp con plazo ese día: con quién y a qué hora, sin el qué."""
+    if not WHATSAPP_PENDIENTES:
+        return [], None
+    items = [p for p in _wa_pend_abiertos("") if p.get("plazo") == fecha.isoformat()]
+    nombres = _wa_pend_nombres(items) if items else {}
+    return [{"con": nombres.get(p["chat"]) or "alguien", "plazo": p["plazo"],
+             "hora": p.get("hora") or ""} for p in items], "ok"
+
+
+def _premortem_reunir(fecha: date, eventos=None, clases=None) -> Optional[dict]:
+    """El día entero, listo para `premortem.analizar`. None si no hay calendario."""
+    del_dia, siguiente, fuentes = _premortem_eventos(fecha, eventos, clases)
+    if del_dia is None:
+        return None
+    ahora = _ahora_local()
+    dia = {"fecha": fecha, "ahora": ahora, "eventos": del_dia, "eventos_manana": siguiente,
+           "config": {"titulo_trabajo": WA_PREP_TITULO or ""}}
+
+    def _cada_una(nombre, fn):
+        # Una fuente caída no tumba el pre-mortem: se apunta y se sigue.
+        try:
+            valor, estado = fn()
+        except Exception as e:
+            logger.warning("Pre-mortem: %s falló (%s)", nombre, _causa(e))
+            return None, "no ha respondido"
+        return valor, estado
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        trabajos = {
+            "trafico":     pool.submit(_cada_una, "trafico", lambda: _premortem_trayectos(del_dia)),
+            "clima":       pool.submit(_cada_una, "clima", lambda: _premortem_lluvia(fecha)),
+            "casa":        pool.submit(_cada_una, "casa", _premortem_baterias),
+            "whatsapp":    pool.submit(_cada_una, "whatsapp", lambda: _premortem_compromisos(fecha)),
+            "salud":       pool.submit(_cada_una, "salud", lambda: (_brief_salud(), "ok")),
+        }
+        if fecha == ahora.date():
+            trabajos["sueno"] = pool.submit(_cada_una, "sueno", lambda: (_j_sueno(2), "ok"))
+        if TAREAS_TODO:
+            trabajos["tareas"] = pool.submit(_cada_una, "tareas", lambda: (_todo_pendientes(), "ok"))
+        hecho = {k: f.result() for k, f in trabajos.items()}
+
+    for k, (valor, estado) in hecho.items():
+        if estado is not None:
+            fuentes[k] = estado
+    dia["trayectos"] = hecho["trafico"][0] or {}
+    dia["clima"] = hecho["clima"][0] or {}
+    dia["casa"] = hecho["casa"][0] or {}
+    dia["compromisos"] = hecho["whatsapp"][0] or []
+    salud = hecho["salud"][0] or {}
+    dia["recuperacion"] = {k: salud.get(k) for k in ("fc_reposo", "hrv", "respiracion")}
+    if "sueno" in hecho:
+        noches = (hecho["sueno"][0] or {}).get("noches") or []
+        # La noche se fecha por el día en que te despiertas: solo vale la de hoy.
+        hoy = [n for n in noches if n.get("fecha") == fecha.isoformat() and n.get("horas")]
+        dia["sueno"] = {"horas_anoche": hoy[-1]["horas"]} if hoy else {}
+        if not hoy:
+            fuentes["sueno"] = "no ha llegado la noche de hoy del reloj"
+    else:
+        fuentes["sueno"] = "es otro día: la noche todavía no ha pasado"
+    if "tareas" in hecho:
+        dia["tareas"] = [{"titulo": t.get("titulo"), "vence": t.get("fecha")}
+                         for t in hecho["tareas"][0] or []]
+    dia["fuentes"] = fuentes
+    return dia
+
+
+def _j_premortem_dia(dia: str = "") -> dict:
+    """Herramienta: el pre-mortem de hoy (o de mañana)."""
+    ahora = _ahora_local()
+    texto = str(dia or "").strip().lower()
+    if texto in ("", "hoy"):
+        fecha = ahora.date()
+    elif texto in ("mañana", "manana"):
+        fecha = ahora.date() + timedelta(days=1)
+    elif _DATE_RE.match(texto):
+        try:
+            fecha = datetime.strptime(texto, "%Y-%m-%d").date()
+        except ValueError:
+            return {"ok": False, "motivo": "Esa fecha no existe"}
+    else:
+        return {"ok": False, "motivo": "Dime hoy, mañana o una fecha YYYY-MM-DD"}
+    if not ahora.date() <= fecha <= ahora.date() + timedelta(days=1):
+        return {"ok": False, "motivo": "El pre-mortem es de hoy o de mañana: más allá, el "
+                                      "tráfico y el tiempo no dicen nada todavía"}
+    datos = _premortem_reunir(fecha)
+    if datos is None:
+        return {"ok": False, "error": "No he podido leer tu calendario",
+                "dile_al_usuario_literalmente": "No he podido leer su calendario, señor: sin "
+                                                "él no le digo que el día esté despejado."}
+    salida = premortem.analizar(datos)
+    salida["ok"] = True
+    salida["como_contarlo"] = (
+        "Empieza por el resumen y el peor riesgo con su porqué (los números, no adjetivos). "
+        "Por cada riesgo ofrece SOLO su acción, con su `frase` como única pregunta. Si dice "
+        "que sí, llama a la herramienta de `accion.herramienta` con `accion.argumentos` tal "
+        "cual, sin cambiar horas ni ids. Si hay `sin_mirar`, dilo: no lo des por bueno.")
+    return salida
+
+
+def _brief_premortem(eventos: list, clases: list) -> dict:
+    """El pre-mortem para el correo de la mañana, con los eventos que el correo ya leyó."""
+    datos = _premortem_reunir(_ahora_local().date(), eventos, clases)
+    return premortem.analizar(datos) if datos else {}
+
+
 # ── El briefing, leído en voz alta por teléfono ──────────────────────────────
 # «Léeme el briefing» por teléfono no podía salir bien: claude-phone deja 40 palabras por
 # respuesta (y tira lo que pase de 60), y aunque no lo hiciera, que el modelo repitiera
@@ -43104,6 +43384,21 @@ _JARVIS_HERRAMIENTAS = {
         },
         "obligatorios": [],
     },
+    "premortem_dia": {
+        "confirmar":   False,
+        "fn":          _j_premortem_dia,
+        "descripcion": "El PRE-MORTEM del día: cruza calendario y clases, trayectos con "
+                       "tráfico, lluvia por horas, la noche y las señales del reloj, las "
+                       "baterías que importan, lo prometido por WhatsApp y las tareas que "
+                       "vencen, y devuelve dónde se puede romper el día (cada riesgo con su "
+                       "probabilidad, su impacto y el porqué en números) y UNA acción para "
+                       "cada uno, ya con la herramienta y los argumentos que la hacen. Úsalo "
+                       "para «¿qué puede salir mal hoy?», «¿cómo pinta el día?», «¿me he "
+                       "dejado algo para mañana?». No hace nada: la acción la ofreces tú.",
+        "parametros":  {"dia": {"type": "string",
+                                "description": "hoy (por defecto), mañana o YYYY-MM-DD de esos dos días."}},
+        "obligatorios": [],
+    },
     "clima": {
         "confirmar":   False,
         "fn":          _brief_clima,
@@ -45393,6 +45688,9 @@ _AJENO_WEB = frozenset({"buscar_en_internet", "leer_pagina"})
 _TRAS_AJENO_SE_PUEDE = frozenset({
     "mis_capacidades", "diagnostico", "agenda", "agenda_pasada", "huecos_libres", "clima",
     "salud", "sueno",
+    # 2026-12-10: el pre-mortem solo lee lo tuyo; de WhatsApp no trae el texto, solo con
+    # quién y el plazo (ver «PRE-MORTEM DEL DÍA»).
+    "premortem_dia",
     "tareas", "cumpleanos", "donde_estoy", "entrenamiento", "plan_entreno", "finanzas", "estado_pc", "ideas",
     "moodle_entregas", "resumen_del_dia", "leer_briefing", "estado_resumen_diario",
     "turno_de_noche", "errores", "jobs", "contar_revision", "respuesta_notificacion",
@@ -45763,6 +46061,9 @@ _MCP_SERVIDOR_SOLO_LECTURA = {
     "mis_recordatorios", "mis_alarmas", "casa_dispositivos", "casa_leer", "mis_reglas",
     "mis_vigilancias", "errores", "jobs", "contar_revision", "huecos_libres",
     "moodle_entregas", "respuesta_notificacion", "cumpleanos", "resumen_del_dia",
+    # 2026-12-10: el pre-mortem del día. Solo lee; la acción que propone es otra
+    # herramienta, con su propia puerta.
+    "premortem_dia",
     # 2026-10-13: las que no tenían motivo para faltar, y el briefing. Este último trae
     # texto resumido de terceros, pero sale de Enviados (lo escribió tu rutina, no
     # cualquiera) y va con `_AVISO_BRIEFING`; ver `_j_leer_briefing`.
@@ -48423,6 +48724,7 @@ _JARVIS_RELLENOS = {
     "agenda":             "Déjame mirar el calendario.",
     "agenda_pasada":      "Déjame mirar el calendario.",
     "huecos_libres":      "Miro dónde tienes hueco.",
+    "premortem_dia":      "Repaso el día buscando dónde se puede torcer.",
     "crear_evento":       "Voy con el calendario.",
     "tareas":             "Miro tus tareas.",
     "moodle_entregas":    "Miro Moodle.",
