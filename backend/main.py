@@ -34390,9 +34390,17 @@ def _j_borrar_idea(idea_id: str = "", idea_ids: Optional[list] = None) -> dict:
         return {"ok": False, "motivo": f"Como mucho {BORRAR_IDEAS_MAX} de una vez."}
     if not all(re.match(_UUID_PATTERN, i) for i in ids):
         return {"ok": False, "motivo": "Ese id no tiene forma de UUID; sácalo de `ideas`"}
-    for i in ids:
-        delete_idea(idea_id=i, credentials=None)
-    return {"ok": True, "id": ids[0]} if len(ids) == 1 else {"ok": True, "borradas": ids}
+    if len(ids) == 1:
+        delete_idea(idea_id=ids[0], credentials=None)
+        return {"ok": True, "id": ids[0]}
+    # Varias, en UNA petición: PostgREST la hace en una sola sentencia, así que o se borran
+    # todas o ninguna. Con un DELETE por nota, un fallo en la segunda dejaba la primera
+    # borrada y la herramienta contestaba «no se pudo» sin decir cuál se perdió (#347).
+    r = http.delete(f"{SUPABASE_URL}/rest/v1/ideas?id=in.({','.join(ids)})",
+                    headers=supabase_headers())
+    if r.status_code >= 300:
+        raise _supabase_error(r)
+    return {"ok": True, "borradas": ids}
 
 
 # ── Jarvis: acceso a internet ────────────────────────────────────────────────
