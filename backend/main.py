@@ -39033,6 +39033,34 @@ def _j_pelis_limpiar(claves=None, titulos=None) -> dict:
             "gb_liberados": limpieza.gb(liberado), "dile_al_usuario_literalmente": frase}
 
 
+# El panel «Disco» de la zona dev (src/components/dev/Disco.jsx): lo mismo que la
+# herramienta, con su botón. El POST es el botón pulsado: lleva las claves Y los títulos
+# que enseñaba, y solo se borra lo que casa con los dos y sigue siendo borrable ahora.
+class LimpiezaIn(BaseModel):
+    claves:  list[str] = Field(default_factory=list, max_length=_LIMPIEZA_MAX)
+    titulos: list[str] = Field(default_factory=list, max_length=_LIMPIEZA_MAX)
+
+
+@app.get("/pelis/limpieza")
+def pelis_limpieza(meses: Optional[int] = None,
+                   credentials: HTTPAuthorizationCredentials = Depends(verify_token)):
+    """Qué se puede borrar del disco de las pelis y por qué. Solo lee."""
+    if not (_radarr_configurado() and _jellyfin_configurado()):
+        raise HTTPException(status_code=503, detail="Faltan Radarr o Jellyfin en el backend.")
+    return _j_pelis_limpieza(meses)
+
+
+@app.post("/pelis/limpiar")
+def pelis_limpiar(body: LimpiezaIn,
+                  credentials: HTTPAuthorizationCredentials = Depends(verify_token)):
+    """Borra lo aprobado en el panel. Sin títulos no se borra nada: el botón los enseña."""
+    if not (_radarr_configurado() and _jellyfin_configurado()):
+        raise HTTPException(status_code=503, detail="Faltan Radarr o Jellyfin en el backend.")
+    if not body.claves or not body.titulos:
+        raise HTTPException(status_code=400, detail="Diga qué se borra: claves y títulos.")
+    return _j_pelis_limpiar(body.claves, body.titulos)
+
+
 # ── El buscador de la vida: «¿qué le regalé a mi madre el año pasado?» ──────────
 # Pedido el 2026-11-20. Un índice de lo que ha dicho, escrito y apuntado —WhatsApp, correo
 # recibido y enviado, citas pasadas del calendario e ideas— que vive en JACOBO (`vida/`,

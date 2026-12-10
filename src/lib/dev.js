@@ -765,6 +765,7 @@ export const PESTANAS = [
   { id: "jobs",   etiqueta: "Agente y jobs", fase: 1 },
   { id: "datos",  etiqueta: "Salud de datos", fase: 1 },
   { id: "avisos", etiqueta: "Avisos",     fase: 1 },
+  { id: "disco",  etiqueta: "Disco de pelis", fase: 1 },
   { id: "gasto",  etiqueta: "Gasto",      fase: 4 },
 ];
 
@@ -1034,4 +1035,39 @@ export function textoDelParte(parte, max = 4) {
   const puntos = t.items.map(i => i.titulo);
   if (t.resto) puntos.push(`+${t.resto} más`);
   return [t.cabecera + (puntos.length ? ` — ${puntos.join(" · ")}` : ""), ...t.notas].join(" · ");
+}
+
+// ── DISCO DE PELIS: qué se puede borrar para hacer sitio (docs/PELIS.md) ────────────
+
+export async function leerLimpieza(meses) {
+  const q = meses ? `?meses=${encodeURIComponent(meses)}` : "";
+  const r = await apiFetch(`${API}/pelis/limpieza${q}`, { headers: authHeaders() });
+  if (!r.ok) throw new Error(r.status === 503 ? "el backend no tiene Radarr o Jellyfin"
+                                              : `el backend respondió ${r.status}`);
+  return r.json();
+}
+
+// Borra lo elegido. Viajan las claves Y los títulos que enseña el botón: el backend
+// vuelve a calcular y solo borra lo que casa con las dos listas.
+export async function limpiarDisco(elegidas) {
+  const r = await apiFetch(`${API}/pelis/limpiar`, {
+    method: "POST", headers: jsonHeaders(),
+    body: JSON.stringify({ claves: elegidas.map(p => p.clave),
+                           titulos: elegidas.map(p => p.titulo) }),
+  });
+  if (!r.ok) throw new Error(`el backend respondió ${r.status}`);
+  return r.json();
+}
+
+const _gbTexto = (gb) => (gb >= 10 ? String(Math.round(gb)) : gb.toFixed(1).replace(".", ","));
+
+// El texto del botón: qué y cuánto, con los títulos (los primeros tres). Solo cuenta lo
+// borrable: las versiones repetidas y las carpetas sueltas se dicen, pero van a mano.
+export function botonLimpieza(propuestas, elegidas) {
+  const marcadas = (propuestas || []).filter(p => p.borrable && elegidas?.has(p.clave));
+  if (!marcadas.length) return { marcadas, texto: "" };
+  const gb = marcadas.reduce((t, p) => t + (Number(p.gb) || 0), 0);
+  const nombres = marcadas.slice(0, 3).map(p => `«${p.titulo}»`).join(", ")
+    + (marcadas.length > 3 ? ` y ${marcadas.length - 3} más` : "");
+  return { marcadas, texto: `Borrar ${nombres}: ${_gbTexto(gb)} GB` };
 }

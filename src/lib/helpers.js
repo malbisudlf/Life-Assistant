@@ -2482,6 +2482,16 @@ export function jarvisEtiquetaAccion(pendiente, contexto = {}) {
       const cred = String(a.token || "").trim() ? "con la credencial que le has dado" : "sin credencial";
       return `Conectar el servidor MCP "${nombre}" (${url.slice(0, 120)}), ${cred}`;
     }
+    case "pelis_limpiar": {
+      // Se borra con sus ficheros: tienen que verse los títulos. El backend vuelve a
+      // calcular al ejecutar y solo borra lo que casa con estos títulos.
+      const titulos = (Array.isArray(a.titulos) ? a.titulos : [])
+        .map(t => String(t || "").trim()).filter(Boolean);
+      if (!titulos.length) return null;
+      const lista = titulos.slice(0, 8).map(t => `"${t}"`).join(", ")
+        + (titulos.length > 8 ? ` y ${titulos.length - 8} más` : "");
+      return `Borrar con sus ficheros (no hay papelera): ${lista}`;
+    }
     case "mcp_desconectar":
       if (!String(a.nombre || "").trim()) return null;
       return `Desconectar el servidor MCP "${String(a.nombre).trim()}"`;

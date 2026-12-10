@@ -202,3 +202,37 @@ def test_frontera_del_boton():
     assert "pelis_limpieza" in main._TRAS_AJENO_SE_PUEDE
     assert "pelis_limpiar" not in main._TRAS_AJENO_SE_PUEDE
     assert "pelis_limpiar" not in main._MISION_LEER
+
+
+@pytest.fixture
+def configurado(monkeypatch):
+    monkeypatch.setattr(main, "_radarr_configurado", lambda: True)
+    monkeypatch.setattr(main, "_jellyfin_configurado", lambda: True)
+
+
+class TestPanel:
+    """El panel «Disco» de la zona dev: los mismos dos pasos, por HTTP."""
+
+    def test_sin_sesion_nada(self, client, casa, configurado):
+        assert client.get("/pelis/limpieza").status_code in (401, 403)
+        assert client.post("/pelis/limpiar", json={"claves": ["peli:2"],
+                                                   "titulos": ["Grande"]}).status_code in (401, 403)
+
+    def test_sin_radarr_o_jellyfin_503(self, client, auth_headers, monkeypatch):
+        monkeypatch.setattr(main, "_radarr_configurado", lambda: False)
+        assert client.get("/pelis/limpieza", headers=auth_headers).status_code == 503
+
+    def test_mirar_y_borrar(self, client, auth_headers, casa, configurado):
+        casa.peli(2, "Grande", 50, vista_por=("u1",))
+        r = client.get("/pelis/limpieza?meses=6", headers=auth_headers)
+        assert r.status_code == 200 and r.json()["propuestas"][0]["clave"] == "peli:2"
+        assert casa.borradas == []
+        r = client.post("/pelis/limpiar", headers=auth_headers,
+                        json={"claves": ["peli:2"], "titulos": ["Grande"]})
+        assert r.status_code == 200 and r.json()["gb_liberados"] == 50.0
+        assert casa.borradas == [(2, "Grande")]
+
+    def test_sin_titulos_no_se_borra(self, client, auth_headers, casa, configurado):
+        casa.peli(2, "Grande", 50, vista_por=("u1",))
+        r = client.post("/pelis/limpiar", headers=auth_headers, json={"claves": ["peli:2"]})
+        assert r.status_code == 400 and casa.borradas == []
