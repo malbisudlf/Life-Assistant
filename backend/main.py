@@ -57,6 +57,7 @@ import zipfile
 
 # La lógica pura de la anticipación (docs/JARVIS_ANTICIPA.md): sin red, sin reloj.
 import anticipa
+import limpieza
 import jacobo
 
 logging.basicConfig(level=logging.INFO)
@@ -25291,7 +25292,7 @@ _MISION_LEER = frozenset({
     "estado_pc", "ideas", "moodle_entregas", "resumen_del_dia", "mis_recordatorios",
     "mis_alarmas", "mis_vigilancias", "casa_dispositivos", "casa_leer", "jellyfin_seguir",
     "jellyfin_novedades", "jellyfin_buscar", "cine_proponer", "pelis_buscar",
-    "pelis_descargas", "pelis_versiones", "series_buscar", "series_descargas",
+    "pelis_descargas", "pelis_versiones", "pelis_limpieza", "series_buscar", "series_descargas",
     "series_versiones", "indexadores_estado", "whatsapp_chats", "whatsapp_leer",
     "whatsapp_pendientes", "whatsapp_programados", "llamadas_a_otros", "recados",
     "vida_buscar", "investigaciones", "buscar_documentos", "leer_documento", "github_prs",
@@ -28171,12 +28172,13 @@ def _responder_pregunta(pid: str, n: int) -> dict:
 PREGUNTAS_ACCIONES           = {"crear_evento", "editar_evento", "borrar_evento",
                                 "reservar_bloques", "crear_tarea", "borrar_idea",
                                 "pelis_pedir", "pelis_borrar", "jellyfin_reproducir",
-                                "series_pedir", "series_borrar",
+                                "series_pedir", "series_borrar", "pelis_limpiar",
                                 "whatsapp_enviar", "whatsapp_programar", "poner_alarma",
                                 "garaje", "recado_seguir", "llamar_a_alguien"}
 # Lo que no es del calendario lleva su propio dibujo en el móvil: «📅 ¿Lo hago?» encima
 # de «Borrar El padrino» despista.
 PREGUNTAS_EMOJI              = {"poner_alarma": "⏰", "pelis_pedir": "🎬", "pelis_borrar": "🎬",
+                                "pelis_limpiar": "🎬",
                                 "series_pedir": "📺", "series_borrar": "📺",
                                 "jellyfin_reproducir": "🎬", "whatsapp_enviar": "💬",
                                 "whatsapp_programar": "💬", "garaje": "🚗", "recado_seguir": "🗂",
@@ -28583,6 +28585,8 @@ def _lo_hecho(herramienta: str, args: dict, resultado: Optional[dict] = None) ->
         return f"{nombre}: {r.get('nota') or 'pedida a Radarr.'}"
     if herramienta == "pelis_borrar":
         return f"Borrada {r.get('borrada') or 'la película'}."
+    if herramienta == "pelis_limpiar":
+        return r.get("dile_al_usuario_literalmente") or "Hecho."
     if herramienta == "series_pedir":
         nombre = r.get("pedida") or r.get("buscando") or r.get("ya_estaba") or "La serie"
         return f"{nombre}: {r.get('nota') or 'pedida a Sonarr.'}"
@@ -38733,6 +38737,302 @@ def _j_indexadores_flaresolverr(nombre: str) -> dict:
             **({} if prueba["funciona"] else {"fallo": prueba["fallo"]})}
 
 
+# ── Pelis: limpieza del disco (2026-12-10) ───────────────────────────────────────
+# «¿Qué puedo borrar para hacer sitio?»: Jarvis cruza lo que hay en Radarr y Sonarr con lo
+# que ha visto cada perfil de Jellyfin (son cinco, y basta uno a medias para no tocar
+# nada) y propone qué borrar, por lo que libera y con su porqué. Las reglas son lógica
+# pura (`backend/limpieza.py`); aquí solo se leen los tres servicios y se borra lo
+# aprobado con los mismos `pelis_borrar` y `series_borrar` de siempre, que sacan el
+# fichero y dejan de vigilarlo para que no se vuelva a bajar.
+# Al aprobar se VUELVE A CALCULAR: si entre proponer y decir que sí alguien ha empezado
+# una película, ya no está en la lista y no se borra.
+PELIS_LIMPIEZA_MESES   = max(1, int(os.getenv("PELIS_LIMPIEZA_MESES", "6")))
+PELIS_LIMPIEZA_COLA_D  = max(1, int(os.getenv("PELIS_LIMPIEZA_COLA_DIAS", "7")))
+# tmdb_id separados por comas que no se proponen nunca: la lista de «quiero ver» que
+# Jellyfin no tiene (sus favoritos y «me gusta» ya cuentan solos).
+PELIS_LIMPIEZA_PROTEGIDAS = frozenset(
+    int(x) for x in re.findall(r"\d+", os.getenv("PELIS_LIMPIEZA_PROTEGIDAS", "")))
+_LIMPIEZA_MAX = 30
+_RES_DE_NOMBRE = re.compile(r"\b(2160p|4k|uhd|1080p|720p|576p|480p)\b", re.I)
+_IDIOMA_DE_NOMBRE = (("castellano", re.compile(r"castellano|spanish|español|\bspa\b|\besp\b", re.I)),
+                     ("inglés", re.compile(r"english|inglés|\beng\b", re.I)))
+
+
+def _jf_fecha(valor) -> Optional[datetime]:
+    """Las fechas de Jellyfin traen siete decimales y una Z; Python quiere seis."""
+    if not valor:
+        return None
+    texto = re.sub(r"(\.\d{6})\d+", r"\1", str(valor)).replace("Z", "+00:00")
+    try:
+        fecha = datetime.fromisoformat(texto)
+    except ValueError:
+        return None
+    return fecha if fecha.tzinfo else fecha.replace(tzinfo=timezone.utc)
+
+
+def _jf_vista(item: dict) -> dict:
+    ud = item.get("UserData") or {}
+    return {"visto": bool(ud.get("Played")), "ultima": _jf_fecha(ud.get("LastPlayedDate")),
+            "en_curso": bool(ud.get("PlaybackPositionTicks")) and not ud.get("Played"),
+            "favorito": bool(ud.get("IsFavorite")), "me_gusta": ud.get("Likes") is True}
+
+
+def _res_de(texto: str) -> str:
+    m = _RES_DE_NOMBRE.search(str(texto or ""))
+    if not m:
+        return ""
+    r = m.group(1).lower()
+    return "2160p" if r in ("4k", "uhd", "2160p") else r
+
+
+def _idioma_de(texto: str) -> str:
+    return next((nombre for nombre, patron in _IDIOMA_DE_NOMBRE if patron.search(str(texto or ""))), "")
+
+
+def _limpieza_leer() -> dict:
+    """Lo que necesita `limpieza.proponer`, leído de Jellyfin, Radarr y Sonarr. Solo GET.
+
+    Lanza `JellyfinNoContesta` o `ArrNoContesta`: sin saber quién ha visto qué no se
+    propone nada, porque «nadie la ha visto» y «no lo sé» no pueden parecerse.
+    """
+    usuarios = [u for u in (_jellyfin("GET", "/Users") or []) if isinstance(u, dict)
+                and not (u.get("Policy") or {}).get("IsDisabled") and u.get("Id")]
+    por_tmdb: dict = {}     # tmdb → {perfil: vista}, y sus versiones
+    versiones: dict = {}
+    por_serie: dict = {}    # tvdb → {"favorita": bool, (temporada) → {episodio → {perfil: vista}}}
+    series_tvdb: dict = {}  # id de serie en Jellyfin → tvdb
+    for u in usuarios:
+        nombre = str(u.get("Name") or "?")[:40]
+        datos = _jellyfin("GET", "/Items", {
+            "userId": u["Id"], "recursive": "true", "enableUserData": "true",
+            "includeItemTypes": "Movie,Series,Episode", "limit": 5000,
+            "fields": "ProviderIds,MediaSources,SeriesId,ParentIndexNumber,Path"})
+        items = [i for i in (datos or {}).get("Items") or [] if isinstance(i, dict)]
+        for i in items:
+            if i.get("Type") == "Series":
+                tvdb = str((i.get("ProviderIds") or {}).get("Tvdb") or "")
+                if tvdb:
+                    series_tvdb[i.get("Id")] = tvdb
+                    s = por_serie.setdefault(tvdb, {"favorita": False, "temporadas": {}})
+                    s["favorita"] = s["favorita"] or bool((i.get("UserData") or {}).get("IsFavorite"))
+        for i in items:
+            if i.get("Type") == "Movie":
+                tmdb = str((i.get("ProviderIds") or {}).get("Tmdb") or "")
+                if not tmdb:
+                    continue
+                vistas = por_tmdb.setdefault(tmdb, {})
+                previa = vistas.get(nombre)
+                actual = _jf_vista(i)
+                # Dos elementos de la misma película (dos versiones): manda lo que protege.
+                vistas[nombre] = actual if not previa else {
+                    k: (max([x for x in (previa[k], actual[k]) if x], default=None)
+                        if k == "ultima" else bool(previa[k] or actual[k])) for k in actual}
+                if u is usuarios[0]:
+                    for ms in i.get("MediaSources") or []:
+                        ruta = str(ms.get("Path") or ms.get("Name") or "")
+                        versiones.setdefault(tmdb, {})[ruta] = {
+                            "bytes": int(ms.get("Size") or 0), "ruta": ruta,
+                            "resolucion": _res_de(ruta), "idioma": _idioma_de(ruta)}
+            elif i.get("Type") == "Episode":
+                tvdb = series_tvdb.get(i.get("SeriesId"))
+                if not tvdb or i.get("ParentIndexNumber") is None:
+                    continue
+                temp = por_serie[tvdb]["temporadas"].setdefault(int(i["ParentIndexNumber"]), {})
+                temp.setdefault(i.get("Id"), {})[nombre] = _jf_vista(i)
+
+    pelis = []
+    for m in _arr_lista(_arr("radarr", "GET", "/movie")):
+        if not m.get("hasFile") or not m.get("tmdbId"):
+            continue
+        fichero = m.get("movieFile") or {}
+        calidad = ((fichero.get("quality") or {}).get("quality") or {})
+        res = f"{calidad['resolution']}p" if calidad.get("resolution") else ""
+        nombre_fichero = str(fichero.get("relativePath") or fichero.get("path") or "")
+        vers = list((versiones.get(str(m["tmdbId"])) or {}).values())
+        for v in vers:
+            v["gestionada"] = bool(nombre_fichero) and v["ruta"].endswith(nombre_fichero.split("/")[-1])
+        pelis.append({
+            "clave": f"peli:{int(m['tmdbId'])}", "tmdb_id": int(m["tmdbId"]),
+            "titulo": str(m.get("title") or "")[:120], "radarr_titulo": m.get("title"),
+            "bytes": int(m.get("sizeOnDisk") or fichero.get("size") or 0), "resolucion": res,
+            "minutos": int(m.get("runtime") or 0) or None,
+            "vistas": por_tmdb.get(str(m["tmdbId"])) or {}, "versiones": vers})
+
+    temporadas = []
+    if _sonarr_configurado():
+        for s in _arr_lista(_arr("sonarr", "GET", "/series")):
+            tvdb = str(s.get("tvdbId") or "")
+            jf = por_serie.get(tvdb) or {"favorita": False, "temporadas": {}}
+            for t in s.get("seasons") or []:
+                st = t.get("statistics") or {}
+                n = int(t.get("seasonNumber") or 0)
+                if n == 0 or not st.get("episodeFileCount"):
+                    continue
+                episodios = [{"vistas": v} for v in (jf["temporadas"].get(n) or {}).values()]
+                temporadas.append({
+                    "clave": f"temporada:{tvdb}:{n}", "tvdb_id": int(tvdb or 0),
+                    "serie": str(s.get("title") or "")[:120], "temporada": n,
+                    "bytes": int(st.get("sizeOnDisk") or 0), "resolucion": "",
+                    "episodios": episodios, "favorita": jf["favorita"]})
+
+    cola = []
+    for servicio in ("radarr", "sonarr"):
+        if servicio == "sonarr" and not _sonarr_configurado():
+            continue
+        extra = {"includeMovie": "true"} if servicio == "radarr" else {"includeSeries": "true"}
+        datos = _arr(servicio, "GET", "/queue", {"pageSize": 200, **extra})
+        grupos: dict = {}
+        for q in _arr_lista((datos or {}).get("records") if isinstance(datos, dict) else []):
+            clave = q.get("downloadId") or q.get("id")
+            grupos.setdefault(clave, []).append(q)
+        for qs in grupos.values():
+            q = qs[0]
+            obra = q.get("movie") or q.get("series") or {}
+            size = int(q.get("size") or 0)
+            falta = int(q.get("sizeleft") or 0)
+            cola.append({
+                "clave": f"cola:{servicio}:{int(q['id'])}", "ids": [int(x["id"]) for x in qs if x.get("id")],
+                "servicio": servicio,
+                # El título de la obra, no el del torrent: ese lo escribe quien lo subió.
+                "titulo": str(obra.get("title") or "(descarga)")[:120],
+                "bytes_bajados": max(0, size - falta), "progreso": (1 - falta / size) if size else 0,
+                "estado": q.get("trackedDownloadState") if q.get("trackedDownloadState") in
+                ("importBlocked", "failedPending") else (q.get("trackedDownloadStatus") if
+                                                        q.get("trackedDownloadStatus") == "warning"
+                                                        else q.get("status")),
+                "desde": _jf_fecha(q.get("added"))})
+
+    sueltas = []
+    for servicio in ("radarr", "sonarr"):
+        if servicio == "sonarr" and not _sonarr_configurado():
+            continue
+        for rf in _arr_lista(_arr(servicio, "GET", "/rootfolder")):
+            for f in rf.get("unmappedFolders") or []:
+                nombre = str(f.get("name") or "")
+                if nombre and not nombre.startswith("."):
+                    sueltas.append(nombre[:120])
+    return {"pelis": pelis, "temporadas": temporadas, "cola": cola, "sueltas": sueltas,
+            "perfiles": len(usuarios)}
+
+
+def _limpieza_calcular(meses=None) -> dict:
+    try:
+        meses = max(1, min(int(meses or PELIS_LIMPIEZA_MESES), 60))
+    except (TypeError, ValueError):
+        meses = PELIS_LIMPIEZA_MESES
+    leido = _limpieza_leer()
+    plan = limpieza.proponer(leido["pelis"], leido["temporadas"], leido["cola"], [],
+                             datetime.now(timezone.utc), meses=meses,
+                             cola_dias=PELIS_LIMPIEZA_COLA_D,
+                             protegidas=PELIS_LIMPIEZA_PROTEGIDAS)
+    plan["leido"] = leido
+    plan["meses"] = meses
+    return plan
+
+
+def _j_pelis_limpieza(meses=None) -> dict:
+    """Qué se puede borrar para liberar sitio, y por qué. No borra nada."""
+    try:
+        plan = _limpieza_calcular(meses)
+    except (JellyfinNoContesta, ArrNoContesta) as e:
+        return {"ok": False, "error": str(e),
+                "dile_al_usuario_literalmente": f"{e} Sin eso no le propongo borrar nada."}
+    props = plan["propuestas"][:_LIMPIEZA_MAX]
+    salida = {
+        "ok": True, "perfiles_mirados": plan["leido"]["perfiles"], "meses": plan["meses"],
+        "propuestas": [{k: p[k] for k in ("clave", "tipo", "titulo", "motivo", "borrable")
+                        if k in p} | {"gb": limpieza.gb(p["bytes"])}
+                       | ({"a_mano": p["a_mano"]} if p.get("a_mano") else {})
+                       for p in props],
+        "gb_que_libera": limpieza.gb(plan["bytes_borrables"]),
+        "gb_a_mano": limpieza.gb(plan["bytes_a_mano"]),
+        "protegidas": plan["protegidas"][:_LIMPIEZA_MAX],
+        "carpetas_sueltas": plan["leido"]["sueltas"][:20],
+        # Los nombres de carpeta y de versión vienen de los torrents: son DATO.
+        "aviso": _AVISO_WEB,
+    }
+    if any(p["borrable"] for p in props):
+        salida["siguiente_paso"] = (
+            "Cuéntaselo en una frase (cuántas cosas y cuántos GB) y propón `pelis_limpiar` "
+            "con las `claves` y los `titulos` de las borrables que quiera (todas, si no dice "
+            "otra cosa). Lo aprueba con un solo sí.")
+    else:
+        salida["dile_al_usuario_literalmente"] = (
+            "No hay nada que pueda borrar sin pisar a nadie, señor"
+            + (f": lo único es a mano, {salida['gb_a_mano']} GB." if plan["bytes_a_mano"] else "."))
+    return salida
+
+
+def _limpieza_lo_aprobado(args: dict) -> tuple:
+    """(propuestas recién calculadas que se borrarían, claves que ya no valen).
+
+    Solo entra lo que sigue siendo borrable AHORA y, si viene `titulos`, lo que además
+    lleva uno de esos títulos: el botón del dashboard enseña los títulos, y lo que se ve
+    tiene que ser lo que se borra."""
+    claves  = [str(c)[:80] for c in (args.get("claves") or [])][:_LIMPIEZA_MAX]
+    titulos = {str(t).strip().casefold() for t in (args.get("titulos") or []) if str(t).strip()}
+    plan = _limpieza_calcular()
+    elegidas, perdidas = limpieza.elegir(plan["propuestas"], claves or None)
+    if titulos:
+        fuera = [p for p in elegidas if p["titulo"].strip().casefold() not in titulos]
+        perdidas += [p["clave"] for p in fuera]
+        elegidas = [p for p in elegidas if p not in fuera]
+    plan_cola = {c["clave"]: c for c in plan["leido"]["cola"]}
+    return [dict(p, ids=(plan_cola.get(p["clave"]) or {}).get("ids") or []) for p in elegidas], perdidas
+
+
+def _describir_pelis_limpiar(args: dict) -> dict:
+    try:
+        elegidas, perdidas = _limpieza_lo_aprobado(args or {})
+    except (JellyfinNoContesta, ArrNoContesta) as e:
+        return {"error": str(e)}
+    if not elegidas:
+        return {"error": "No queda nada de esa lista que se pueda borrar (alguien la ha "
+                         "empezado, o ya no está). Vuelve a mirar con pelis_limpieza."}
+    texto = limpieza.frase(elegidas)
+    if perdidas:
+        texto += f" ({len(perdidas)} de la lista ya no se pueden borrar y se quedan.)"
+    return {"texto": texto}
+
+
+def _j_pelis_limpiar(claves=None, titulos=None) -> dict:
+    """Borra lo aprobado. Solo con el botón pulsado o el sí dicho."""
+    try:
+        elegidas, perdidas = _limpieza_lo_aprobado({"claves": claves, "titulos": titulos})
+    except (JellyfinNoContesta, ArrNoContesta) as e:
+        return {"ok": False, "error": str(e)}
+    hechas, fallos, liberado = [], [], 0
+    for p in elegidas:
+        if p["tipo"] == "pelicula":
+            r = _j_pelis_borrar(p["tmdb_id"], p["titulo"])
+        elif p["tipo"] == "temporada":
+            r = _j_series_borrar(p["tvdb_id"], p["serie"], p["temporada"])
+        elif p["tipo"] == "descarga":
+            servicio = p["clave"].split(":")[1]
+            try:
+                _arr(servicio, "DELETE", "/queue/bulk",
+                     {"removeFromClient": "true", "blocklist": "false"},
+                     cuerpo={"ids": p["ids"]})
+                r = {"ok": True}
+            except ArrNoContesta as e:
+                r = {"ok": False, "error": str(e)}
+        else:
+            continue
+        if r.get("ok"):
+            hechas.append(p["titulo"])
+            liberado += p["bytes"]
+        else:
+            fallos.append({"titulo": p["titulo"], "motivo": r.get("error") or "no se pudo"})
+    frase = (f"Borrado: {', '.join(f'«{t}»' for t in hechas)}; {limpieza.gb(liberado)} GB "
+             "liberados." if hechas else "No he borrado nada.")
+    if fallos:
+        frase += " No pude con " + ", ".join(f"«{f['titulo']}» ({f['motivo']})" for f in fallos) + "."
+    if perdidas:
+        frase += f" {len(perdidas)} ya no se podían borrar (alguien las ha empezado o ya no están)."
+    return {"ok": bool(hechas), "borradas": hechas, "fallos": fallos,
+            "gb_liberados": limpieza.gb(liberado), "dile_al_usuario_literalmente": frase}
+
+
 # ── El buscador de la vida: «¿qué le regalé a mi madre el año pasado?» ──────────
 # Pedido el 2026-11-20. Un índice de lo que ha dicho, escrito y apuntado —WhatsApp, correo
 # recibido y enviado, citas pasadas del calendario e ideas— que vive en JACOBO (`vida/`,
@@ -43793,6 +44093,42 @@ _JARVIS_HERRAMIENTAS = {
         "obligatorios":  ["tmdb_id", "titulo"],
         "requiere_radarr": True,
     },
+    "pelis_limpieza": {
+        "confirmar":     False,
+        "fn":            _j_pelis_limpieza,
+        "descripcion":   "Qué se puede borrar del disco de las pelis y series para hacer sitio, "
+                         "ordenado por los GB que libera y con el porqué de cada cosa: lo visto "
+                         "y no revisto en meses por NINGÚN perfil de Jellyfin, temporadas "
+                         "vistas enteras, descargas paradas o rotas, versiones repetidas (esas "
+                         "solo a mano). Nunca propone lo que alguien tiene a medias, en "
+                         "favoritos o marcado para ver. No borra nada: para eso, pelis_limpiar.",
+        "parametros":    {"meses": {"type": "integer",
+                                    "description": "Cuántos meses sin volver a verla para "
+                                                   "proponerla (por defecto 6)."}},
+        "requiere_radarr": True,
+        "requiere_jellyfin": True,
+    },
+    "pelis_limpiar": {
+        "confirmar":     True,
+        "fn":            _j_pelis_limpiar,
+        "describir":     _describir_pelis_limpiar,
+        "descripcion":   "Borra con sus ficheros (no hay papelera) lo que propuso "
+                         "pelis_limpieza y el usuario quiere quitar: películas y temporadas "
+                         "dejan de vigilarse en Radarr/Sonarr para que no se vuelvan a bajar; "
+                         "las descargas se cancelan. Se vuelve a comprobar al aprobar: lo que "
+                         "alguien haya empezado entretanto se queda. NO lo borra al momento: "
+                         "lo aprueba el usuario.",
+        "parametros":    {"claves":  {"type": "array", "items": {"type": "string"},
+                                      "maxItems": 30,
+                                      "description": "Las `clave` de pelis_limpieza que se "
+                                                     "borran. Vacío: todas las borrables."},
+                          "titulos": {"type": "array", "items": {"type": "string"},
+                                      "maxItems": 30,
+                                      "description": "Sus títulos, tal cual vinieron."}},
+        "obligatorios":  ["claves", "titulos"],
+        "requiere_radarr": True,
+        "requiere_jellyfin": True,
+    },
     "series_buscar": {
         "confirmar":     False,
         "fn":            _j_series_buscar,
@@ -45404,7 +45740,7 @@ _TRAS_AJENO_SE_PUEDE = frozenset({
     "pc_linea_tiempo", "pc_cerrar_pizarras",
     "musica_que_suena", "musica_mis_listas", "jellyfin_seguir", "jellyfin_novedades",
     "jellyfin_buscar", "cine_proponer", "pelis_buscar", "pelis_descargas", "pelis_versiones",
-    "series_buscar", "series_descargas", "series_versiones",
+    "pelis_limpieza", "series_buscar", "series_descargas", "series_versiones",
     "indexadores_estado", "whatsapp_chats", "whatsapp_leer", "whatsapp_programados", "llamadas_a_otros", "recados",
     "llamada_grabacion",
     "whatsapp_pendientes", "vida_buscar", "dia_reconstruir", "simular_finanzas", "investigaciones",
@@ -45785,6 +46121,8 @@ _MCP_SERVIDOR_SOLO_LECTURA = {
     # 2026-10-27, con el botón del móvil (`PREGUNTAS_ACCIONES`); probar y arreglar los
     # indexadores, en `_MCP_SERVIDOR_ACCIONES`. Las versiones (2026-11-09), solo cifras.
     "pelis_buscar", "pelis_descargas", "pelis_versiones", "indexadores_estado",
+    # 2026-12-10: qué se puede borrar para hacer sitio (borrarlo va con el botón).
+    "pelis_limpieza",
     # 2026-11-25: las series, lo mismo que las pelis (pedir y borrar, con el botón).
     "series_buscar", "series_descargas", "series_versiones",
     # 2026-10-25: las ventanas del PC (títulos cortos, como los de Jellyfin). La pantalla
@@ -48483,6 +48821,7 @@ _JARVIS_RELLENOS = {
     "camaras_vigilar":    "Me pongo a vigilar.",
     "camaras_detecciones": "Miro lo que han visto las cámaras.",
     "camaras_cuando":     "Lo dejo preparado.",
+    "pelis_limpieza":     "Miro qué se puede borrar.",
     "crear_evento":       "Lo apunto.",
     "crear_tarea":        "Lo apunto.",
 }

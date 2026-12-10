@@ -91,7 +91,13 @@ def _vista_y_no_revista(vistas: dict, ahora: datetime, meses: int) -> Optional[d
 
 
 def _res_txt(res: str) -> str:
-    return "4K" if str(res).lower() in ("2160p", "4k") else (res or "resolución desconocida")
+    return "4K" if str(res or "").lower() in ("2160p", "4k") else str(res or "")
+
+
+def _peso(n_bytes, res) -> str:
+    """«58 GB en 4K»; sin resolución conocida, solo el tamaño."""
+    r = _res_txt(res)
+    return f"{_gb_txt(n_bytes)} en {r}" if r else _gb_txt(n_bytes)
 
 
 def _mejor_version(versiones: list) -> int:
@@ -134,7 +140,7 @@ def proponer(pelis: list, temporadas: list, cola: list, huerfanos: list, ahora: 
                      else f"vista por {n} perfiles")
             cuando = (f"la última {hace_txt(visto['ultima'], ahora)}" if visto["ultima"]
                       else "marcada como vista, sin fecha")
-            motivo = f"{quien}, {cuando}; {_gb_txt(p.get('bytes'))} en {_res_txt(p.get('resolucion'))}"
+            motivo = f"{quien}, {cuando}; {_peso(p.get('bytes'), p.get('resolucion'))}"
             gb_hora = None
             if p.get("minutos"):
                 gb_hora = round(gb(p.get("bytes")) / (p["minutos"] / 60), 1)
@@ -190,7 +196,7 @@ def proponer(pelis: list, temporadas: list, cola: list, huerfanos: list, ahora: 
             "tvdb_id": t.get("tvdb_id"), "temporada": t.get("temporada"),
             "serie": t.get("serie"), "bytes": int(t.get("bytes") or 0), "gb_por_hora": None,
             "motivo": (f"vista entera por {quien}, el último capítulo {hace_txt(ultima, ahora)}; "
-                       f"{_gb_txt(t.get('bytes'))} en {_res_txt(t.get('resolucion'))}"),
+                       f"{_peso(t.get('bytes'), t.get('resolucion'))}"),
             "borrable": True})
 
     for c in cola or []:
