@@ -1393,20 +1393,32 @@ tráfico cada 2 min, las series cada 10). `hud_quitar` lo retira; también la ×
 
 ### La constelación (2026-12-10)
 
-El botón **Constelación** de la cabecera abre una capa con la infraestructura de casa como una
-red viva: caja y jacobo de núcleos (con su CPU como arco y su temperatura) y alrededor sus
-servicios —cada contenedor— como estrellas. Cada una brilla según su salud (cian en pie, ámbar
-con fallos, rojo caída, violeta durmiendo, gris sin señal), los enlaces lanzan pulsos de luz al
-ritmo de su CPU (la de la P100 para Qwen) y el calor se ve como halo. Entre los dos núcleos va
-el túnel de Tailscale, con sus bytes/s y la latencia del medidor de jacobo. Tocar una estrella
-abre su ficha (métricas e incidencias); la caja «Vigilancia» lista lo caído y lo degradado.
-Esc cierra primero la ficha y luego la capa.
+El botón **Constelación** de la cabecera abre una capa con el mapa de todo el stack, con la
+salud en vivo encima (rehecha el mismo día fundiendo la primera versión, de estrellas, con el
+mapa del stack que se había hecho aparte). Siete zonas —nube de IA, nube de servicios, caja,
+jacobo, el Green, el PC y los aparatos— con una tarjeta por servicio y flechas de quién llama a
+quién, coloreadas por capa (Jarvis, Life Assistant, HomeLab, modelos de IA). Encima, lo vivo:
+cada tarjeta de caja o jacobo lleva el punto de su estado (verde en pie, ámbar con fallos, rojo
+caída, violeta durmiendo) y su CPU y memoria; las flechas laten al ritmo de la actividad de sus
+extremos (los caminos críticos, siempre) y las que llegan a algo caído se pintan rotas; la
+cabecera de cada máquina dice su CPU, su temperatura y su memoria, y entre las dos va el túnel de
+Tailscale con sus bytes/s y la latencia. Pasar por encima de una tarjeta enciende sus
+conexiones; tocarla abre su ficha (qué es, sus métricas e incidencias, a quién llama y quién le
+llama). Se filtra por capa y se busca por texto; la «Vigilancia» lista lo caído y lo degradado.
+Pan arrastrando, zoom con la rueda o los botones. Esc cierra primero la ficha y luego la capa.
 
 - **Datos reales, del Prometheus de caja** (`GET /jarvis/constelacion`, JWT): 23 consultas
   instantáneas en paralelo (`CONSULTAS` en `backend/constelacion.py`), resumidas en el backend y
   guardadas 10 s en memoria. La vista pregunta cada 10 s mientras está abierta. Necesita
   `PROMETHEUS_URL` (en caja, `http://prometheus:9090`: los dos contenedores comparten red);
-  sin ella, o con Prometheus caído, dice el motivo en vez de pintar nada.
+  sin ella, o con Prometheus caído, pinta el mapa sin puntos y dice el motivo.
+- **El inventario es a mano** (`SERVICIOS`, `ENLACES` y `ZONAS` en `src/lib/constelacion.js`):
+  Prometheus solo ve contenedores de caja y jacobo, y la nube, los modelos, el PC y los aparatos
+  no los mide nadie. Una tarjeta con `c` se engancha al contenedor vivo `máquina/c`; un
+  contenedor que corre y no está en el inventario se añade solo a su zona («contenedor sin
+  ficha»), para que no se pierda. **Al montar un servicio nuevo, apúntalo ahí** con su
+  descripción y sus flechas. Es un repositorio público: ni IPs ni puertos abiertos (lo comprueba
+  un test).
 - **Qué es caído**: un servicio del catálogo (`CATALOGO`) que no aparece en cAdvisor. Lo que
   corre y no está en el catálogo se pinta igual, pero si se para no se echa de menos (pruebas,
   entrenos). Degradado: healthcheck que falla, OOM en la última hora, memoria al 92 % de su
@@ -1417,14 +1429,11 @@ Esc cierra primero la ficha y luego la capa.
   cgroup ni nombres que no casen con `NOMBRE_VALIDO`. Lo comprueba `tests/backend/test_constelacion.py`.
 - **No hay tokens/s de Qwen**: Prometheus no los mide; el ritmo de su enlace es el uso y la
   potencia de la P100. Si un día se exporta, se añade su consulta y entra en `extra`.
-- SVG con animaciones SMIL (los pulsos) y CSS (órbitas, latidos, ondas); con
-  `prefers-reduced-motion` no hay pulsos ni giros. Lógica pura en `src/lib/constelacion.js`
-  (posiciones en abanico dejando libre el hueco del túnel, colores, ritmos, halo, fichas).
-- **Nada se pisa**: `colocarEtiquetas` coloca cada nombre (voraz, probando sitios alrededor de
-  su estrella) sin solaparse con otro nombre, con ninguna estrella ni con los núcleos y el
-  texto del túnel; el ancho se estima (DM Mono, 0,6 em por letra), no se mide en el DOM. Y la
-  ficha no flota encima: al abrirla, el lienzo se encoge y le deja su columna (en el móvil va
-  abajo, a lo ancho).
+- HTML (zonas y tarjetas) con una capa SVG para las flechas, y pan y zoom propios: sin
+  dependencias (se probó con React Flow fuera del repo y no compensa añadirla). Las zonas se
+  colocan solas (`maquetar`): una que crece empuja hacia abajo la de debajo, y ninguna tarjeta
+  se pisa con otra (lo comprueban los tests). Las etiquetas de las flechas solo salen con el
+  foco puesto: en reposo se pisaban con las tarjetas. Con `prefers-reduced-motion` nada late.
 
 ### La cámara, las manos y los proyectos (2026-10-28)
 
