@@ -90,19 +90,14 @@ class TestGrabacion:
         r = main._j_llamada_grabacion(enviar=False)
         assert r["ok"] is True and r["llamada"] == "la última llamada (20/11 19:00)"
 
-    def test_si_jacobo_falla_transcribe_openai(self, centralita, monkeypatch):
+    def test_si_jacobo_falla_no_se_va_a_openai(self, centralita, monkeypatch):
+        """Decisión de Mikel (2026-11-24): Whisper solo en casa, sin reserva de pago."""
         centralita.add("GET", f"/api/grabacion/{TID}", FakeResponse(None, 200, content=_wav_estereo(1, 2)))
         centralita.add("POST", "/transcribir", FakeResponse({}, 500))
-
-        class Cliente:
-            class audio:
-                class transcriptions:
-                    @staticmethod
-                    def create(**kw):
-                        return type("R", (), {"text": "en el bar Mine"})()
-        monkeypatch.setattr(main, "get_openai_client", lambda: Cliente)
+        monkeypatch.setattr(main, "get_openai_client",
+                            lambda: (_ for _ in ()).throw(AssertionError("no debe llamar a OpenAI")))
         r = main._j_llamada_grabacion(enviar=False)
-        assert r["transcrito_por"] == "openai" and r["lo_que_dijo_el_otro"] == "en el bar Mine"
+        assert r["transcrito_por"] == "nadie"
 
 
 def test_un_wav_mono_se_queda_como_esta():

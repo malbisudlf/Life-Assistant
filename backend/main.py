@@ -1,4 +1,4 @@
-﻿from fastapi import (FastAPI, BackgroundTasks, Depends, HTTPException, Request,
+from fastapi import (FastAPI, BackgroundTasks, Depends, HTTPException, Request,
                      status, UploadFile, File, Path, Query, WebSocket, WebSocketDisconnect)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, Response, HTMLResponse
@@ -2215,6 +2215,7 @@ def callback(code: str, state: str = ""):
         # anterior (ver `_clases_cal_cache`), y los de cada tipo también.
         _clases_cal_cache = None
         _tipo_cal_cache.clear()
+        _agenda_cal_cache.clear()
         return {"status": "ok", "message": "Autenticado correctamente"}
     return {"error": result.get("error_description")}
 
@@ -2241,19 +2242,24 @@ def _eventos_entre(start: str, end: str, paginas: int = 1) -> dict:
 
     headers = {"Authorization": f"Bearer {token}"}
     consulta = (f"/calendarView?startDateTime={start}&endDateTime={end}&$top=100&$select=subject,start,end,location,body,bodyPreview,isAllDay,isOrganizer,attendees&$orderby=start/dateTime")
-    # El de por defecto y, con los calendarios por tipo, Deporte y Uni: lo que se movió
-    # allí sigue siendo tu agenda. Un fallo en cualquiera es un fallo de todo, como
-    # siempre: una agenda a medias se lee como horas libres que no lo son.
-    fuentes = [(None, "https://graph.microsoft.com/v1.0/me" + consulta)] + [
-        (tipo, f"https://graph.microsoft.com/v1.0/me/calendars/{quote(cal, safe='')}" + consulta)
+    # El de por defecto y todos los demás (`_calendarios_extra`): lo que vive en otro
+    # calendario sigue siendo tu agenda. Un fallo en cualquiera es un fallo de todo, como
+    # siempre: una agenda a medias se lee como horas libres que no lo son. La excepción es
+    # el 404 de uno de los otros: lo borraste después de que se apuntara la lista, así que
+    # no tiene nada que contar; se olvida la lista y se sigue.
+    fuentes = [(False, None, "https://graph.microsoft.com/v1.0/me" + consulta)] + [
+        (True, tipo, f"https://graph.microsoft.com/v1.0/me/calendars/{quote(cal, safe='')}" + consulta)
         for tipo, cal in _calendarios_extra(headers)]
 
     events = []
-    for tipo_fijo, url in fuentes:
+    for extra, tipo_fijo, url in fuentes:
         for _pagina in range(max(1, paginas)):
             response = http.get(url, headers=headers)
             response.encoding = "utf-8"
-            fallo = _graph_fallo(response, f"calendarView ({tipo_fijo})" if tipo_fijo else "calendarView")
+            if extra and response.status_code == 404:
+                _agenda_cal_cache.clear()
+                break
+            fallo = _graph_fallo(response, "calendarView (otro calendario)" if extra else "calendarView")
             if fallo:
                 return fallo
             datos = response.json()
@@ -2552,9 +2558,10 @@ def _clases_entre(desde: datetime, hasta: datetime) -> dict:
 # y lo demás de clase, y el de por defecto para el resto.
 #
 # Lo que no se puede relajar:
-#   - **Leer es leerlos todos.** `get_events` mira también Deporte y Uni: sacar el pádel
-#     del calendario por defecto no puede quitárselo a la agenda de Jarvis, a los huecos,
-#     a la alarma del entreno ni al aviso de los 15 minutos.
+#   - **Leer es leerlos todos.** `get_events` mira todos tus calendarios (desde el
+#     2026-11-22, no solo Deporte y Uni, y con el interruptor apagado también): sacar el
+#     pádel del calendario por defecto no puede quitárselo a la agenda de Jarvis, a los
+#     huecos, a la alarma del entreno ni al aviso de los 15 minutos.
 #   - **Mover es crear y borrar**, porque Graph no mueve eventos entre calendarios: el
 #     evento cambia de id. Por eso solo se mueve lo tuyo, suelto y sin invitados (borrar
 #     una reunión con gente les manda la cancelación), y nunca en automático: un evento que
@@ -2652,16 +2659,42 @@ def _calendario_de_tipo(tipo: str, headers: dict, crear: bool = False) -> Option
     return str(cal["id"])
 
 
+# Los calendarios que son tu agenda además del de por defecto, recordados como los de
+# arriba: {"lista": (momento, [(tipo o None, id)])}. Uno nuevo entra como mucho a la hora.
+_agenda_cal_cache: dict = {}
+
+
 def _calendarios_extra(headers: dict) -> list:
-    """[(tipo, id)] de los calendarios por tipo que hay que leer además del de por
-    defecto. Vacío con el interruptor apagado o si todavía no existen."""
-    if not CALENDARIOS_POR_TIPO:
-        return []
+    """[(tipo o None, id)] de TODOS tus calendarios menos el de por defecto (se lee aparte,
+    por `/me/calendarView`) y el de clases (lo trae `/calendar/classes`, y leerlo aquí
+    también lo pondría dos veces).
+
+    Desde el 2026-11-22 son todos, no solo Deporte y Uni: el calendario del trabajo no existía
+    para Jarvis, y «¿qué tengo mañana?» callaba una mañana entera de trabajo. Deporte y
+    Uni dan su tipo; los demás, None, y el tipo sale del asunto como en el de por defecto.
+    Si Graph no da la lista se sigue con la última que dio: sin ella, nada más que el de
+    por defecto, que es lo que se leía antes de que hubiera más."""
+    guardado = _agenda_cal_cache.get("lista")
+    if guardado and time.time() - guardado[0] < CLASES_CAL_TTL:
+        return guardado[1]
+    try:
+        r = http.get("https://graph.microsoft.com/v1.0/me/calendars?$select=id,name,isDefaultCalendar",
+                     headers=headers)
+        fallo = _graph_fallo(r, "me/calendars (agenda)")
+        datos = None if fallo else r.json()
+    except requests.RequestException as e:
+        logger.error("me/calendars (agenda): sin respuesta de Graph (%s)", type(e).__name__)
+        datos = None
+    if not isinstance(datos, dict):
+        return guardado[1] if guardado else []
+    por_tipo = {CALENDARIO_DEPORTE.lower(): "deporte", CALENDARIO_UNI.lower(): "uni"}
     salida = []
-    for tipo in ("deporte", "uni"):
-        cal = _calendario_de_tipo(tipo, headers)
-        if cal:
-            salida.append((tipo, cal))
+    for cal in datos.get("value") or []:
+        nombre = str(cal.get("name") or "").strip().lower()
+        if not cal.get("id") or cal.get("isDefaultCalendar") or nombre == CLASSES_CALENDAR.lower():
+            continue
+        salida.append((por_tipo.get(nombre), str(cal["id"])))
+    _agenda_cal_cache["lista"] = (time.time(), salida)
     return salida
 
 
@@ -5148,18 +5181,13 @@ async def create_idea_from_audio(
 
 
 def _idea_desde_audio(nombre: str, tipo: str, audio_bytes: bytes) -> dict:
-    transcript = get_openai_client().audio.transcriptions.create(
-        model="whisper-1",
-        file=(nombre, audio_bytes, tipo),
-        language="es",
-    )
-    # Whisper no cobra por tokens sino por duración, y la respuesta no la trae: se estima
-    # desde el tamaño con el bitrate típico de una nota de voz. Es una estimación
-    # DECLARADA, no un dato — por eso va en su columna y no mezclada con los tokens, que
-    # sí son un hecho.
-    _apuntar_gasto("ideas", "whisper-1",
-                   segundos_audio=len(audio_bytes) / AUDIO_BYTES_POR_SEGUNDO)
-    text = transcript.text.strip()
+    # Whisper de jacobo: gratis, así que no se apunta gasto.
+    try:
+        text = _transcribir_oido(audio_bytes, tipo or "application/octet-stream")
+    except RuntimeError as e:
+        logger.warning("Ideas: no se pudo transcribir (%s)", e)
+        raise HTTPException(status_code=503,
+                            detail="El oído de jacobo no está disponible ahora mismo") from e
     if not text:
         raise HTTPException(status_code=400, detail="No se pudo transcribir el audio")
 
@@ -5533,8 +5561,8 @@ def ha_events_soon(request: Request, token: str = ""):
                 "&$top=20&$select=subject,start,isAllDay&$orderby=start/dateTime")
     eventos = []
     try:
-        # Con los calendarios por tipo, también Deporte y Uni: el aviso del pádel no puede
-        # desaparecer por haberlo cambiado de calendario.
+        # También todos los demás calendarios: el aviso del pádel no puede desaparecer por
+        # haberlo cambiado de calendario, ni el del trabajo por vivir en el suyo.
         urls = ["https://graph.microsoft.com/v1.0/me" + consulta] + [
             f"https://graph.microsoft.com/v1.0/me/calendars/{quote(cal, safe='')}" + consulta
             for _, cal in _calendarios_extra(headers)]
@@ -24994,23 +25022,10 @@ def _wav_un_canal(wav: bytes, canal: int = 0) -> bytes:
 
 def _grabacion_transcribir(wav: bytes) -> tuple:
     """(texto, quién lo transcribió). Primero el modelo grande de jacobo; si no, OpenAI."""
-    if OIDO_URL and OIDO_TOKEN:
-        try:
-            r = http.post(f"{OIDO_URL}/transcribir", data=wav, timeout=240,
-                          headers={"Authorization": f"Bearer {OIDO_TOKEN}", "X-Idioma": "es",
-                                   "X-Modelo": "final", "Content-Type": "audio/wav"})
-            if r.status_code == 200:
-                return str((r.json() or {}).get("texto") or "").strip(), "jacobo"
-            logger.warning("Grabación: el oído contestó %s", r.status_code)
-        except Exception as e:   # noqa: BLE001
-            logger.warning("Grabación: el oído no contesta (%s)", type(e).__name__)
     try:
-        r = get_openai_client().audio.transcriptions.create(
-            model="whisper-1", file=("llamada.wav", wav, "audio/wav"), language="es")
-        _apuntar_gasto("telefono", "whisper-1", segundos_audio=max(0, len(wav) - 44) / 2 / 8000)
-        return (getattr(r, "text", "") or "").strip(), "openai"
-    except Exception as e:   # noqa: BLE001
-        logger.warning("Grabación: tampoco transcribe OpenAI (%s)", type(e).__name__)
+        return _transcribir_oido(wav), "jacobo"
+    except RuntimeError as e:
+        logger.warning("Grabación: %s", e)
         return "", ""
 
 
@@ -49686,6 +49701,27 @@ OIDO_MAX_SEG    = int(os.getenv("OIDO_MAX_SEG", str(30 * 60)))
 OIDO_TROZO_MAX  = 64 * 1024          # bytes por mensaje: ~2 s de audio, de sobra
 
 
+def _transcribir_oido(audio: bytes, tipo: str = "audio/wav", modelo: str = "final") -> str:
+    """Transcribe con el Whisper de jacobo. SIN reserva en OpenAI, por decisión de Mikel
+    (2026-11-24): Whisper de pago sumaba casi la mitad de la factura teniéndolo en casa.
+
+    Lanza `RuntimeError` si el oído no está configurado o no contesta; cada llamador
+    decide qué le dice a Mikel. Con jacobo apagado (de noche) no se transcribe: es el
+    precio de no pagar, y es preferible a gastar sin enterarse.
+    """
+    if not (OIDO_URL and OIDO_TOKEN):
+        raise RuntimeError("el oído de jacobo no está configurado")
+    try:
+        r = http.post(f"{OIDO_URL}/transcribir", data=audio, timeout=240,
+                      headers={"Authorization": f"Bearer {OIDO_TOKEN}", "X-Idioma": "es",
+                               "X-Modelo": modelo, "Content-Type": tipo})
+    except Exception as e:   # noqa: BLE001
+        raise RuntimeError(f"el oído no contesta ({type(e).__name__})") from e
+    if r.status_code != 200:
+        raise RuntimeError(f"el oído contestó {r.status_code}")
+    return str((r.json() or {}).get("texto") or "").strip()
+
+
 def _oido_url_escucha() -> str:
     base = OIDO_URL.replace("https://", "wss://").replace("http://", "ws://")
     return f"{base}/escucha?hz=16000&idioma=es"
@@ -50088,13 +50124,7 @@ def _transcribir_llamada(pcm16: bytes) -> str:
     if len(pcm16) < 2:
         return ""
     try:
-        r = get_openai_client().audio.transcriptions.create(
-            model="whisper-1",
-            file=("llamada.wav", _wav_de_pcm16(pcm16), "audio/wav"),
-            language="es")
-        # PCM de 16 bits a 8 kHz: dos bytes por muestra. Aquí la duración sí se sabe.
-        _apuntar_gasto("telefono", "whisper-1", segundos_audio=len(pcm16) / 2 / 8000)
-        return (getattr(r, "text", "") or "").strip()
+        return _transcribir_oido(_wav_de_pcm16(pcm16), modelo="rapido")
     except Exception as e:
         logger.warning("Teléfono: no se pudo transcribir (%s)", e)
         return ""
@@ -51118,18 +51148,13 @@ def _telegram_nota(voz: dict) -> None:
         _telegram_mandar("No he podido recoger la nota de voz, señor.")
         return
     try:
-        transcrito = get_openai_client().audio.transcriptions.create(
-            model="whisper-1", file=("nota.ogg", audio, "audio/ogg"), language="es")
-        _apuntar_gasto("telegram", "whisper-1",
-                       segundos_audio=float(voz.get("duration") or 0)
-                       or len(audio) / AUDIO_BYTES_POR_SEGUNDO)
-        texto = (getattr(transcrito, "text", "") or "").strip()
+        texto = _transcribir_oido(audio, "audio/ogg")
     except HTTPException as e:
         _telegram_mandar(f"No he podido escucharla: {_detalle_http(e)}")
         return
     except Exception as e:   # noqa: BLE001
-        logger.error("Telegram: Whisper falló (%s)", type(e).__name__)
-        _telegram_mandar("No he podido escuchar la nota, señor. Pruebe por escrito.")
+        logger.error("Telegram: el oído falló (%s)", e)
+        _telegram_mandar("No he podido escuchar la nota, señor: jacobo no contesta. Pruebe por escrito.")
         return
     if not texto:
         _telegram_mandar("No le he entendido nada en la nota, señor.")

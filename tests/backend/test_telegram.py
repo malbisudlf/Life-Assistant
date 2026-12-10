@@ -286,6 +286,11 @@ def _nota(tam=4000):
 def _con_oido(monkeypatch, telegram, guion, transcripcion="qué tengo mañana"):
     cliente = ClienteConOido(guion, transcripcion)
     monkeypatch.setattr(main, "get_openai_client", lambda: cliente)
+
+    def _oido(audio, tipo="audio/wav", modelo="final"):
+        cliente.audios.append({"file": ("nota.ogg", audio, tipo)})
+        return transcripcion
+    monkeypatch.setattr(main, "_transcribir_oido", _oido)
     telegram.routes.insert(0, ("POST", "/getFile", FakeResponse(
         {"ok": True, "result": {"file_path": "voice/file_1.oga", "file_size": 4000}})))
     telegram.add("GET", "api.telegram.org/file/bot", FakeResponse(content=b"audio-ogg"))
@@ -323,13 +328,14 @@ class TestTelegramVoz:
         assert not telegram.called("POST", "tts.speech.microsoft.com")
         assert not _api(telegram, "sendMessage")
 
-    def test_whisper_va_con_su_boca_en_el_gasto(self, client, telegram, monkeypatch):
+    def test_la_nota_de_voz_no_cuesta_nada(self, client, telegram, monkeypatch):
+        """Whisper corre en jacobo: no se apunta gasto de audio."""
         gastos = []
         monkeypatch.setattr(main, "_apuntar_gasto",
                             lambda boca, modelo, *a, **kw: gastos.append((boca, modelo)))
         _con_oido(monkeypatch, telegram, [_mensaje("Vale.")])
         _post(client, _mensaje_tg(voz=_nota()))
-        assert ("telegram", "whisper-1") in gastos
+        assert not [g for g in gastos if g[1] == "whisper-1"]
 
     def test_si_fish_falla_azure_en_ogg(self, client, telegram, monkeypatch):
         _con_oido(monkeypatch, telegram, [_mensaje("Vale, señor.")])

@@ -19,9 +19,11 @@ from conftest import FakeResponse
 def _limpio():
     main._tipo_cal_cache.clear()
     main._clases_cal_cache = None
+    main._agenda_cal_cache.clear()
     yield
     main._tipo_cal_cache.clear()
     main._clases_cal_cache = None
+    main._agenda_cal_cache.clear()
 
 
 @pytest.fixture
@@ -66,12 +68,56 @@ class TestTipoEvento:
 
 
 class TestLeer:
-    def test_apagado_lee_solo_el_de_por_defecto_y_dice_el_tipo(self, graph_token, mock_requests):
+    def test_sin_mas_calendarios_lee_el_de_por_defecto_y_dice_el_tipo(self, graph_token, mock_requests):
         mock_requests.add("GET", "/me/calendarView", FakeResponse({"value": [
             _ev("a", "Pádel", "08:00"), _ev("b", "Cena", "19:00")]}))
+        mock_requests.add("GET", "/me/calendars?", FakeResponse({"value": [
+            {"id": "cal-def", "name": "Calendario", "isDefaultCalendar": True}]}))
         eventos = main.get_events(credentials=None)["events"]
         assert [(e["title"], e["tipo"]) for e in eventos] == [("Pádel", "deporte"), ("Cena", "otro")]
-        assert len(mock_requests.called("GET", "graph.microsoft.com")) == 1
+        assert not mock_requests.called("GET", "/calendars/cal-def/")
+
+    def test_lee_todos_los_calendarios_menos_el_de_clases(self, graph_token, mock_requests):
+        """El 2026-11-22 «¿qué tengo mañana?» calló una mañana de trabajo: vivía en el
+        calendario del trabajo, que Jarvis no leía. Ahora entran todos, con el interruptor apagado
+        también; las clases no, porque las trae `/calendar/classes`."""
+        mock_requests.add("GET", "/me/calendars/cal-trabajo/calendarView", FakeResponse({"value": [
+            _ev("n", "Reunión", "07:30")]}))
+        mock_requests.add("GET", "/me/calendars/cal-deporte/calendarView", FakeResponse({"value": [
+            _ev("p", "Con Jon", "18:00")]}))
+        mock_requests.add("GET", "/me/calendarView", FakeResponse({"value": [_ev("c", "Cena", "19:00")]}))
+        mock_requests.add("GET", "/me/calendars?", FakeResponse({"value": [
+            {"id": "cal-def", "name": "Calendario", "isDefaultCalendar": True},
+            {"id": "cal-clases", "name": "clases"},
+            {"id": "cal-deporte", "name": "Deporte"},
+            {"id": "cal-trabajo", "name": "Trabajo"}]}))
+        eventos = main.get_events(credentials=None)["events"]
+        assert [(e["id"], e["tipo"]) for e in eventos] == [
+            ("n", "otro"), ("p", "deporte"), ("c", "otro")]
+        assert not mock_requests.called("GET", "/calendars/cal-clases/")
+        assert not mock_requests.called("GET", "/calendars/cal-def/")
+
+    def test_la_lista_se_recuerda(self, graph_token, mock_requests):
+        mock_requests.add("GET", "/me/calendars/cal-trabajo/calendarView", FakeResponse({"value": []}))
+        mock_requests.add("GET", "/me/calendarView", FakeResponse({"value": []}))
+        mock_requests.add("GET", "/me/calendars?", FakeResponse({"value": [{"id": "cal-trabajo", "name": "Trabajo"}]}))
+        main.get_events(credentials=None)
+        main.get_events(credentials=None)
+        assert len(mock_requests.called("GET", "/me/calendars?")) == 1
+        assert len(mock_requests.called("GET", "/calendars/cal-trabajo/calendarView")) == 2
+
+    def test_un_calendario_borrado_no_tumba_la_agenda(self, graph_token, mock_requests):
+        mock_requests.add("GET", "/me/calendars/cal-trabajo/calendarView", FakeResponse(None, 404, "no está"))
+        mock_requests.add("GET", "/me/calendarView", FakeResponse({"value": [_ev("c", "Cena", "19:00")]}))
+        mock_requests.add("GET", "/me/calendars?", FakeResponse({"value": [{"id": "cal-trabajo", "name": "Trabajo"}]}))
+        assert [e["id"] for e in main.get_events(credentials=None)["events"]] == ["c"]
+        # Y la lista se vuelve a pedir la próxima vez.
+        assert main._agenda_cal_cache == {}
+
+    def test_sin_la_lista_queda_el_de_por_defecto(self, graph_token, mock_requests):
+        mock_requests.add("GET", "/me/calendarView", FakeResponse({"value": [_ev("c", "Cena", "19:00")]}))
+        mock_requests.add("GET", "/me/calendars?", FakeResponse(None, 503, "caído"))
+        assert [e["id"] for e in main.get_events(credentials=None)["events"]] == ["c"]
 
     def test_encendido_junta_los_calendarios_por_tipo(self, graph_token, mock_requests, encendido):
         mock_requests.add("GET", "/me/calendars/cal-deporte/calendarView", FakeResponse({"value": [
