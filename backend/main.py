@@ -9783,7 +9783,10 @@ def _disparar_recordatorios_lugar(lugar: str, momento: str, cuando: datetime) ->
     if lugar not in LUGARES_NOMBRADOS:
         return 0
     if RECORDAR_CUANDO:
-        return _recordar_lugar(lugar, momento, cuando)
+        n = _recordar_lugar(lugar, momento, cuando)
+        # Encendido sin la migración: los de lugar no pueden quedarse mudos por eso.
+        if not _recordar_cache.get("sin_migracion"):
+            return n
     try:
         r = http.get(f"{RECORDATORIOS_LUGAR_URL}?lugar=eq.{lugar}&momento=eq.{momento}"
                      f"&disparado_at=is.null"
@@ -9882,8 +9885,10 @@ def _recordatorios_lugar_pendientes() -> list:
     no existe o no responde: la lista de los de con hora sigue valiendo sin estos."""
     if RECORDAR_CUANDO:
         ahora = datetime.now(timezone.utc)
-        return [{"id": f.get("id"), "texto": f.get("texto"), "cuando": recordar.describir(f)}
-                for f in _recordar_pendientes() if not recordar.caducado(f, ahora)]
+        filas = _recordar_pendientes()
+        if not _recordar_cache.get("sin_migracion"):
+            return [{"id": f.get("id"), "texto": f.get("texto"), "cuando": recordar.describir(f)}
+                    for f in filas if not recordar.caducado(f, ahora)]
     try:
         r = http.get(f"{RECORDATORIOS_LUGAR_URL}?disparado_at=is.null"
                      f"&select=id,texto,lugar,momento&order=creado.asc"
@@ -9949,7 +9954,12 @@ def _recordar_pendientes(fresco: bool = False) -> list:
                      f"&order=creado.asc&limit={RECORDATORIOS_LUGAR_MAX}",
                      headers=supabase_headers())
         filas = r.json() if r.status_code < 300 else []
-        if r.status_code >= 300 and r.status_code != 404:
+        # 400 = columnas que no existen: RECORDAR_CUANDO encendido sin la migración.
+        _recordar_cache["sin_migracion"] = r.status_code == 400
+        if r.status_code == 400:
+            logger.error("Recordar: RECORDAR_CUANDO está encendido pero falta la migración "
+                         "20261210_recordar_cuando; los de lugar siguen como antes")
+        elif r.status_code >= 300 and r.status_code != 404:
             logger.warning("Recordar: no se pudieron leer los pendientes (%s)", r.status_code)
     except Exception as e:
         logger.warning("Recordar: no se pudieron leer los pendientes (%s)", type(e).__name__)

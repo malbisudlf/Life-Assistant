@@ -131,11 +131,11 @@ RID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 @pytest.fixture
 def encendido(monkeypatch):
     monkeypatch.setattr(main, "RECORDAR_CUANDO", True)
-    main._recordar_cache.update(ts=0.0, filas=[])
+    main._recordar_cache.update(ts=0.0, filas=[], sin_migracion=False)
     main._recordar_wa.update(arranque=None, visto=0.0, corriendo=False, ultima=0.0)
     monkeypatch.setattr(main, "_recordatorio_marcar", lambda cuando: None)
     yield
-    main._recordar_cache.update(ts=0.0, filas=[])
+    main._recordar_cache.update(ts=0.0, filas=[], sin_migracion=False)
 
 
 def _fila(**extra):
@@ -240,6 +240,18 @@ class TestDisparar:
         assert main._recordar_por_persona("+34600111222", suceso="whatsapp") == []
         liberar = mock_requests.called("PATCH", "recordatorios_lugar")[-1][2]["json"]
         assert liberar["disparado_at"] is None
+
+    def test_encendido_sin_migracion_los_de_lugar_siguen(self, mock_requests, encendido):
+        rid = RID
+
+        def _get(url, **kw):
+            if "cada_vez" in url:                     # la consulta nueva: columnas que no hay
+                return FakeResponse({}, 400)
+            return FakeResponse([{"id": rid, "texto": "sacar la basura"}])
+        mock_requests.add("GET", "recordatorios_lugar", _get)
+        mock_requests.add("PATCH", "recordatorios_lugar", FakeResponse([{"id": rid}]))
+        mock_requests.add("POST", "jarvis_recordatorios", FakeResponse([], 201))
+        assert main._disparar_recordatorios_lugar("casa", "llegar", datetime.now(timezone.utc)) == 1
 
     def test_apagado_no_dispara_nada(self, mock_requests, monkeypatch):
         monkeypatch.setattr(main, "RECORDAR_CUANDO", False)
