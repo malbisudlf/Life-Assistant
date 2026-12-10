@@ -61,6 +61,8 @@ import limpieza
 import jacobo
 # La constelación de la vista J.A.R.V.I.S.: de lo que dice Prometheus a nodos y enlaces.
 import constelacion
+# Dónde tropezó Jarvis (docs/EVALS.md, «Fricción»): detectores puros, sin red.
+import friccion
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("life-assistant")
@@ -14602,6 +14604,7 @@ TABLAS_CONOCIDAS = {
     "jarvis_eventos":        "20261115_jarvis_anticipa",
     "jarvis_patrones":       "20261115_jarvis_anticipa",
     "jarvis_anticipa_borrados": "20261115_jarvis_anticipa",
+    "jarvis_friccion":       "20261210_jarvis_friccion",
     "salud_familia":         "20261015_salud_familia",
     "salud_familia_envios":  "20261015_salud_familia",
     "lecturas_telefono":     "20261025_lecturas_telefono",
@@ -26064,6 +26067,138 @@ def _j_mision_decir(mision: str, texto: str) -> dict:
         return {"ok": False, "error": "No he podido pasárselo ahora mismo."}
     return {"ok": True, "mision": str(fila["id"])[:8], "objetivo": fila.get("objetivo"),
             "nota": "Lo tendrá en cuenta en su siguiente paso, en unos minutos."}
+
+
+# ── FRICCIÓN: dónde tropezó Jarvis (2026-12-10) ───────────────────────────────
+# Cada turno del chat y de Telegram que roza —te repites, le corriges, dice que no se te
+# contestó, una herramienta falla, tarda de más, pide botón para algo que no es
+# irreversible, el motor no contesta— deja UNA fila en `jarvis_friccion`: el momento, no
+# la conversación. Por la noche, `evals/friccion_noche.py` (en caja) las junta con los
+# roces del teléfono, escribe los casos de examen que se deducen de ahí y los pasa por el
+# Qwen. Diseño en «Fricción», `docs/EVALS.md`; los detectores, en `backend/friccion.py`.
+#
+# Lo que no es obvio:
+#  - **No es guardar el historial** (descartado a propósito, `docs/IDEAS.md`). Solo se
+#    escribe si hay roce, solo las dos frases que lo explican, recortadas, y se purga a
+#    los `FRICCION_RETENCION_DIAS`. Lo que se usó en el turno anterior se recuerda en
+#    memoria (`_friccion_recientes`), como la ventana de Telegram: un reinicio se lo lleva.
+#  - **Mirar no puede costar la respuesta**: todo va en un `try` y el POST, en un hilo.
+#  - **Los errores de herramienta** se recogen en `_jarvis_despachar` por una `contextvar`
+#    que solo existe durante el turno. Las herramientas que Claude Code pide por
+#    `/mcp/chat` van en otra petición y no se ven aquí (sí sus nombres, en `herramientas`).
+#  - **Nace apagado** (`FRICCION=0`), y sin la migración `20261210_jarvis_friccion` se
+#    avisa una vez y no se insiste.
+FRICCION                = _flag("FRICCION", "0")
+FRICCION_URL            = f"{SUPABASE_URL}/rest/v1/jarvis_friccion"
+FRICCION_RETENCION_DIAS = int(os.getenv("FRICCION_RETENCION_DIAS", "14"))
+_friccion_errores: contextvars.ContextVar[Optional[list]] = contextvars.ContextVar(
+    "friccion_errores", default=None)
+# (boca, instante, mensaje normalizado, herramientas): para saber qué se usó la vez
+# anterior que se pidió lo mismo. El historial que trae el turno solo tiene el texto.
+_friccion_recientes: deque = deque(maxlen=40)
+_friccion_estado = {"sin_tabla": False, "purgado": ""}
+
+
+def _friccion_irreversible() -> Optional[tuple]:
+    """(herramientas, dominios de la casa) que SÍ se confirman, del núcleo. None si no se
+    puede leer: entonces no se juzga ningún botón, mejor que marcarlos todos."""
+    try:
+        # Por `cargar_nucleo`, el único sitio que abre el núcleo (lo exige test_anticipa).
+        irr = anticipa.cargar_nucleo().get("irreversible") or {}
+        return frozenset(irr.get("herramientas") or []), tuple(irr.get("dominios_casa") or [])
+    except Exception:   # noqa: BLE001 — sin núcleo, sin este detector
+        return None
+
+
+_FRICCION_IRREVERSIBLE = _friccion_irreversible()
+
+
+def _friccion_herramienta(nombre: str, resultado) -> None:
+    """Lo llama `_jarvis_despachar`: si estamos dentro de un turno y la herramienta ha
+    devuelto un error, se anota. Fuera de un turno no hace nada."""
+    errores = _friccion_errores.get()
+    if errores is None or not isinstance(resultado, dict):
+        return
+    if resultado.get("error") or resultado.get("ok") is False:
+        texto = resultado.get("error") or resultado.get("detalle") or resultado.get("mensaje") or "ok: false"
+        errores.append((nombre, friccion.recortar(texto, 160)))
+
+
+def _friccion_se_confirma(pendiente) -> bool:
+    """Si lo propuesto con botón es de lo irreversible del núcleo (o una entidad de la casa
+    de un dominio que siempre se confirma, como una cerradura)."""
+    herramientas, dominios = _FRICCION_IRREVERSIBLE
+    nombre = (pendiente or {}).get("herramienta", "")
+    if nombre in herramientas:
+        return True
+    valores = json.dumps((pendiente or {}).get("argumentos") or {}, ensure_ascii=False)
+    return any(f'"{d}.' in valores for d in dominios)
+
+
+def _friccion_turno(body, resultado, segundos: float, errores: list) -> None:
+    """Mira un turno recién contestado y, si rozó, guarda el momento. Nunca lanza."""
+    try:
+        boca = _boca_actual.get()
+        if boca == "chat" and getattr(body, "voz", False):
+            boca = "voz"
+        mensaje = jacobo.sin_hora(body.mensaje.strip())
+        herramientas = list((resultado or {}).get("herramientas") or [])
+        ahora = time.monotonic()
+        previo_u = next((t.texto for t in reversed(body.historial) if t.rol == "user"), "")
+        previo_a = next((t.texto for t in reversed(body.historial) if t.rol == "assistant"), "")
+        anterior = ({"mensaje": jacobo.sin_hora(previo_u), "respuesta": previo_a}
+                    if previo_u else None)
+        usadas_antes: list = []
+        if anterior:
+            clave = friccion.normalizar(anterior["mensaje"])
+            for b, cuando, norm, usadas in reversed(_friccion_recientes):
+                if b == boca and norm == clave and ahora - cuando < friccion.VENTANA_REPITE_S:
+                    usadas_antes = usadas
+                    break
+        _friccion_recientes.append((boca, ahora, friccion.normalizar(mensaje), herramientas))
+
+        pendiente = (resultado or {}).get("pendiente")
+        if pendiente and (_FRICCION_IRREVERSIBLE is None or _friccion_se_confirma(pendiente)):
+            pendiente = None   # o no se puede juzgar, o el botón tocaba
+        turno = {
+            "boca": boca, "motor": (resultado or {}).get("motor") or getattr(body, "motor", "") or "",
+            "mensaje": mensaje, "respuesta": (resultado or {}).get("respuesta") or "",
+            "herramientas": herramientas, "errores": [e for _, e in errores],
+            "herramientas_con_error": list(dict.fromkeys(n for n, _ in errores)),
+            "pendiente": pendiente, "segundos": segundos,
+            "motor_aviso": (resultado or {}).get("motor_aviso") or "",
+        }
+        roces = friccion.detectar(turno, anterior)
+        if not roces:
+            return
+        fila = friccion.momento(turno, anterior, roces,
+                                ts=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                                herramientas_anteriores=usadas_antes,
+                                ajeno=bool((resultado or {}).get("_ajeno")))
+        threading.Thread(target=_friccion_guardar, args=(fila,), daemon=True,
+                         name="friccion").start()
+    except Exception as e:   # noqa: BLE001 — mirar no puede llevarse la respuesta
+        logger.warning("Fricción: no se pudo mirar el turno (%s)", e)
+
+
+def _friccion_guardar(fila: dict) -> None:
+    """El POST del momento y, una vez al día, la purga de lo que pasa de la retención."""
+    try:
+        r = http.post(FRICCION_URL, json=fila,
+                      headers={**supabase_headers(), "Prefer": "return=minimal"})
+        if r.status_code >= 300:
+            raise RuntimeError(f"Supabase devolvió {r.status_code}")
+        hoy = datetime.now(LOCAL_TZ).date().isoformat()
+        if _friccion_estado["purgado"] != hoy:
+            _friccion_estado["purgado"] = hoy
+            limite = (datetime.now(timezone.utc) - timedelta(days=FRICCION_RETENCION_DIAS)).isoformat()
+            http.delete(f"{FRICCION_URL}?ts=lt.{quote(limite, safe='')}", headers=supabase_headers())
+    except Exception as e:   # noqa: BLE001
+        # Se avisa una vez, como la anticipación: sin la tabla, cada turno lo repetiría.
+        if not _friccion_estado["sin_tabla"]:
+            logger.warning("Fricción: no se pudo guardar el momento (%s). ¿Falta la "
+                           "migración 20261210_jarvis_friccion?", e)
+        _friccion_estado["sin_tabla"] = True
 
 
 # ── JARVIS QUE SE ANTICIPA (fase 1, 2026-11-15) ───────────────────────────────
@@ -46272,6 +46407,14 @@ def _jarvis_confirma(herramienta: dict, argumentos: dict) -> bool:
 
 
 def _jarvis_despachar(nombre: str, argumentos: dict, tras_ajeno: bool = False) -> dict:
+    """Ejecuta una herramienta de Jarvis (ver `_jarvis_despachar_sin_apunte`) y, si el
+    resultado es un error, lo deja anotado para la fricción del turno en curso."""
+    resultado = _jarvis_despachar_sin_apunte(nombre, argumentos, tras_ajeno)
+    _friccion_herramienta(nombre, resultado)
+    return resultado
+
+
+def _jarvis_despachar_sin_apunte(nombre: str, argumentos: dict, tras_ajeno: bool = False) -> dict:
     """`tras_ajeno` lo dice quien llama: si este turno ya ha leído texto escrito por otros.
     Aquí solo sirve para una cosa, que lo hecho así no cuente como un hábito de Mikel
     (`_anticipa_apuntar`); lo que se puede hacer o no tras leerlo lo decide `_ajeno_bloquea`."""
@@ -47063,6 +47206,22 @@ def _jarvis_turno_voz(body):
 
 
 def _jarvis_chat(body, *, voz_con_claude: bool = False) -> dict:
+    """El turno del chat escrito y de Telegram (`_jarvis_chat_motor`), cronometrado y
+    con sus errores de herramienta a mano, para la fricción (`_friccion_turno`)."""
+    if not FRICCION:
+        return _jarvis_chat_motor(body, voz_con_claude=voz_con_claude)
+    errores: list = []
+    marca = _friccion_errores.set(errores)
+    inicio = time.monotonic()
+    try:
+        resultado = _jarvis_chat_motor(body, voz_con_claude=voz_con_claude)
+    finally:
+        _friccion_errores.reset(marca)
+    _friccion_turno(body, resultado, time.monotonic() - inicio, errores)
+    return resultado
+
+
+def _jarvis_chat_motor(body, *, voz_con_claude: bool = False) -> dict:
     """El turno del chat escrito: con Claude Code si toca, y si no contesta, con OpenAI.
 
     Que se caiga no es silencioso: se registra y la respuesta lo dice (`motor_aviso`),

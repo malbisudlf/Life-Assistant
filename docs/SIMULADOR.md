@@ -134,6 +134,7 @@ puerta del garaje?» → «sí» → «Hecho.».
 node telefono/simulador/repasar.js                    # mira y escribe el informe
 node telefono/simulador/repasar.js --pensar --avisar  # lo de cada noche (el temporizador)
 node telefono/simulador/repasar.js --horas 72
+node telefono/simulador/repasar.js --json --horas 24  # solo mirar, en JSON: lo lee la fricción de la noche
 ```
 
 1. **Mirar.** Lee las transcripciones que Claude Code deja de cada sesión del teléfono
@@ -165,6 +166,10 @@ node telefono/simulador/repasar.js --horas 72
 citas, y este repositorio es público: el repaso no abre issues ni escribe en el
 repositorio, a diferencia de la revisión nocturna del código. Por lo mismo, un caso real
 que se quiera versionar se reescribe antes con datos inventados.
+
+**La fricción de la noche lo lee** (`repasar.js --json`, desde el 2026-12-10): los roces
+de las llamadas entran, con el criterio de `friccion.js`, en el mismo resumen y los mismos
+casos candidatos que los del chat y Telegram. Ver «Fricción» en `docs/EVALS.md`.
 
 **Lo que NO hace: arreglar.** Dice qué rozó y lo deja reproducible. El arreglo lo hace una
 sesión con el código delante: lee el informe en `caja`, pasa los casos reales, cambia lo

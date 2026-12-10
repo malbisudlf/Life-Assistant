@@ -161,6 +161,10 @@ SIN_COPIA = frozenset({
     # sería un sitio donde seguiría viviendo después de borrarlo. Y se regenera sola: en
     # unas semanas de uso vuelve a haber patrones. Ver docs/JARVIS_ANTICIPA.md.
     "jarvis_eventos", "jarvis_patrones", "jarvis_anticipa_borrados",
+    # La fricción: momentos de conversaciones que se purgan a los 14 días. Una copia
+    # semanal los haría vivir más que su purga, y no son nada que haya que restaurar:
+    # lo que valía de ellos ya está en los casos candidatos de caja. Ver docs/EVALS.md.
+    "jarvis_friccion",
 })
 
 VERSION_FORMATO = 1
