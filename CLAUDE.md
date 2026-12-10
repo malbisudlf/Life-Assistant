@@ -218,6 +218,7 @@ Ficheros clave:
 | `backend/anticipa.py` | La lógica pura de la anticipación: qué se apunta, qué es un patrón, la confianza y cuándo toca sugerir. Sin red ni reloj; el enganche está en `main.py`. Ver `docs/JARVIS_ANTICIPA.md` |
 | `backend/limpieza.py` | La lógica pura de la limpieza del disco de las pelis: qué se propone borrar, por qué y qué protege (a medias, favoritos, para ver). Sin red ni reloj; el enganche (`pelis_limpieza`, `pelis_limpiar`) está en `main.py`. Ver `docs/PELIS.md` |
 | `backend/friccion.py` | La lógica pura de la fricción: los detectores de roces de un turno (repetirse, corregir, «no me has contestado», herramienta rota, lento, botón de más), el momento que se guarda y cómo un roce se convierte en caso de examen. El enganche está en `main.py` («FRICCIÓN») y la noche en `evals/friccion_noche.{py,sh}`. Ver «Fricción» en `docs/EVALS.md` |
+| `backend/premortem.py` | La lógica pura del pre-mortem del día: las reglas que cruzan calendario, trayectos, lluvia, sueño, baterías, WhatsApp y tareas, y la acción que propone cada riesgo. Sin red ni reloj; el enganche está en «PRE-MORTEM DEL DÍA» de `main.py`. Ver `docs/PREMORTEM.md` |
 | `backend/nucleo_seguridad.json` | **El núcleo de seguridad: solo lo cambia Mikel, a mano.** Qué puede sugerir Jarvis por un patrón, qué es irreversible y qué rutas y símbolos no puede tocar un parche suyo. Jarvis lo lee; ninguna herramienta lo escribe |
 | `espejo/` | El espejo de parches (`docs/JARVIS_PARCHES_ESPEJO.md`): `espejo.py` (la puerta, el informe y el rastro), `espejo.sh` y `comparar.py` (las pruebas en una copia sin red, EN `caja`) y `canario.sh` (encender un parche un día y apagarlo solo si falla) |
 
@@ -283,6 +284,7 @@ arquitectura, invariantes del backend, despliegue y convenciones. Lo demás:
 | `docs/JARVIS_PROACTIVO.md` | Ideas para que Jarvis actúe sin que se lo pidan, más allá de lo ya implementado en `docs/JARVIS.md` |
 | `docs/EL_PROYECTO_EXPLICADO.md` | Explicación del proyecto entero para alguien de fuera: qué es, qué hace y por qué está construido así. No es guía de trabajo |
 | `docs/JARVIS_ANTICIPA.md` | **Antes de tocar la anticipación o `backend/nucleo_seguridad.json`.** Jarvis propone lo que sueles pedir, con Sí y No: qué se apunta (una lista cerrada, nunca tras leer texto ajeno), cómo sale un patrón y su confianza, cuándo calla, y por qué nada se ejecuta solo. Nace apagado |
+| `docs/PREMORTEM.md` | El pre-mortem del día («¿qué puede salir mal hoy?»): qué fuentes cruza, cada regla con su probabilidad e impacto, la acción que propone y por qué nada se hace solo. La sección del correo nace apagada (`BRIEF_PREMORTEM`) |
 | `docs/JARVIS_PARCHES_ESPEJO.md` | **Antes de tocar `espejo/` o de dejar que una sesión cambie el backend sola.** El espejo de parches: la puerta que rechaza lo que toca el núcleo o amplía permisos, las pruebas en una copia sin red en `caja`, el informe de tres líneas, el rastro y el canario que se apaga solo |
 
 **Al añadir documentación, va al fichero de su área, no aquí.** Este solo crece si lo
