@@ -779,6 +779,19 @@ GRAPH_ESPERA_MAX    = 4.0
 
 
 class _SesionConTimeout(requests.Session):
+    # Una sola sesión para todo el backend, y los hilos (vigías, consultas en paralelo,
+    # el chat) piden a Supabase a la vez: con las 10 conexiones por host de requests, el
+    # registro decía «Connection pool is full, discarding connection» una decena de veces
+    # al día (2026-12-10), y cada conexión tirada es un TLS nuevo en la siguiente.
+    POOL_POR_HOST = 32
+
+    def __init__(self):
+        super().__init__()
+        adaptador = requests.adapters.HTTPAdapter(pool_connections=16,
+                                                  pool_maxsize=self.POOL_POR_HOST)
+        self.mount("https://", adaptador)
+        self.mount("http://", adaptador)
+
     def request(self, method, url, **kwargs):
         kwargs.setdefault("timeout", HTTP_TIMEOUT)
         # Solo lecturas (GET): reintentar un POST podría duplicar un evento.
