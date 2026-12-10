@@ -415,13 +415,8 @@ class TestIdeas:
                                                          mock_requests, monkeypatch):
         """Whisper ya se ha cobrado y el audio no se guarda: la transcripción vuelve en
         el error para que quien grabó no tenga que repetirlo."""
-        class _Whisper:
-            audio = transcriptions = property(lambda self: self)
-
-            def create(self, **kw):
-                return type("T", (), {"text": "llamar al fontanero"})()
-
-        monkeypatch.setattr(main, "get_openai_client", lambda: _Whisper())
+        monkeypatch.setattr(main, "_transcribir_oido",
+                            lambda audio, tipo="", modelo="final": "llamar al fontanero")
         monkeypatch.setattr(main, "extract_idea_from_text", lambda t: {"key": "k"})
         mock_requests.add("POST", "/rest/v1/ideas", FakeResponse(None, 503, "caído"))
         r = client.post("/ideas/audio", headers=auth_headers,
@@ -443,14 +438,11 @@ class TestIdeas:
             except RuntimeError:
                 en_bucle.append(False)
 
-        class _Whisper:
-            audio = transcriptions = property(lambda self: self)
+        def _oido(audio, tipo="", modelo="final"):
+            _mirar()
+            return "llamar al fontanero"
 
-            def create(self, **kw):
-                _mirar()
-                return type("T", (), {"text": "llamar al fontanero"})()
-
-        monkeypatch.setattr(main, "get_openai_client", lambda: _Whisper())
+        monkeypatch.setattr(main, "_transcribir_oido", _oido)
         monkeypatch.setattr(main, "extract_idea_from_text",
                             lambda t: _mirar() or {"key": "k"})
         mock_requests.add("POST", "/rest/v1/ideas",

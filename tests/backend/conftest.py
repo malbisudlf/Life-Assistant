@@ -224,6 +224,8 @@ def _limpiar_estado():
     # El id del calendario de clases: cada test monta el suyo, y con la copia del
     # anterior no se pediría la lista de calendarios que el test ha simulado.
     main._clases_cal_cache = None
+    # Y la lista de los demás calendarios de la agenda, por lo mismo.
+    main._agenda_cal_cache.clear()
     # Las copias de Moodle para el widget Uni: sin vaciarlas, un test le serviría al
     # siguiente sus asignaturas sin pasar por su mock.
     main._moodle_uni_cache.clear()
