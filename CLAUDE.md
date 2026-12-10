@@ -180,7 +180,7 @@ Ficheros clave:
 | `src/lib/uni.js` | Lógica pura del widget «Uni»: el orden de las asignaturas (lo que vence antes arriba) y cómo se dice lo pendiente sin confundir «nada pendiente» con «Moodle no contestó» |
 | `src/lib/momento.js` | Lógica pura de la cabecera «¿qué me toca ahora?»: la frase, los chips y el título de la pestaña. Lo que está en curso y lo siguiente los toma de `agenda.js`, para no decir otra cosa que el widget |
 | `backend/main.py` | Toda la API. Secciones marcadas con banners `# ── NOMBRE ──` |
-| `evals/` | Los casos y el runner de las evals de Jarvis (no corren en CI: cuestan dinero) |
+| `evals/` | Los casos y el runner de las evals de Jarvis (no corren en CI: cuestan dinero), el examen nocturno de Jacobo y la fricción de cada noche (`friccion_noche.{py,sh}`: los tropiezos del uso real convertidos en casos candidatos, fuera del examen oficial) |
 | `taller/` | **El taller de Qwen** (2026-12-02): un bucle en caja que tiene ocupado al Qwen de jacobo revisando commits, resumiendo documentos de OneDrive, escribiendo tests (rama local `taller/tests`, nunca push) y probando núcleos contra el examen. Cede el paso al chat de Jacobo y duerme con jacobo. Ver `taller/README.md` |
 | `scripts/copia_supabase.py` | Vuelca y cifra las tablas que no se pueden regenerar. Lo lanza el workflow semanal |
 | `scripts/verificar_backend.py` | Smoke test de un backend recién desplegado (arranque, CORS, login, auth de servicio) contra cualquier URL. Lo que no puede probar lo marca SALTADA, nunca OK |
@@ -214,6 +214,7 @@ Ficheros clave:
 | `backend/.env.example` | Todas las variables del backend, documentadas una a una |
 | `backend/check_config.py` | Comprueba que la configuración del backend está completa |
 | `backend/anticipa.py` | La lógica pura de la anticipación: qué se apunta, qué es un patrón, la confianza y cuándo toca sugerir. Sin red ni reloj; el enganche está en `main.py`. Ver `docs/JARVIS_ANTICIPA.md` |
+| `backend/friccion.py` | La lógica pura de la fricción: los detectores de roces de un turno (repetirse, corregir, «no me has contestado», herramienta rota, lento, botón de más), el momento que se guarda y cómo un roce se convierte en caso de examen. El enganche está en `main.py` («FRICCIÓN») y la noche en `evals/friccion_noche.{py,sh}`. Ver «Fricción» en `docs/EVALS.md` |
 | `backend/nucleo_seguridad.json` | **El núcleo de seguridad: solo lo cambia Mikel, a mano.** Qué puede sugerir Jarvis por un patrón, qué es irreversible y qué rutas y símbolos no puede tocar un parche suyo. Jarvis lo lee; ninguna herramienta lo escribe |
 | `espejo/` | El espejo de parches (`docs/JARVIS_PARCHES_ESPEJO.md`): `espejo.py` (la puerta, el informe y el rastro), `espejo.sh` y `comparar.py` (las pruebas en una copia sin red, EN `caja`) y `canario.sh` (encender un parche un día y apagarlo solo si falla) |
 
