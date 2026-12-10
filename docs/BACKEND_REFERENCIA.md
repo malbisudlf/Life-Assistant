@@ -157,7 +157,8 @@ falla si alguna ruta de `main.py` no aparece en este fichero.
 | `GET /router/trabajos/{id}/eventos` | JWT | Los eventos del trabajo desde `desde`, retransmitidos (SSE) hasta que termine: `ruta`, `texto`, `pensando`, `herramienta`, `herramienta_fin`, `aviso`, `fin`, `error`, `cancelado`; cada uno con su `n` para reengancharse. Latido como comentario SSE cada 15 s; `corte` si se pierde el router a mitad |
 | `POST /router/trabajos/{id}/cancelar` | JWT | Para un trabajo (mata el proceso de Claude Code o corta a Qwen) |
 | `GET /router/proyectos` | JWT | Las carpetas de `~/claude` en caja que son repositorios git: donde puede trabajar Opus |
-| `GET /router/estado` | JWT | Si el router contesta, si Qwen está encendido y cuántos trabajos hay en marcha. Nunca falla: `router: false` con `detalle` || `GET /programador/proyectos` | JWT | Los proyectos del programador para el panel de la vista J.A.R.V.I.S. (lo mismo que `ver_proyectos`), o `configurado: false`. Crear uno va por `/jarvis/ejecutar` con `encargar_proyecto` |
+| `GET /router/estado` | JWT | Si el router contesta, si Qwen está encendido y cuántos trabajos hay en marcha. Nunca falla: `router: false` con `detalle` |
+| `GET /programador/proyectos` | JWT | Los proyectos del programador para el panel de la vista J.A.R.V.I.S. (lo mismo que `ver_proyectos`), o `configurado: false`. Crear uno va por `/jarvis/ejecutar` con `encargar_proyecto` |
 | `POST /programador/mensaje` | JWT | `{mensaje, proyecto}`: lo mismo que `hablar_con_el_programador`, firmado. 503 sin programador |
 | `GET /auth/spotify/login` | JWT | La URL del consentimiento de Spotify, con `state` firmado (`oauth_state_spotify`). 503 sin app configurada |
 | `GET /auth/spotify/callback` | `state` firmado | Canjea el código y guarda el refresh token en `oauth_tokens` (`provider = spotify`). Devuelve una página, no JSON: la abre el navegador |
