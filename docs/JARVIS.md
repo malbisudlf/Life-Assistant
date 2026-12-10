@@ -1341,6 +1341,41 @@ tráfico cada 2 min, las series cada 10). `hud_quitar` lo retira; también la ×
 - **Para añadir una fuente**: una entrada en `HUD_FUENTES` (si es una métrica de
   `health_metrics`, nada más) y su nombre en la descripción de `hud_panel`.
 
+### La constelación (2026-12-10)
+
+El botón **Constelación** de la cabecera abre una capa con la infraestructura de casa como una
+red viva: caja y jacobo de núcleos (con su CPU como arco y su temperatura) y alrededor sus
+servicios —cada contenedor— como estrellas. Cada una brilla según su salud (cian en pie, ámbar
+con fallos, rojo caída, violeta durmiendo, gris sin señal), los enlaces lanzan pulsos de luz al
+ritmo de su CPU (la de la P100 para Qwen) y el calor se ve como halo. Entre los dos núcleos va
+el túnel de Tailscale, con sus bytes/s y la latencia del medidor de jacobo. Tocar una estrella
+abre su ficha (métricas e incidencias); la caja «Vigilancia» lista lo caído y lo degradado.
+Esc cierra primero la ficha y luego la capa.
+
+- **Datos reales, del Prometheus de caja** (`GET /jarvis/constelacion`, JWT): 23 consultas
+  instantáneas en paralelo (`CONSULTAS` en `backend/constelacion.py`), resumidas en el backend y
+  guardadas 10 s en memoria. La vista pregunta cada 10 s mientras está abierta. Necesita
+  `PROMETHEUS_URL` (en caja, `http://prometheus:9090`: los dos contenedores comparten red);
+  sin ella, o con Prometheus caído, dice el motivo en vez de pintar nada.
+- **Qué es caído**: un servicio del catálogo (`CATALOGO`) que no aparece en cAdvisor. Lo que
+  corre y no está en el catálogo se pinta igual, pero si se para no se echa de menos (pruebas,
+  entrenos). Degradado: healthcheck que falla, OOM en la última hora, memoria al 92 % de su
+  límite, la P100 sin medidor o por encima de 82 °C, y en los núcleos CPU a 85 °C, memoria al
+  92 % o thinkfan parado. **jacobo apagado de madrugada sale «durmiendo», no caído**
+  (`_jacobo_durmiendo`), y el vigilante (`_servicios_caidos`) lo degrada si no oye al oído.
+- **Lo que no sale**: IPs (la etiqueta `instance` lleva las de la LAN y Tailscale), ids de
+  cgroup ni nombres que no casen con `NOMBRE_VALIDO`. Lo comprueba `tests/backend/test_constelacion.py`.
+- **No hay tokens/s de Qwen**: Prometheus no los mide; el ritmo de su enlace es el uso y la
+  potencia de la P100. Si un día se exporta, se añade su consulta y entra en `extra`.
+- SVG con animaciones SMIL (los pulsos) y CSS (órbitas, latidos, ondas); con
+  `prefers-reduced-motion` no hay pulsos ni giros. Lógica pura en `src/lib/constelacion.js`
+  (posiciones en abanico dejando libre el hueco del túnel, colores, ritmos, halo, fichas).
+- **Nada se pisa**: `colocarEtiquetas` coloca cada nombre (voraz, probando sitios alrededor de
+  su estrella) sin solaparse con otro nombre, con ninguna estrella ni con los núcleos y el
+  texto del túnel; el ancho se estima (DM Mono, 0,6 em por letra), no se mide en el DOM. Y la
+  ficha no flota encima: al abrirla, el lienzo se encoge y le deja su columna (en el móvil va
+  abajo, a lo ancho).
+
 ### La cámara, las manos y los proyectos (2026-10-28)
 
 Lo que pidió Mikel: «que se parezca todo lo que pueda al Jarvis de Iron Man: que me vea
