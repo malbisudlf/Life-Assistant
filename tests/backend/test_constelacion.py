@@ -74,6 +74,14 @@ def test_sano_todo_arriba_y_el_catalogo_que_falta_caido():
     assert r["resumen"]["caido"] == len([s for s in r["servicios"] if s["estado"] == "caido"])
 
 
+def test_nombres_bonitos_fuera_del_catalogo_no_se_echan_de_menos():
+    d = _datos(visto=_datos()["visto"] + [_fila(AHORA, name="gluetun", maquina="jacobo")])
+    r = constelacion.construir(d, ahora_ts=AHORA)
+    assert _servicio(r, "jacobo/gluetun")["nombre"] == "VPN"
+    r = constelacion.construir(_datos(), ahora_ts=AHORA)
+    assert not any(s["id"] == "jacobo/gluetun" for s in r["servicios"])
+
+
 def test_la_p100_late_con_su_uso_y_lleva_su_halo():
     r = constelacion.construir(_datos(), ahora_ts=AHORA)
     q = _servicio(r, "jacobo/qwen")

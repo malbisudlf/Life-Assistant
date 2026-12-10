@@ -60,7 +60,7 @@ describe("constelación: dónde va cada estrella", () => {
     for (const s of muchos.servicios) {
       const p = pos[s.id];
       const ang = Math.atan2(p.y - pos.caja.y, p.x - pos.caja.x) * 180 / Math.PI;
-      expect(Math.abs(ang)).toBeGreaterThanOrEqual(39.9);
+      expect(Math.abs(ang)).toBeGreaterThanOrEqual(59.9);
     }
   });
 
@@ -122,6 +122,8 @@ describe("constelación: cómo se dice", () => {
     expect(qwen.GPU).toBe("80 %");
     expect(qwen.Potencia).toBe("120 W de 125");
     expect(qwen.CPU).toMatch(/de un núcleo/);
+    expect(Object.fromEntries(fichaDe({ ...DATOS.servicios[0], metricas: { cpu: 0.0004 } })).CPU).toBe("<1 % de un núcleo");
+
     expect(fichaDe(null)).toEqual([]);
   });
 
@@ -139,6 +141,7 @@ describe("constelación: pintada", () => {
     expect(screen.getByText("2 en pie · 1 con fallos · 1 caído")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Qwen · P100: En pie" }));
     const ficha = document.querySelector(".jc-ficha");
+    expect(ficha.className).toMatch(/izquierda/);
     expect(within(ficha).getByText("120 W de 125")).toBeTruthy();
     expect(within(ficha).getByText("Nada que contar, señor.")).toBeTruthy();
   });

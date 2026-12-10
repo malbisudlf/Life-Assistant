@@ -44,9 +44,9 @@ export function colocar(datos, ancho, alto) {
         || a.nombre.localeCompare(b.nombre, "es"));
     const n = suyos.length;
     if (!n) continue;
-    // caja mira a la derecha (hacia jacobo): su abanico va de 40° a 320° pasando por 180°;
+    // caja mira a la derecha (hacia jacobo): su abanico va de 60° a 300° pasando por 180°;
     // jacobo, el mismo dado la vuelta. Ángulos en grados, 0 = derecha, sentido horario.
-    const hueco = 40;
+    const hueco = 60;
     const desde = maq === "caja" ? hueco : 180 + hueco;
     const barrido = 360 - 2 * hueco;
     suyos.forEach((s, i) => {
@@ -130,7 +130,7 @@ export function fichaDe(nodo) {
   poner("Carga", m.carga, c => decimal(c, 2));
   poner("Red", m.red_bps, b => `${bytes(b)}/s`);
   // Servicio
-  poner("CPU", nodo.maquina ? m.cpu : null, c => `${decimal(c * 100, 1)} % de un núcleo`);
+  poner("CPU", nodo.maquina ? m.cpu : null, c => (c > 0 && c < 0.01 ? "<1 % de un núcleo" : `${decimal(c * 100, 1)} % de un núcleo`));
   poner("Memoria", m.memoria_bytes, bytes);
   poner("En marcha", m.activo_s, duracion);
   poner("Healthcheck", m.salud, s => (s === "sana" ? "Sano" : "Falla"));

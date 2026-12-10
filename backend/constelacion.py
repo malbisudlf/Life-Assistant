@@ -59,6 +59,18 @@ CATALOGO: dict[str, tuple[str, str, str]] = {
     "bazarr":        ("jacobo", "Bazarr", "pelis"),
 }
 
+# Nombres bonitos de lo que corre y no está en el catálogo: se pinta así, pero si se para
+# no se echa de menos (pruebas, entrenos y piezas de la pila de pelis que van y vienen).
+NOMBRES: dict[str, tuple[str, str]] = {
+    "gluetun":      ("VPN", "pelis"),
+    "seerr":        ("Seerr", "pelis"),
+    "flaresolverr": ("FlareSolverr", "pelis"),
+    "vigia-caja":   ("Vigía de caja", "monitor"),
+    "mariadb":      ("MariaDB", "otros"),
+    "voz-entreno":  ("Voz · entreno", "voz"),
+    "voz-ampliar":  ("Voz · ampliar", "voz"),
+}
+
 # Lo que mide y no es un servicio: no se pinta (sería una estrella por cada medidor).
 FUERA = {"cadvisor", "node-exporter", "p100-metricas"}
 
@@ -225,7 +237,7 @@ def construir(datos: dict, *, ahora_ts: float, jacobo_durmiendo: bool = False,
         cat = CATALOGO.get(nombre)
         if cat and cat[0] != maq:
             continue   # el mismo nombre en la otra máquina: el catálogo manda
-        etiqueta, grupo = (cat[1], cat[2]) if cat else (nombre, "otros")
+        etiqueta, grupo = (cat[1], cat[2]) if cat else NOMBRES.get(nombre, (nombre, "otros"))
         clave = (maq, nombre)
         incidencias = []
         if estado_maq[maq] in ("dormido", "caido", "sin_datos"):

@@ -111,11 +111,11 @@ function Estrella({ s, p, elegido, onElegir }) {
   );
 }
 
-function Ficha({ nodo, onCerrar }) {
+function Ficha({ nodo, onCerrar, izquierda }) {
   if (!nodo) return null;
   const color = colorDe(nodo.estado);
   return (
-    <aside className="jc-ficha" aria-live="polite" style={{ "--jc-col": color }}>
+    <aside className={`jc-ficha${izquierda ? " izquierda" : ""}`} aria-live="polite" style={{ "--jc-col": color }}>
       <div className="jc-ficha-cab">
         <span className="jc-ficha-punto" />
         <span className="jc-ficha-nombre">{nodo.nombre}</span>
@@ -213,7 +213,9 @@ export default function Constelacion({ onCerrar, datosFijos }) {
               <Nucleo key={n.id} n={n} p={pos[n.id]} elegido={elegido === n.id} onElegir={setElegido} />
             ))}
           </svg>
-          <Ficha nodo={nodos[elegido]} onCerrar={() => setElegido(null)} />
+          {/* La ficha, al lado contrario de la estrella: que no la tape. */}
+          <Ficha nodo={nodos[elegido]} onCerrar={() => setElegido(null)}
+                 izquierda={(pos[elegido]?.x ?? 0) > ANCHO / 2} />
           <div className="jc-avisos" aria-live="polite">
             <div className="jh-panel-titulo">Vigilancia</div>
             {avisos.length === 0
@@ -293,6 +295,7 @@ const CSS = `
   clip-path: polygon(0 0, calc(100% - 14px) 0, 100% 14px, 100% 100%, 14px 100%, 0 calc(100% - 14px));
 }
 .jc-ficha { right: 22px; top: 12px; border-color: var(--jc-col); animation: jcEntrada .3s ease-out; }
+.jc-ficha.izquierda { right: auto; left: 22px; }
 .jc-avisos { left: 22px; bottom: 16px; }
 .jc-ficha-cab { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
 .jc-ficha-punto { width: 8px; height: 8px; border-radius: 50%; background: var(--jc-col); box-shadow: 0 0 8px var(--jc-col); flex: none; }
