@@ -248,3 +248,20 @@ def test_sin_pendientes_pide_los_resumenes_por_completar(monkeypatch):
     assert pedidos[1]["sin"] == main.TALLER_MARCA_BUSQUEDAS
     assert docs == [{"id": "od:1", "nombre": "cv.pdf", "modificado": "v1", "url": "", "fuente": "archivo",
                      "donde": "OneDrive/CV", "resumen_actual": "CV. Temas: cv."}]
+
+
+def test_la_marca_de_busquedas_es_la_misma_que_la_del_taller():
+    """El backend busca los resúmenes sin «Se busca como:» con la misma marca que el
+    taller de jacobo escribe y detecta. Viven en dos ficheros: si una cambia sin la
+    otra, los pendientes dejan de encontrarse (o no se acaban nunca) sin que nada falle.
+    Se lee del fuente con ast para no importar el taller (arrastra sus dependencias)."""
+    import ast
+    from pathlib import Path
+
+    fuente = Path(__file__).resolve().parents[2] / "taller" / "taller.py"
+    arbol = ast.parse(fuente.read_text(encoding="utf-8"))
+    valores = [n.value.value for n in arbol.body
+               if isinstance(n, ast.Assign)
+               and any(isinstance(t, ast.Name) and t.id == "MARCA_BUSQUEDAS" for t in n.targets)
+               and isinstance(n.value, ast.Constant)]
+    assert valores == [main.TALLER_MARCA_BUSQUEDAS]

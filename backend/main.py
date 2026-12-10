@@ -3534,6 +3534,7 @@ def _taller_documentos_recientes() -> list:
 # La línea con la que un resumen dice cómo lo buscaría Mikel («Se busca como: currículum,
 # hoja de vida, CV…»): el índice es por palabras, y sin ella «curriculum» no encontraba su
 # CV, que no la usa (2026-12-06). Los resúmenes de antes se completan sin releer el documento.
+# Es la misma que MARCA_BUSQUEDAS de taller/taller.py: lo comprueba test_taller_backend.py.
 TALLER_MARCA_BUSQUEDAS = "Se busca como:"
 
 
