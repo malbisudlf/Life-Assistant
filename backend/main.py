@@ -26071,8 +26071,8 @@ def _friccion_irreversible() -> Optional[tuple]:
     """(herramientas, dominios de la casa) que SÍ se confirman, del núcleo. None si no se
     puede leer: entonces no se juzga ningún botón, mejor que marcarlos todos."""
     try:
-        with open(anticipa.ruta_nucleo(), encoding="utf-8") as f:
-            irr = json.load(f).get("irreversible") or {}
+        # Por `cargar_nucleo`, el único sitio que abre el núcleo (lo exige test_anticipa).
+        irr = anticipa.cargar_nucleo().get("irreversible") or {}
         return frozenset(irr.get("herramientas") or []), tuple(irr.get("dominios_casa") or [])
     except Exception:   # noqa: BLE001 — sin núcleo, sin este detector
         return None
