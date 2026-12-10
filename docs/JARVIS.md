@@ -2146,6 +2146,26 @@ a su API.
     arrancar el backend, tampoco.
   - Sin confirmar, como la orden directa de la casa. Tras leer texto ajeno solo vale si el
     mensaje del señor lo pide (`_AJENO_SI_LO_PIDES`: «cuando veas…», «si pasa…»).
+- **Frigate apagado y el mando** (2026-12-10). Desde el 2026-12-08 Frigate **vive apagado**
+  en jacobo (gastaba ~55 % de CPU detectando sin parar) y un servicio pequeño,
+  `frigate-mando` (HomeLab, `jacobo/frigate/mando/`), lo enciende y lo apaga por Tailscale
+  con llave (`POST /encender`, `POST /apagar`, `GET /estado`). La parte del backend no
+  llegó a escribirse, así que con una regla `siempre` del salón viva el vigía se pasó 47 h
+  chocando con un puerto cerrado y apuntando **«el vigía no pudo mirar» 1.440 veces al
+  día**. Ahora:
+  - **Una caída se apunta una vez**, con su hora («caído desde las…»), y las miradas
+    siguientes se espacian: 50 s, 100, 200… hasta `FRIGATE_VIG_MAX_SEG` (30 min), sin
+    escribir nada. Al volver, una línea («vuelve a contestar tras N min») y otra vez cada
+    minuto. Si dejan de quedar reglas que mirar, la caída deja de contar sin decir que ha
+    vuelto (no ha contestado). El estado, en `_frigate_salud`.
+  - **Con `FRIGATE_MANDO_URL` y `FRIGATE_MANDO_TOKEN`**, si hay reglas de cámara en plazo
+    (o cámaras en `FRIGATE_AVISOS`) y Frigate no contesta, el vigía **pide encenderlo**
+    (como mucho una vez cada 10 min) y vuelve a mirar al minuto. Cuando ya no queda nada
+    que mirar, **lo apaga solo si lo encendió él** (`encendido_por_mi`, en memoria): un
+    Frigate que Mikel encendió a mano no se toca. Sin las dos variables, el vigía no toca
+    el contenedor y solo se calla.
+  - `camaras_detecciones` no enciende nada: con Frigate apagado no hay eventos que contar,
+    y dice que no contesta.
 - **Las cámaras** (2026-11-18): el jardín (Tapo C320WS) y el garaje (Tapo C410) llegan por
   el HLS que ya sirve Home Assistant (`ha_hls.py` le pide la URL por websocket con su
   token, porque su RTSP pide la cuenta de la cámara y la C410 ni lo tiene); la C200 del

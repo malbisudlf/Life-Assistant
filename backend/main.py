@@ -35873,6 +35873,14 @@ FRIGATE_AVISOS_SIEMPRE  = os.getenv("FRIGATE_AVISOS_SIEMPRE", "") == "1"
 FRIGATE_AVISO_PUNTOS    = float(os.getenv("FRIGATE_AVISO_PUNTOS", "0.72"))
 FRIGATE_AVISO_PAUSA_MIN = int(os.getenv("FRIGATE_AVISO_PAUSA_MIN", "10"))
 FRIGATE_VIG_CADA_SEG    = 50
+# Con Frigate caído, el vigía espera el doble tras cada fallo, hasta este tope (2026-12-10:
+# estuvo 47 h parado y el vigía lo apuntó 1.440 veces al día, una por minuto).
+FRIGATE_VIG_MAX_SEG     = int(os.getenv("FRIGATE_VIG_MAX_SEG", str(30 * 60)))
+# El mando de jacobo (HomeLab, `jacobo/frigate/mando/`): enciende y apaga el contenedor de
+# Frigate, que desde el 2026-12-08 vive apagado. Sin las dos, el vigía no lo toca.
+FRIGATE_MANDO_URL       = os.getenv("FRIGATE_MANDO_URL", "").rstrip("/")
+FRIGATE_MANDO_TOKEN     = os.getenv("FRIGATE_MANDO_TOKEN", "")
+FRIGATE_MANDO_PAUSA_SEG = 10 * 60
 FRIGATE_JWT_HORAS       = 12
 REGLA_CAMARAS           = "camaras"
 _FRIGATE_CAMARA_RE      = re.compile(r"^[a-z0-9_]{1,32}$")
@@ -35894,6 +35902,13 @@ _frigate_lock = threading.Lock()
 _frigate_vig_lock = threading.Lock()
 _frigate_vig_corriendo = False
 _frigate_vig_ultima = 0.0
+# La salud de Frigate vista por el vigía. `caido_desde`: cuándo empezó la caída (0 = no
+# está caído); `fallos`: cuántas miradas seguidas han fallado (de ahí la espera);
+# `proxima`: antes de esto el vigía no vuelve a mirar; `contacto`: la última vez que
+# Frigate contestó bien a cualquiera; `mando_ts`: el último pedido al mando; `encendido_por_mi`:
+# si lo encendió el vigía (solo entonces lo apaga él).
+_frigate_salud: dict = {"caido_desde": 0.0, "fallos": 0, "proxima": 0.0, "contacto": 0.0,
+                        "mando_ts": 0.0, "encendido_por_mi": False}
 _frigate_vistos: dict = {}           # id de evento → cuándo se vio (para no repetir)
 _frigate_ultimo_aviso: dict = {}     # (cámara, etiqueta) → epoch del último aviso
 
@@ -35934,6 +35949,7 @@ def _frigate_get(ruta: str, params: Optional[dict] = None):
             continue
         if r.status_code != 200:
             raise RuntimeError(f"Frigate contestó {r.status_code}")
+        _frigate_salud["contacto"] = time.time()
         return r.json()
     raise RuntimeError("Frigate no acepta el token")
 
@@ -36331,16 +36347,102 @@ def _frigate_reglas_pasada(reglas: list) -> int:
     return disparadas
 
 
+def _frigate_hora_corta(ts: float) -> str:
+    return datetime.fromtimestamp(ts, LOCAL_TZ).strftime("%d/%m %H:%M")
+
+
+def _frigate_mando(accion: str) -> Optional[dict]:
+    """POST al mando de jacobo (`encender` o `apagar`). None si no está o no contesta."""
+    if not (FRIGATE_MANDO_URL and FRIGATE_MANDO_TOKEN):
+        return None
+    _frigate_salud["mando_ts"] = time.time()
+    try:
+        r = http.post(f"{FRIGATE_MANDO_URL}/{accion}", timeout=30,
+                      headers={"Authorization": f"Bearer {FRIGATE_MANDO_TOKEN}"})
+        datos = r.json() if r.status_code == 200 else None
+    except Exception as e:   # noqa: BLE001
+        logger.warning("Frigate: el mando de jacobo no contesta (%s)", type(e).__name__)
+        return None
+    if not (isinstance(datos, dict) and datos.get("ok")):
+        logger.warning("Frigate: el mando no pudo %s (%s)", accion, r.status_code)
+        return None
+    return datos
+
+
+def _frigate_vig_fallo(motivo: str, necesita: bool) -> None:
+    """Frigate no contesta. La caída se apunta UNA vez, con su hora; las miradas siguientes
+    se espacian (el doble cada vez, hasta FRIGATE_VIG_MAX_SEG) y callan. Si hay reglas de
+    cámara esperando y el mando está configurado, se le pide que lo encienda: desde el
+    2026-12-08 Frigate vive apagado y lo enciende quien lo necesita."""
+    ahora = time.time()
+    s = _frigate_salud
+    s["fallos"] += 1
+    if not s["caido_desde"]:
+        s["caido_desde"] = ahora
+        logger.warning("Frigate: no contesta (%s), caído desde las %s; el vigía mirará cada "
+                       "vez más espaciado (hasta %d min) y no lo repetirá", motivo,
+                       _frigate_hora_corta(ahora), FRIGATE_VIG_MAX_SEG // 60)
+    espera = min(FRIGATE_VIG_CADA_SEG * 2 ** min(s["fallos"] - 1, 16), FRIGATE_VIG_MAX_SEG)
+    if necesita and ahora - s["mando_ts"] >= FRIGATE_MANDO_PAUSA_SEG:
+        hecho = _frigate_mando("encender")
+        if hecho is not None:
+            if hecho.get("cambio"):
+                s["encendido_por_mi"] = True
+                logger.info("Frigate: estaba apagado y hay reglas de cámara; el vigía lo ha "
+                            "encendido con el mando")
+            # Tarda unos 20 s en estar listo: se vuelve a mirar al minuto, no al rato.
+            espera = FRIGATE_VIG_CADA_SEG
+    s["proxima"] = ahora + espera
+
+
+def _frigate_vig_bien() -> None:
+    s = _frigate_salud
+    if s["caido_desde"]:
+        minutos = int((time.time() - s["caido_desde"]) // 60)
+        logger.info("Frigate: vuelve a contestar tras %d min caído (desde las %s); el vigía "
+                    "vuelve a mirar cada minuto", minutos, _frigate_hora_corta(s["caido_desde"]))
+    s.update(caido_desde=0.0, fallos=0, proxima=0.0)
+
+
+def _frigate_vig_sin_nada() -> None:
+    """No queda nada que mirar: la caída deja de contar, y si Frigate lo encendió el vigía,
+    lo apaga (el mando lo pensó así: encendido solo mientras haga falta)."""
+    s = _frigate_salud
+    if s["caido_desde"]:
+        logger.info("Frigate: ya no hay reglas de cámara que mirar; el vigía deja de "
+                    "contar la caída (desde las %s)", _frigate_hora_corta(s["caido_desde"]))
+    s.update(caido_desde=0.0, fallos=0, proxima=0.0)
+    if s["encendido_por_mi"] and time.time() - s["mando_ts"] >= FRIGATE_MANDO_PAUSA_SEG:
+        if _frigate_mando("apagar") is not None:
+            s["encendido_por_mi"] = False
+            logger.info("Frigate: sin reglas de cámara; el vigía lo ha apagado con el mando")
+
+
+def _frigate_reglas_vivas(reglas: list) -> bool:
+    """Si alguna regla de cámara sigue en plazo (las caducadas las apaga la pasada)."""
+    ahora = time.time()
+    return any(_FRIGATE_CAMARA_RE.match(str((r.get("parametros") or {}).get("camara") or ""))
+               and float((r.get("parametros") or {}).get("hasta") or 0) >= ahora
+               for r in reglas)
+
+
 def _frigate_vig_hilo() -> None:
     global _frigate_vig_corriendo
+    inicio = time.time()
+    necesita = False
     try:
         reglas = _frigate_reglas_activas()
+        necesita = _frigate_reglas_vivas(reglas) or bool(_frigate_vig_camaras())
         if reglas:
             _frigate_reglas_pasada(reglas)
         if _frigate_vig_camaras():
             _frigate_vig_pasada()
+        if _frigate_salud["contacto"] >= inicio:
+            _frigate_vig_bien()
+        elif not necesita:
+            _frigate_vig_sin_nada()
     except Exception as e:   # noqa: BLE001 — el vigía no puede tumbar nada
-        logger.warning("Frigate: el vigía no pudo mirar (%s)", type(e).__name__)
+        _frigate_vig_fallo(type(e).__name__, necesita)
     finally:
         with _frigate_vig_lock:
             _frigate_vig_corriendo = False
@@ -36354,7 +36456,8 @@ def _frigate_vig_lanzar() -> None:
     if not _frigate_configurado():
         return
     with _frigate_vig_lock:
-        if _frigate_vig_corriendo or time.time() - _frigate_vig_ultima < FRIGATE_VIG_CADA_SEG:
+        if (_frigate_vig_corriendo or time.time() - _frigate_vig_ultima < FRIGATE_VIG_CADA_SEG
+                or time.time() < _frigate_salud["proxima"]):
             return
         _frigate_vig_corriendo, _frigate_vig_ultima = True, time.time()
     try:
