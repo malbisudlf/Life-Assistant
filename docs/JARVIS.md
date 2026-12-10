@@ -66,7 +66,9 @@ el resto de patrones del backend en `docs/BACKEND_PATRONES.md`.
   `/jarvis/ejecutar` las admite. Lo que no se relaja: **tras leer texto ajeno, lo directo no
   sale solo** (`_ajeno_bloquea`); las que se volvieron directas tienen su patrón en
   `_AJENO_SI_LO_PIDES` («apúntame la cita», «pídeme esa peli»), y si no lo pidió él en su
-  mensaje se le pregunta y vale su siguiente mensaje. Por teléfono, el aviso de
+  mensaje se le pregunta y vale su siguiente mensaje. Cada patrón es **verbo y cosa**, no
+  el verbo suelto: «quita el volumen» no pide borrar un evento, ni «pon la alarma» una
+  película (#339, 2026-12-10). Por teléfono, el aviso de
   `linea_para_la_llamada` solo va en las que aún pueden quedarse propuestas.
 
   **Lo que deja trabajo para el PC despierta al agente, y siempre DESPUÉS del job**

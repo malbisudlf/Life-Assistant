@@ -52,10 +52,12 @@ MAX_ELEMENTOS = 120
 # Lo que nunca se pulsa en nombre de Mikel. Por palabras enteras y sin tildes, en español e
 # inglés, que es como vienen las aplicaciones. «Aceptar» no está: cierra mil diálogos
 # inofensivos al día, y lo que importa es la orden que lo precede, que sí está aquí.
+# «Confirmar» y «Submit» sí, aunque vayan solos: son con lo que una web cierra un pago o
+# una suscripción, y «pedido» suelto cubre «Finalizar pedido» y sus primos (#352).
 _IRREVERSIBLE = re.compile(
-    r"\b(enviar|envia|envio|send|reenviar|forward|responder a todos|reply all|"
-    r"comprar|compra|buy|purchase|pagar|pago|pay|checkout|tramitar pedido|realizar pedido|"
-    r"confirmar pedido|confirmar compra|confirmar pago|place order|order now|"
+    r"\b(enviar|envia|envio|send|submit|reenviar|forward|responder a todos|reply all|"
+    r"comprar|compra|buy|purchase|pagar|pago|pay|checkout|pedido|place order|order now|"
+    r"confirmar|confirma|confirm|"
     r"eliminar|elimina|borrar|borra|delete|remove|quitar cuenta|suprimir|vaciar|empty|"
     r"publicar|publica|publish|post|tweet|twittear|compartir publicamente|"
     r"desinstalar|uninstall|formatear|format|restablecer|reset|"

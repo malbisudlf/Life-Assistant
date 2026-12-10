@@ -1647,7 +1647,13 @@ def _graph_fallo(r, contexto: str) -> dict | None:
             logger.error("Graph %s: respuesta no-JSON (%s)", contexto, r.status_code)
             return {"error": "Respuesta inesperada de Outlook"}
         return None
-    logger.error("Graph %s %s: %s", contexto, r.status_code, (r.text or "")[:500])
+    if r.status_code == 429 or r.status_code >= 500:
+        # Caída o límite de Microsoft, no código nuestro: el formato «Graph respondió NNN»
+        # es el que `_ERROR_DE_RED` reconoce, para que el vigilante no abra un issue (el
+        # antiguo «Graph X 504: » acababa en la firma como `# :` y parecía un fallo propio).
+        logger.error("Graph respondió %s en %s: %s", r.status_code, contexto, (r.text or "")[:500])
+    else:
+        logger.error("Graph %s %s: %s", contexto, r.status_code, (r.text or "")[:500])
     # `reconectar` es lo que el dashboard mira para ofrecer «Conectar Outlook»: solo
     # la sesión se arregla reconectando. Un 5xx o un 429 se pasan solos, y tratarlos
     # igual mandaba a rehacer el consentimiento de Microsoft por una caída de Graph.
@@ -3547,6 +3553,7 @@ def _taller_documentos_recientes() -> list:
 # La línea con la que un resumen dice cómo lo buscaría Mikel («Se busca como: currículum,
 # hoja de vida, CV…»): el índice es por palabras, y sin ella «curriculum» no encontraba su
 # CV, que no la usa (2026-12-06). Los resúmenes de antes se completan sin releer el documento.
+# Es la misma que MARCA_BUSQUEDAS de taller/taller.py: lo comprueba test_taller_backend.py.
 TALLER_MARCA_BUSQUEDAS = "Se busca como:"
 
 
@@ -19603,6 +19610,7 @@ _ERROR_DE_RED = re.compile(
     r"|sslerror|ssleoferror|handshake"
     # Y el tercero que contesta, pero mal
     r"|bad gateway|gateway time-?out|service unavailable"
+    r"|graph respondi[oó] (?:429|5\d\d)\b"
     r"|devolvi[oó] 50[234]|\u2192 50[234]|\(50[234]\)"
     r"|(?:status|code|c[oó]digo|http)\W{0,3}50[234]\b",
     re.I)
@@ -25007,6 +25015,14 @@ def _recado_tras_llamada(mision: dict, texto: str) -> None:
     if not filas:
         return
     fila = filas[0]
+    if fila.get("estado") in ("abandonado", "hecho"):
+        # Lo cerraron mientras sonaba (`recado_dejar` con la llamada en marcha): se le cuenta
+        # cómo acabó, pero ni se juzga ni se reprograma. Antes, una llamada sin éxito lo
+        # volvía a poner «activo» segundos después del «déjalo» (#345).
+        logger.info("Recados: %s ya estaba %s al colgar %s", fila["id"], fila["estado"],
+                    mision["tid"])
+        _notificar(f"🗂 {fila['asunto']}", f"{texto} El recado ya estaba cerrado: no vuelvo a llamar.")
+        return
     entrada = {"cuando": datetime.now(timezone.utc).isoformat(), "que": texto[:300]}
     hablo = mision["estado"] == "hecha" and mision["fin"] != "buzón de voz" \
         and any(t["quien"] == "otro" for t in mision.get("turnos") or [])
@@ -27110,7 +27126,7 @@ def _agenda_rara_si_toca() -> dict:
         logger.info("Agenda rara: llamada con %d citas hasta el %s", len(sel), hasta)
         return {"agenda_rara": len(sel)}
     try:
-        http.delete(f"{AVISOS_LLAMADAS_URL}?aviso_id=eq.{rid}", headers=supabase_headers())
+        http.delete(f"{AVISOS_LLAMADAS_URL}?aviso_id=eq.{quote(rid, safe='')}", headers=supabase_headers())
     except Exception as e:
         logger.warning("Agenda rara: no se pudo devolver la reserva (%s)", e)
     return {}
@@ -28479,7 +28495,8 @@ def _args_de(herramienta: str, args: dict) -> dict:
     for k, v in (args or {}).items():
         if k not in declarados or v in (None, ""):
             continue
-        if declarados[k].get("type") == "array" and                 (declarados[k].get("items") or {}).get("type") == "string":
+        if (declarados[k].get("type") == "array"
+                and (declarados[k].get("items") or {}).get("type") == "string"):
             # Una lista de ids (`idea_ids`): cada uno como texto corto, con su tope.
             tope = int(declarados[k].get("maxItems") or 20)
             limpios[k] = [str(x)[:64] for x in v[:tope + 1]] if isinstance(v, list) else []
@@ -34402,9 +34419,17 @@ def _j_borrar_idea(idea_id: str = "", idea_ids: Optional[list] = None) -> dict:
         return {"ok": False, "motivo": f"Como mucho {BORRAR_IDEAS_MAX} de una vez."}
     if not all(re.match(_UUID_PATTERN, i) for i in ids):
         return {"ok": False, "motivo": "Ese id no tiene forma de UUID; sácalo de `ideas`"}
-    for i in ids:
-        delete_idea(idea_id=i, credentials=None)
-    return {"ok": True, "id": ids[0]} if len(ids) == 1 else {"ok": True, "borradas": ids}
+    if len(ids) == 1:
+        delete_idea(idea_id=ids[0], credentials=None)
+        return {"ok": True, "id": ids[0]}
+    # Varias, en UNA petición: PostgREST la hace en una sola sentencia, así que o se borran
+    # todas o ninguna. Con un DELETE por nota, un fallo en la segunda dejaba la primera
+    # borrada y la herramienta contestaba «no se pudo» sin decir cuál se perdió (#347).
+    r = http.delete(f"{SUPABASE_URL}/rest/v1/ideas?id=in.({','.join(ids)})",
+                    headers=supabase_headers())
+    if r.status_code >= 300:
+        raise _supabase_error(r)
+    return {"ok": True, "borradas": ids}
 
 
 # ── Jarvis: acceso a internet ────────────────────────────────────────────────
@@ -37975,10 +38000,11 @@ def _peli_esperando_4k(m: dict, perfil_4k: Optional[int]) -> bool:
                 and m.get("hasFile") and 0 < _peli_resolucion_px(m) < 2160)
 
 
-def _radarr_raiz() -> str:
-    raices = [r for r in _arr_lista(_arr("radarr", "GET", "/rootfolder")) if r.get("path")]
+def _arr_raiz(servicio: str) -> str:
+    """La carpeta de destino de Radarr o Sonarr: la primera que tenga ruta."""
+    raices = [r for r in _arr_lista(_arr(servicio, "GET", "/rootfolder")) if r.get("path")]
     if not raices:
-        raise ArrNoContesta("Radarr no tiene carpeta de películas.")
+        raise ArrNoContesta(f"{servicio.capitalize()} no tiene carpeta de destino.")
     return str(raices[0]["path"])
 
 
@@ -38087,7 +38113,7 @@ def _j_pelis_pedir(tmdb_id, titulo: str, en_4k=False) -> dict:
             return {"ok": True, "buscando": _peli_nombre(m) + (" en 4K" if en_4k else ""),
                     "nota": "Ya estaba en Radarr: la está buscando otra vez."}
         nueva = {k: v for k, v in m.items() if k != "id"}
-        nueva.update(qualityProfileId=_radarr_perfil_id(en_4k), rootFolderPath=_radarr_raiz(),
+        nueva.update(qualityProfileId=_radarr_perfil_id(en_4k), rootFolderPath=_arr_raiz("radarr"),
                      monitored=True, minimumAvailability="released",
                      addOptions={"searchForMovie": True})
         _arr("radarr", "POST", "/movie", cuerpo=nueva)
@@ -38528,13 +38554,6 @@ def _j_series_pedir(tvdb_id, titulo: str, temporada=None, en_4k=False) -> dict:
                     + ("" if t is not None else " Las temporadas nuevas también se bajarán.")
                     + (" Solo vale 4K: si no hay, se queda esperando a que salga."
                        if en_4k else "")}
-
-
-def _arr_raiz(servicio: str) -> str:
-    raices = [r for r in _arr_lista(_arr(servicio, "GET", "/rootfolder")) if r.get("path")]
-    if not raices:
-        raise ArrNoContesta(f"{servicio.capitalize()} no tiene carpeta de destino.")
-    return str(raices[0]["path"])
 
 
 def _j_series_versiones(tvdb_id, titulo: str, temporada=None) -> dict:
@@ -45562,6 +45581,17 @@ _AJENO_PIDE_CITA = re.compile(
     r"\b(crea|creame|pon|ponme|mete|meteme|apunta|apuntame|anota|anotame|agenda|agendame|"
     r"reserva|reservame|bloquea|bloqueame)\b[^.?!]{0,60}\b(citas?|eventos?|reunion(es)?|"
     r"quedadas?|calendario|agenda|bloques?|huecos?|ratos?)\b")
+_AJENO_EVENTO = (r"\b(citas?|eventos?|reunion(es)?|quedadas?|calendario|agenda|clases?|"
+                 r"entrenos?|entrenamientos?|partidos?|cenas?|comidas?|examen(es)?|tutorias?|"
+                 r"planes|plan|dentista|medico)\b")
+_AJENO_VIDEO = (r"\b(pelis?|peliculas?|series?|temporadas?|capitulos?|episodios?|jellyfin|"
+                r"documental(es)?)\b")
+# «Descárgame Dune» no nombra nada más que el título, así que «descarga» vale solo; «baja»
+# y «pide» no («baja la persiana», «pide una pizza»): esos, con la palabra.
+_AJENO_PIDE_DESCARGA = re.compile(
+    r"\b(descarga|descargala|descargalo|descargame|descargamela|descargamelo)\b|"
+    r"\b(pide|pideme|pidela|pidemela|baja|bajala|bajame|bajamela)\b[^.?!]{0,40}"
+    + _AJENO_VIDEO)
 _AJENO_SI_LO_PIDES = {
     "recordarme":             _AJENO_PIDE_AVISO,
     "recordarme_en_un_lugar": _AJENO_PIDE_AVISO,
@@ -45575,18 +45605,20 @@ _AJENO_SI_LO_PIDES = {
     "reservar_bloques":       _AJENO_PIDE_CITA,
     "crear_tarea":            re.compile(r"\b(apunta|apuntame|anota|anotame|crea|creame|pon|ponme|"
                                          r"mete|meteme)\b[^.?!]{0,40}\b(tareas?|to ?do|pendientes?)\b"),
+    # Verbo Y de qué habla (#339): con el verbo suelto, «quita el volumen» o «cambia la
+    # temperatura» dejaban borrar o mover una reunión que pidiera un WhatsApp leído en el
+    # mismo turno. Sin la palabra, se le pregunta, y su siguiente mensaje ya no es ajeno.
     "editar_evento":          re.compile(r"\b(mueve|muevela|muevelo|muevemela|muevemelo|cambia|"
                                          r"cambiala|cambialo|pasa|pasala|pasalo|retrasa|retrasala|"
-                                         r"adelanta|adelantala)\b"),
-    "borrar_evento":          re.compile(r"\b(borra|borrala|borralo|quita|quitala|quitalo|anula|"
-                                         r"anulala|cancela|cancelala)\b"),
-    "pelis_pedir":            re.compile(r"\b(pide|pideme|pidela|pidemela|descarga|descargala|"
-                                         r"descargame|descargamela|baja|bajala|bajame|"
-                                         r"bajamela)\b"),
-    "series_pedir":           re.compile(r"\b(pide|pideme|pidela|pidemela|descarga|descargala|"
-                                         r"descargame|descargamela|baja|bajala|bajame|"
-                                         r"bajamela)\b"),
-    "jellyfin_reproducir":    re.compile(r"\b(pon|ponme|ponla|ponlo|reproduce|echa|echame)\b"),
+                                         r"adelanta|adelantala)\b[^.?!]{0,60}" + _AJENO_EVENTO),
+    "borrar_evento":          re.compile(r"\b(borra|borrame|borrala|borralo|quita|quitame|"
+                                         r"quitala|quitalo|anula|anulame|anulala|cancela|"
+                                         r"cancelame|cancelala)\b[^.?!]{0,60}" + _AJENO_EVENTO),
+    "pelis_pedir":            _AJENO_PIDE_DESCARGA,
+    "series_pedir":           _AJENO_PIDE_DESCARGA,
+    "jellyfin_reproducir":    re.compile(r"\b(reproduce|reproducela|reproducelo)\b|"
+                                         r"\b(pon|ponme|ponla|ponlo|echa|echame)\b[^.?!]{0,40}"
+                                         + _AJENO_VIDEO),
     "cine_empezar":           re.compile(r"\b(pon|ponme|ponla|ponlo|reproduce|echa|echame|"
                                          r"empieza|empiezala|dale|esa|ese)\b"),
     "camaras_vigilar":        re.compile(r"\b(vigila|vigilame|vigilala|vigilalo|vigilar|"
@@ -46250,13 +46282,45 @@ def _mcp_telefono_confirmar(nombre: str, argumentos: dict) -> dict:
 @app.post("/mcp/telefono")
 async def mcp_telefono(request: Request):
     """Servidor MCP para la sesión de Claude Code del teléfono. Ver `_mcp_servidor`."""
+    sesion = request.headers.get("mcp-session-id", "")
+
+    def _al_resultado(nombre: str, resultado) -> None:
+        if nombre in _HERRAMIENTAS_AJENAS or _ajeno_en_resultado(resultado):
+            _mcp_telefono_marcar_ajeno(sesion)
+
     return await _mcp_servidor(
         request, token=JARVIS_MCP_TELEFONO_TOKEN,
         nombre_servidor="life-assistant-jarvis-telefono",
         herramientas=lambda: _MCP_SERVIDOR_HERRAMIENTAS,
         catalogo=_mcp_servidor_tools_list,
         al_confirmar=_mcp_telefono_confirmar, boca="telefono",
-        sanear=_mcp_telefono_sanear)
+        sanear=_mcp_telefono_sanear, al_resultado=_al_resultado,
+        hay_ajeno=lambda: _mcp_telefono_hay_ajeno(sesion))
+
+
+# Las sesiones MCP del teléfono que ya han leído texto de otros (`recados`,
+# `llamadas_a_otros`…). El teléfono no tiene turnos como el chat: una sesión es una
+# llamada (un proceso de Claude por llamada, parche 19), así que lo leído cuenta para el
+# resto de la llamada. Solo sirve para que la anticipación no aprenda de lo que pidió un
+# tercero (`tras_ajeno` en `_jarvis_despachar`; revisión del 2026-11-16, #346).
+MCP_TELEFONO_AJENO_TTL_S = 3 * 3600
+_mcp_telefono_ajeno: dict = {}
+_mcp_telefono_ajeno_lock = threading.Lock()
+
+
+def _mcp_telefono_marcar_ajeno(sesion: str) -> None:
+    ahora = time.time()
+    with _mcp_telefono_ajeno_lock:
+        for vieja in [k for k, t in _mcp_telefono_ajeno.items()
+                      if ahora - t > MCP_TELEFONO_AJENO_TTL_S]:
+            _mcp_telefono_ajeno.pop(vieja, None)
+        _mcp_telefono_ajeno[sesion] = ahora
+
+
+def _mcp_telefono_hay_ajeno(sesion: str) -> bool:
+    with _mcp_telefono_ajeno_lock:
+        t = _mcp_telefono_ajeno.get(sesion)
+    return t is not None and time.time() - t <= MCP_TELEFONO_AJENO_TTL_S
 
 
 # ── El chat con Claude Code ───────────────────────────────────────────────────
