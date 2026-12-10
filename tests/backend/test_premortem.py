@@ -321,6 +321,17 @@ def test_dia_sin_hueco_para_comer_lo_reserva_cerca():
     assert acc["argumentos"]["bloques"][0]["titulo"] == "Comer"
 
 
+def test_el_trayecto_no_es_hueco_para_comer():
+    """El rato de ir de un sitio a otro no se ofrece para comer."""
+    r = premortem.analizar(dia([
+        ev("g", "Gestoría", "11:10", "11:40", "Centro"),
+        ev("l", "Laboratorio", "12:00", "16:30", "Uni", fuente="clases"),
+    ], trayectos={("g", "l"): 15}))
+    acc = uno(r, "comida")["accion"]
+    assert acc["herramienta"] == "recordarme"
+    assert acc["argumentos"]["hora"] == "11:00"
+
+
 def test_con_hueco_para_comer_nada():
     r = premortem.analizar(dia([
         ev("a", "Clase", "12:00", "14:00", "Uni", fuente="clases"),

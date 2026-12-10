@@ -159,14 +159,14 @@ def _impacto_de(ev: dict) -> tuple[int, str]:
     if tipo == "entrega":
         return 3, "una entrega fuera de plazo no tiene arreglo"
     if tipo == "trabajo":
-        return 3, "es una sesión que das tú: hay alguien esperándote"
+        return 3, "es una sesión que da él: hay alguien esperándole"
     if ev.get("con_gente"):
         return 3, "hay más gente convocada"
     if tipo == "clase":
         return 2, "es una clase: llegar tarde se nota, pero se recupera"
     if tipo == "entreno":
-        return 2, "es tu entreno"
-    return 2, "es un compromiso tuyo"
+        return 2, "es su entreno"
+    return 2, "es un compromiso suyo"
 
 
 def _movible(ev: dict) -> bool:
@@ -187,10 +187,27 @@ def _recordar(dia: date, cuando: datetime, texto: str, frase: str) -> dict:
                                   "hora": _hm(cuando)}, frase)
 
 
+def _ocupados(d: dict, ignorar=None) -> list:
+    """Lo que ocupa el día: cada evento MÁS el trayecto medido para llegar a él.
+
+    Sin esto, el rato de ir de la gestoría al laboratorio salía como «libre para comer».
+    """
+    salida, previo = [], None
+    for e in d["eventos"]:
+        if e is ignorar:
+            continue
+        ida = 0
+        if previo is not None and e["lugar"] and previo["lugar"] != e["lugar"]:
+            ida = d["trayectos"].get((previo["id"], e["id"]), 0)
+        salida.append((e["ini"] - timedelta(minutes=ida), e["fin"]))
+        previo = e
+    return salida
+
+
 def _hueco_para(d: dict, minutos: int, desde: datetime, hasta: datetime,
                 ignorar=None) -> tuple | None:
     """El primer hueco de `minutos` entre `desde` y `hasta`, sin pisar nada del día."""
-    ocupados = [(e["ini"], e["fin"]) for e in d["eventos"] if e is not ignorar]
+    ocupados = _ocupados(d, ignorar)
     for a, b in huecos(ocupados, desde, hasta, minutos):
         return a, a + timedelta(minutes=minutos)
     return None
@@ -354,9 +371,9 @@ def regla_recuperacion(d: dict) -> list:
             continue
         motivos = []
         if poco:
-            motivos.append(f"has dormido {sueno:.1f} h (por debajo de {d['config']['sueno_min_h']:g})")
+            motivos.append(f"ha dormido {sueno:.1f} h (por debajo de {d['config']['sueno_min_h']:g})")
         if malas:
-            motivos.append(", ".join(malas) + " respecto a tu mes")
+            motivos.append(", ".join(malas) + " respecto a su mes")
         prob = 3 if (poco and len(malas) >= 2) else 2
         razon_p = " y ".join(motivos)
         accion = None
@@ -371,7 +388,7 @@ def regla_recuperacion(d: dict) -> list:
         if not accion:
             aviso = max(d["ahora"], ev["ini"] - timedelta(hours=1))
             accion = _recordar(d["fecha"], aviso,
-                               f"«{ev['titulo']}» en versión suave: hoy no has recuperado",
+                               f"«{ev['titulo']}» en versión suave: hoy no ha recuperado",
                                f"¿Le recuerdo a las {_hm(aviso)} que hoy toca versión suave?")
         salida.append({
             "tipo": "recuperacion", "titulo": f"«{ev['titulo']}» sin haber recuperado",
@@ -385,8 +402,7 @@ def regla_recuperacion(d: dict) -> list:
 def _libre_hasta(d: dict, limite: datetime, minimo: int, ignorar=None) -> list:
     tz = limite.tzinfo
     inicio = max(d["ahora"], _a_las(d["fecha"], d["config"]["dia_desde"], tz))
-    ocupados = [(e["ini"], e["fin"]) for e in d["eventos"] if e is not ignorar]
-    return huecos(ocupados, inicio, limite, minimo)
+    return huecos(_ocupados(d, ignorar), inicio, limite, minimo)
 
 
 def regla_entrega(d: dict) -> list:
@@ -531,7 +547,7 @@ def regla_comida(d: dict) -> list:
     dentro = [e for e in d["eventos"] if e["ini"] < hasta and desde < e["fin"]]
     if not dentro:
         return []
-    ocupados = [(e["ini"], e["fin"]) for e in d["eventos"]]
+    ocupados = _ocupados(d)
     if huecos(ocupados, desde, hasta, cfg["comida_min"]):
         return []
     # Más amplio para encontrar sitio: hora y media antes (comer pronto, a las 11:30, es
