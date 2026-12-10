@@ -46138,13 +46138,45 @@ def _mcp_telefono_confirmar(nombre: str, argumentos: dict) -> dict:
 @app.post("/mcp/telefono")
 async def mcp_telefono(request: Request):
     """Servidor MCP para la sesión de Claude Code del teléfono. Ver `_mcp_servidor`."""
+    sesion = request.headers.get("mcp-session-id", "")
+
+    def _al_resultado(nombre: str, resultado) -> None:
+        if nombre in _HERRAMIENTAS_AJENAS or _ajeno_en_resultado(resultado):
+            _mcp_telefono_marcar_ajeno(sesion)
+
     return await _mcp_servidor(
         request, token=JARVIS_MCP_TELEFONO_TOKEN,
         nombre_servidor="life-assistant-jarvis-telefono",
         herramientas=lambda: _MCP_SERVIDOR_HERRAMIENTAS,
         catalogo=_mcp_servidor_tools_list,
         al_confirmar=_mcp_telefono_confirmar, boca="telefono",
-        sanear=_mcp_telefono_sanear)
+        sanear=_mcp_telefono_sanear, al_resultado=_al_resultado,
+        hay_ajeno=lambda: _mcp_telefono_hay_ajeno(sesion))
+
+
+# Las sesiones MCP del teléfono que ya han leído texto de otros (`recados`,
+# `llamadas_a_otros`…). El teléfono no tiene turnos como el chat: una sesión es una
+# llamada (un proceso de Claude por llamada, parche 19), así que lo leído cuenta para el
+# resto de la llamada. Solo sirve para que la anticipación no aprenda de lo que pidió un
+# tercero (`tras_ajeno` en `_jarvis_despachar`; revisión del 2026-11-16, #346).
+MCP_TELEFONO_AJENO_TTL_S = 3 * 3600
+_mcp_telefono_ajeno: dict = {}
+_mcp_telefono_ajeno_lock = threading.Lock()
+
+
+def _mcp_telefono_marcar_ajeno(sesion: str) -> None:
+    ahora = time.time()
+    with _mcp_telefono_ajeno_lock:
+        for vieja in [k for k, t in _mcp_telefono_ajeno.items()
+                      if ahora - t > MCP_TELEFONO_AJENO_TTL_S]:
+            _mcp_telefono_ajeno.pop(vieja, None)
+        _mcp_telefono_ajeno[sesion] = ahora
+
+
+def _mcp_telefono_hay_ajeno(sesion: str) -> bool:
+    with _mcp_telefono_ajeno_lock:
+        t = _mcp_telefono_ajeno.get(sesion)
+    return t is not None and time.time() - t <= MCP_TELEFONO_AJENO_TTL_S
 
 
 # ── El chat con Claude Code ───────────────────────────────────────────────────
