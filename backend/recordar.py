@@ -167,7 +167,6 @@ def es_cada_vez(veces) -> bool:
 # ── Qué se dice ────────────────────────────────────────────────────────────────
 
 _SUCESOS = {
-    "llamada":   "Va a hablar con {p} por teléfono",
     "a_tres":    "Le paso con {p}",
     "whatsapp":  "{p} le ha escrito por WhatsApp",
     "escribe":   "Está escribiendo a {p} por WhatsApp",
@@ -179,6 +178,8 @@ def texto_aviso(rec: dict, suceso: str = "") -> str:
     """El aviso que le llega a Mikel. Lo de dentro de las comillas es lo que pidió él."""
     texto = " ".join(str(rec.get("texto") or "").split())
     if rec.get("persona"):
+        if suceso == "llamada":
+            return f"Llamo a {rec.get('persona')} y se lo digo de su parte: {texto}"
         cabeza = _SUCESOS.get(suceso, "Con {p}").format(p=rec.get("persona"))
         return f"{cabeza}. Me pidió que se lo recordara: {texto}"
     return texto

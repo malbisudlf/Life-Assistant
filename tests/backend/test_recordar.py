@@ -116,3 +116,182 @@ class TestQueSeDice:
         rec = _rec(cada_vez=True, caduca="2026-12-17T10:00:00+00:00")
         assert recordar.describir(rec) == "al hablar con Erik Pérez (cada vez, hasta el 17/12)"
         assert recordar.describir({"lugar": "gimnasio", "momento": "salir"}) == "al salir de gimnasio"
+
+
+# ── El enganche en main.py (con Supabase y el puente simulados) ──────────────────
+
+import pytest  # noqa: E402
+
+import main  # noqa: E402
+from conftest import FakeResponse  # noqa: E402
+
+RID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+
+
+@pytest.fixture
+def encendido(monkeypatch):
+    monkeypatch.setattr(main, "RECORDAR_CUANDO", True)
+    main._recordar_cache.update(ts=0.0, filas=[])
+    main._recordar_wa.update(arranque=None, visto=0.0, corriendo=False, ultima=0.0)
+    monkeypatch.setattr(main, "_recordatorio_marcar", lambda cuando: None)
+    yield
+    main._recordar_cache.update(ts=0.0, filas=[])
+
+
+def _fila(**extra):
+    hace = datetime.now(timezone.utc) - timedelta(hours=1)
+    return {**_rec(id=RID, creado=hace.isoformat()), **extra}
+
+
+class TestApuntar:
+    def test_apagado_no_se_ofrece_ni_se_apunta(self, mock_requests, monkeypatch):
+        monkeypatch.setattr(main, "RECORDAR_CUANDO", False)
+        assert main._j_recordarme_con_alguien("Erik", "x")["ok"] is False
+        assert not mock_requests.called("POST", "recordatorios_lugar")
+
+    def test_con_dos_erik_pregunta(self, mock_requests, encendido, monkeypatch):
+        monkeypatch.setattr(main, "_buscar_contacto", lambda n: [ERIK_P, ERIK_G])
+        r = main._j_recordarme_con_alguien("Erik", "devolverle el libro")
+        assert r["ok"] is False and r["candidatos"] == ["Erik Pérez", "Erik Gómez"]
+        assert not mock_requests.called("POST", "recordatorios_lugar")
+
+    def test_se_apunta_con_su_telefono(self, mock_requests, encendido, monkeypatch):
+        monkeypatch.setattr(main, "_buscar_contacto", lambda n: [ERIK_P])
+        mock_requests.add("POST", "recordatorios_lugar", FakeResponse([{"id": RID}], 201))
+        r = main._j_recordarme_con_alguien("Erik", "devolverle el libro", "cada_vez", 7)
+        assert r["ok"] is True and r["persona"] == "Erik Pérez"
+        fila = mock_requests.called("POST", "recordatorios_lugar")[0][2]["json"]
+        assert fila["persona_tel"] == "+34600111222" and fila["momento"] == "hablar"
+        assert fila["cada_vez"] is True and fila["caduca"] and fila["lugar"] is None
+
+    def test_sin_migracion_lo_dice(self, mock_requests, encendido, monkeypatch):
+        monkeypatch.setattr(main, "_buscar_contacto", lambda n: [ERIK_P])
+        mock_requests.add("POST", "recordatorios_lugar", FakeResponse({}, 400))
+        r = main._j_recordarme_con_alguien("Erik", "x")
+        assert r["ok"] is False and "20261210_recordar_cuando" in r["motivo"]
+
+    def test_lugar_apagado_sigue_como_siempre(self, mock_requests):
+        mock_requests.add("POST", "recordatorios_lugar", FakeResponse([{"id": "r1"}], 201))
+        r = main._j_recordarme_lugar("x", "uni", "llegar", "cada_vez", 7)
+        cuerpo = mock_requests.called("POST", "recordatorios_lugar")[0][2]["json"]
+        assert cuerpo == {"texto": "x", "lugar": "uni", "momento": "llegar"}
+        assert "RECORDAR_CUANDO" in r["nota"]
+
+    def test_lugar_encendido_lleva_cada_vez(self, mock_requests, encendido):
+        mock_requests.add("POST", "recordatorios_lugar", FakeResponse([{"id": "r1"}], 201))
+        main._j_recordarme_lugar("pesarme", "gimnasio", "llegar", "cada_vez")
+        cuerpo = mock_requests.called("POST", "recordatorios_lugar")[0][2]["json"]
+        assert cuerpo["cada_vez"] is True and "caduca" not in cuerpo
+
+    def test_la_herramienta_solo_existe_encendida(self, monkeypatch):
+        monkeypatch.setattr(main, "RECORDAR_CUANDO", False)
+        assert "recordarme_con_alguien" not in _nombres_disponibles()
+        monkeypatch.setattr(main, "RECORDAR_CUANDO", True)
+        assert "recordarme_con_alguien" in _nombres_disponibles()
+
+
+def _nombres_disponibles():
+    return {h["function"]["name"] for h in main._jarvis_esquema()}
+
+
+class TestDisparar:
+    def test_una_vez_al_llegar_reserva_y_avisa(self, mock_requests, encendido):
+        fila = {"id": RID, "texto": "sacar apuntes", "lugar": "uni", "momento": "llegar",
+                "creado": (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()}
+        mock_requests.add("GET", "recordatorios_lugar", FakeResponse([fila]))
+        mock_requests.add("PATCH", "recordatorios_lugar", FakeResponse([{"id": RID}]))
+        mock_requests.add("POST", "jarvis_recordatorios", FakeResponse([], 201))
+        assert main._disparar_recordatorios_lugar("uni", "llegar", datetime.now(timezone.utc)) == 1
+        patch = mock_requests.called("PATCH", "recordatorios_lugar")[0]
+        assert "disparado_at=is.null" in patch[1] and patch[2]["json"]["disparado_at"]
+        assert mock_requests.called("POST", "jarvis_recordatorios")[0][2]["json"]["texto"] == "sacar apuntes"
+
+    def test_al_salir_no_salta_el_de_llegar(self, mock_requests, encendido):
+        fila = {"id": RID, "texto": "x", "lugar": "uni", "momento": "llegar",
+                "creado": (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()}
+        mock_requests.add("GET", "recordatorios_lugar", FakeResponse([fila]))
+        assert main._disparar_recordatorios_lugar("uni", "salir", datetime.now(timezone.utc)) == 0
+
+    def test_caducado_se_cierra_sin_avisar(self, mock_requests, encendido):
+        fila = _fila(caduca=(datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat())
+        mock_requests.add("GET", "recordatorios_lugar", FakeResponse([fila]))
+        assert main._recordar_por_persona("+34600111222", suceso="whatsapp") == []
+        assert mock_requests.called("PATCH", "recordatorios_lugar")
+        assert not mock_requests.called("POST", "jarvis_recordatorios")
+
+    def test_cada_vez_no_cierra_la_fila(self, mock_requests, encendido):
+        mock_requests.add("GET", "recordatorios_lugar", FakeResponse([_fila(cada_vez=True)]))
+        mock_requests.add("PATCH", "recordatorios_lugar", FakeResponse([{"id": RID}]))
+        mock_requests.add("POST", "jarvis_recordatorios", FakeResponse([], 201))
+        assert main._recordar_por_persona("34600111222@s.whatsapp.net", suceso="whatsapp")
+        patch = mock_requests.called("PATCH", "recordatorios_lugar")[0]
+        assert "ultimo_disparo=is.null" in patch[1]
+        assert "disparado_at" not in patch[2]["json"] and patch[2]["json"]["ultimo_disparo"]
+
+    def test_otra_persona_no(self, mock_requests, encendido):
+        mock_requests.add("GET", "recordatorios_lugar", FakeResponse([_fila()]))
+        assert main._recordar_por_persona("+34600333444", "Erik Gómez", "whatsapp") == []
+        assert not mock_requests.called("PATCH", "recordatorios_lugar")
+
+    def test_si_falla_el_alta_se_libera(self, mock_requests, encendido):
+        mock_requests.add("GET", "recordatorios_lugar", FakeResponse([_fila()]))
+        mock_requests.add("PATCH", "recordatorios_lugar", FakeResponse([{"id": RID}]))
+        mock_requests.add("POST", "jarvis_recordatorios", FakeResponse({}, 500))
+        assert main._recordar_por_persona("+34600111222", suceso="whatsapp") == []
+        liberar = mock_requests.called("PATCH", "recordatorios_lugar")[-1][2]["json"]
+        assert liberar["disparado_at"] is None
+
+    def test_apagado_no_dispara_nada(self, mock_requests, monkeypatch):
+        monkeypatch.setattr(main, "RECORDAR_CUANDO", False)
+        assert main._recordar_por_persona("+34600111222", suceso="whatsapp") == []
+        assert not mock_requests.calls
+
+
+class TestWhatsapp:
+    def _puente(self, monkeypatch, mensajes):
+        monkeypatch.setattr(main, "_whatsapp", lambda *a, **k: {"mensajes": mensajes})
+
+    def test_lo_de_antes_de_arrancar_no_cuenta_y_lo_nuevo_si(self, mock_requests, encendido,
+                                                             monkeypatch):
+        mock_requests.add("GET", "recordatorios_lugar", FakeResponse([_fila()]))
+        mock_requests.add("PATCH", "recordatorios_lugar", FakeResponse([{"id": RID}]))
+        mock_requests.add("POST", "jarvis_recordatorios", FakeResponse([], 201))
+        assert main._recordar_wa_pasada() == 0          # la primera solo fija el arranque
+        main._recordar_wa["visto"] -= 120
+        reciente = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat()
+        self._puente(monkeypatch, [
+            {"chat": "34600111222@s.whatsapp.net", "hora": reciente, "texto": "hola", "mio": False},
+            {"chat": "34600999888@s.whatsapp.net", "hora": reciente, "texto": "otro"},
+            {"chat": "123456789-111@g.us", "hora": reciente, "texto": "grupo", "grupo": True},
+        ])
+        assert main._recordar_wa_pasada() == 1
+        aviso = mock_requests.called("POST", "jarvis_recordatorios")[0][2]["json"]["texto"]
+        assert aviso.startswith("Erik Pérez le ha escrito por WhatsApp")
+
+    def test_sin_pendientes_no_se_pregunta_al_puente(self, mock_requests, encendido, monkeypatch):
+        llamado = []
+        monkeypatch.setattr(main, "_whatsapp", lambda *a, **k: llamado.append(a) or {})
+        main._recordar_wa_pasada()
+        main._recordar_wa_pasada()
+        assert not llamado
+
+
+class TestLlamadas:
+    def test_la_llamada_a_tercero_lo_lleva_en_el_encargo(self, mock_requests, encendido, monkeypatch):
+        monkeypatch.setattr(main, "_terceros_configurado", lambda: True)
+        monkeypatch.setattr(main, "TERCEROS_DESDE", 0)
+        monkeypatch.setattr(main, "TERCEROS_HASTA", 24)
+        monkeypatch.setattr(main, "_tercero_en_curso", lambda: None)
+        monkeypatch.setattr(main, "_tercero_destino", lambda n: {
+            "contacto": {"nombre": "Erik Pérez", "pila": "Erik", "telefono": "+34600111222"},
+            "propio": False})
+        monkeypatch.setattr(main, "_tercero_con_claude", lambda: False)
+        monkeypatch.setattr(main, "_lanzar_llamada", lambda cuerpo: None)
+        mock_requests.add("GET", "recordatorios_lugar", FakeResponse([_fila()]))
+        mock_requests.add("PATCH", "recordatorios_lugar", FakeResponse([{"id": RID}]))
+        mock_requests.add("POST", "jarvis_recordatorios", FakeResponse([], 201))
+        main._j_llamar_a_alguien("Erik", "Hola Erik", "preguntarle si come")
+        mision = [m for m in main._terceros.values() if m["telefono"] == "+34600111222"][-1]
+        assert "devolverle el libro" in mision["objetivo"]
+        aviso = mock_requests.called("POST", "jarvis_recordatorios")[0][2]["json"]["texto"]
+        assert aviso.startswith("Llamo a Erik Pérez y se lo digo de su parte")
