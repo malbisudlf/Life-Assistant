@@ -104,7 +104,8 @@ elementos de un Edge con YouTube en 0,26 s, también en la pantalla 4K al 125 %.
 **Los frenos viven en el PC**, donde ningún modelo los salta:
 
 - **Lo irreversible no se pulsa** (`manos.es_irreversible`): enviar, comprar, pagar,
-  borrar, publicar, transferir, firmar, suscribirse, desinstalar… en español e inglés.
+  borrar, publicar, transferir, firmar, suscribirse, desinstalar, confirmar, «Submit»… en
+  español e inglés.
   «Aceptar» no está: cierra mil diálogos inofensivos al día, y la orden peligrosa es la que
   lo precede. Lo que no se pulsa se SEÑALA con `pc_dibujar`, y lo pulsa él.
 - **Las contraseñas no se rellenan** (campos `IsPassword`).
