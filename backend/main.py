@@ -24995,6 +24995,14 @@ def _recado_tras_llamada(mision: dict, texto: str) -> None:
     if not filas:
         return
     fila = filas[0]
+    if fila.get("estado") in ("abandonado", "hecho"):
+        # Lo cerraron mientras sonaba (`recado_dejar` con la llamada en marcha): se le cuenta
+        # cómo acabó, pero ni se juzga ni se reprograma. Antes, una llamada sin éxito lo
+        # volvía a poner «activo» segundos después del «déjalo» (#345).
+        logger.info("Recados: %s ya estaba %s al colgar %s", fila["id"], fila["estado"],
+                    mision["tid"])
+        _notificar(f"🗂 {fila['asunto']}", f"{texto} El recado ya estaba cerrado: no vuelvo a llamar.")
+        return
     entrada = {"cuando": datetime.now(timezone.utc).isoformat(), "que": texto[:300]}
     hablo = mision["estado"] == "hecha" and mision["fin"] != "buzón de voz" \
         and any(t["quien"] == "otro" for t in mision.get("turnos") or [])
