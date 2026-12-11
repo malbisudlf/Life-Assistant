@@ -31,17 +31,18 @@ class TestLosDosCaminosDelBoton:
     def _con_frontend(self, monkeypatch):
         monkeypatch.setattr(main, "FRONTEND_URL", FRONT)
 
-    def test_arreglarlo_no_abre_la_web(self):
-        """Pulsar y seguir: la confirmación llega como acuse al móvil, no abriendo el dashboard."""
-        acciones = main._acciones_aviso(UN_UUID, main.REGLA_VIGILANTE)
-        arreglar = acciones[0]
-        assert arreglar["action"] == f"LA_ARREGLAR_{UN_UUID}"
-        assert "uri" not in arreglar
+    def test_ya_no_hay_arreglarlo(self):
+        """Desde el 2026-12-06 el issue lanza solo la routine que lo arregla; el botón
+        lanzaba una segunda sesión contra el mismo issue."""
+        for regla in (main.REGLA_VIGILANTE, main.REGLA_REVISION):
+            acciones = main._acciones_aviso(UN_UUID, regla)
+            assert all(not a["action"].startswith("LA_ARREGLAR_") for a in acciones)
+            assert all("uri" not in a for a in acciones)
 
     def test_y_trae_el_boton_de_hablarlo_con_su_id(self):
         """«Hablarlo» hace sonar el teléfono (Jarvis-Claude), no abre el dashboard."""
         acciones = main._acciones_aviso(UN_UUID, main.REGLA_REVISION)
-        assert [a["title"] for a in acciones] == ["Arreglarlo", "No hacer nada", "Hablarlo"]
+        assert [a["title"] for a in acciones] == ["Vale", "Hablarlo"]
         assert acciones[-1]["action"] == f"LA_HABLAR_REV_{UN_UUID}"
         assert "uri" not in acciones[-1]
 
@@ -54,7 +55,7 @@ class TestLosDosCaminosDelBoton:
         """«Hablarlo» ya no abre el dashboard: no depende de que haya `FRONTEND_URL`."""
         monkeypatch.setattr(main, "FRONTEND_URL", "")
         acciones = main._acciones_aviso(UN_UUID, main.REGLA_REVISION)
-        assert [a["title"] for a in acciones] == ["Arreglarlo", "No hacer nada", "Hablarlo"]
+        assert [a["title"] for a in acciones] == ["Vale", "Hablarlo"]
         assert "uri" not in acciones[0]
         assert acciones[-1]["action"] == f"LA_HABLAR_REV_{UN_UUID}"
 

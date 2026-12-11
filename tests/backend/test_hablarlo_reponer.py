@@ -75,8 +75,7 @@ class TestReponerTrasHablar:
         assert rid == UN_UUID, "mismo id: para el móvil es la MISMA notificación"
         # Y vuelve con sus botones, que es el motivo entero de reponerlo: un aviso sin
         # dónde contestar es lo que ya teníamos.
-        assert [a["action"] for a in acciones] == [f"LA_ARREGLAR_{UN_UUID}",
-                                                   f"LA_NADA_{UN_UUID}",
+        assert [a["action"] for a in acciones] == [f"LA_NADA_{UN_UUID}",
                                                    f"LA_HABLAR_REV_{UN_UUID}"]
 
     def test_si_ya_se_decidio_no_repone_nada(self, mock_requests, monkeypatch,
