@@ -28,8 +28,14 @@ quiera, y el atraso se revisa pero no se apunta. Si el backend aún no tiene
 
 ## Reglas
 
-- **Cede el paso.** Antes de cada petición espera a que la ranura del chat de Jacobo (la 0)
-  esté libre (`qwen.esperar_turno`). Si Mikel está hablando con Jacobo, el taller espera.
+- **Piensa al máximo** (`reasoning_effort: xhigh`, desde el 2026-12-17, lo pidió Mikel): 24/28 en
+  el banco de código frente a 19/28 sin pensar. Una respuesta puede tardar hasta 48 minutos. Cada
+  petición lleva 28.000 tokens de más para pensar (`TALLER_MARGEN`); si aun así se agotan, la
+  repite sin pensar. `TALLER_PENSAR=0` lo apaga. Los exámenes siguen sin pensar: miden el chat.
+- **Cede el paso.** Antes de cada petición espera a que la ranura del chat de Jacobo (la 0) y
+  la suya estén libres (`qwen.esperar_turno`). Y si mientras piensa alguien se pone a la cola
+  (cartelera, cuadrilla, tareas del backend), corta y vuelve a empezar después; a la tercera
+  vez contesta sin pensar. Para verlo, el servidor tiene que arrancar con `--metrics`.
 - **Duerme con jacobo.** Si jacobo no contesta (se apaga de 00:30 a la mañana), reintenta
   cada 5 minutos.
 - **Nada llega solo a producción.** Avisa, propone o deja commits en una rama local.

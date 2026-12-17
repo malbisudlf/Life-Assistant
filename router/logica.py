@@ -64,8 +64,9 @@ Cuándo delegar y cuándo no:
   separados y se hacen en paralelo.
 - Diseño, depuración de causa desconocida, cambios pequeños y todo lo que exija criterio lo
   haces tú: encargar algo de diez líneas cuesta más que escribirlo.
-- `pensar=True` en un encargo solo si la pieza exige razonar paso a paso (un algoritmo con
-  trampa, cálculo). En código normal Qwen acierta MÁS sin pensar (11/14 frente a 5/14).
+- Los Qwen de la cuadrilla piensan al máximo por defecto: aciertan más (24/28 en código frente
+  a 19/28), pero una pieza puede tardar de 10 a 50 minutos. Vuelve a llamar a `esperar` si se
+  acaba el tiempo. `pensar=False` solo si Mikel tiene prisa.
 - La cuadrilla trabaja en una copia del ÚLTIMO COMMIT: no ve lo que hay sin commitear (ni
   tus ediciones de esta sesión). Encarga primero lo que no dependa de tus cambios; si una pieza
   depende de algo que acabas de escribir, descríbele la interfaz en las instrucciones o hazla tú.
