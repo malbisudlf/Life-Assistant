@@ -22,7 +22,9 @@ decide mejor Opus con el repositorio delante. A Haiku se le deja la pregunta que
 de céntimo de cupo por decisión.
 
 Dos datos del banco (`Cuadrilla/banco/RESULTADOS.md`) que están en el prompt del jefe:
-Qwen acierta **más sin pensar** en código (11/14 frente a 5/14), y encargar algo de diez
+Qwen acierta más pensando al máximo en código (24/28 frente a 19/28, medido el 2026-12-17; el
+5/14 de antes era por un tope de 4.000 tokens) y así trabaja la cuadrilla, aunque una pieza tarde
+hasta 50 minutos; la respuesta directa de Qwen sigue sin pensar. Y encargar algo de diez
 líneas cuesta más (escribir el encargo, esperar, revisar) que hacerlo.
 
 ## Las piezas
