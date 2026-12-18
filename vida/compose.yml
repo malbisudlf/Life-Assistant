@@ -13,12 +13,15 @@ services:
       VIDA_DB: /datos/vida.db
       # La búsqueda por significado (fase 2). Sin ella, solo palabras.
       SIGNIFICADO_URL: http://significado:8098
+      # Las fichas de los nombres (fichas.py): el cerebro, si está, en solo lectura.
+      CEREBRO_DB: /cerebro/cerebro.db
     user: "1000:1000"
     read_only: true
     tmpfs:
       - /tmp
     volumes:
       - ${HOME}/vida/datos:/datos
+      - ${HOME}/cerebro:/cerebro:ro
     ports:
       - "8773:8773"
     cpus: 1

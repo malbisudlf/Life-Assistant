@@ -236,3 +236,14 @@ class TestEnlaces:
         monkeypatch.setattr(main, "VIDA_ENLACES", False)
         monkeypatch.setattr(main, "_descargar", lambda u: pytest.fail("abierto"))
         assert main._vida_con_enlaces("https://a.ejemplo/1") == "https://a.ejemplo/1"
+
+
+def test_las_fichas_llegan_recortadas(vida):
+    vida.add("POST", "/buscar", FakeResponse({"modo": "todas", "palabras": ["x"], "resultados": [
+        {"id": "c", "fuente": "correo", "fecha": "2026-12-15", "fragmento": "x"}],
+        "fichas": [{"nombre": "Itur", "es": "persona (le escribe en WhatsApp o por correo)", "veces": 3,
+                    "suele_salir_con": ["Deusto", "Bombón", "Gala", "otra"]}, {"es": "sin nombre"}]}))
+    r = main._j_vida_buscar("x")
+    assert r["quien_es"] == [{"nombre": "Itur", "es": "persona (le escribe en WhatsApp o por correo)",
+                              "veces": 3, "suele_salir_con": ["Deusto", "Bombón", "Gala"]}]
+    assert "quien_es" in r["aviso"]

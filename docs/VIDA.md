@@ -222,6 +222,22 @@ enseña la vista previa del propio WhatsApp (`_vida_con_enlaces`). Las reglas:
   con un tope de 200, para que los mensajes de antes también lo lleven: el id no cambia,
   así que se reescriben.
 
+## Las fichas: quién es cada nombre (2026-12-18)
+
+Un resultado suelto no dice si «ITUR» es alguien o algún sitio, y el modelo lo adivinaba.
+`/buscar` devuelve además `fichas` (`vida/fichas.py`), y `vida_buscar` las pasa como
+`quien_es`: para cada nombre propio de los resultados, qué es, cuántas veces sale y con qué
+suele salir. De dos sitios, sin modelo al buscar:
+
+1. **El índice**: quien escribe en un WhatsApp o manda un correo es una persona.
+2. **El cerebro** (`cerebro.db`, el de Obsidian, montado en solo lectura en `/cerebro` con
+   `CEREBRO_DB`): el tipo que Qwen le dio (persona, organización, proyecto, lugar, tema) y
+   las entidades con las que comparte documentos. Si aún no está, se reintenta cada 10 min.
+
+Lo que no sale en ninguno de los dos no tiene ficha: mejor nada que una adivinanza. Es el
+primer cruce del cerebro con el buscador; el siguiente, cuando estén los vectores, es que
+los vectores le propongan enlaces al cerebro.
+
 ## Lo que falta
 
 - **WhatsApp en el catálogo** (segunda fase): hoy el puente guarda el texto 30 días y de un

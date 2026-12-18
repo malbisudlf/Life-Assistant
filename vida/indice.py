@@ -277,6 +277,11 @@ class Indice:
                 self._db.execute("delete from vectores where id in (%s)" % ",".join("?" * len(fuera)), fuera)
                 self.matriz.quitar(fuera)
 
+    def leer(self, fn, *args):
+        """Una lectura de fuera (las fichas) con la base y su lock: `fn(db, *args)`."""
+        with self._lock:
+            return fn(self._db, *args)
+
     def n_vectores(self) -> int:
         return len(self.matriz) if self.matriz is not None else 0
 

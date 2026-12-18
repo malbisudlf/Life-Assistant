@@ -49,6 +49,7 @@ import time
 import aiohttp
 from aiohttp import web
 
+import fichas
 from indice import DocumentoMalo, Indice
 
 HOST     = os.getenv("VIDA_HOST", "127.0.0.1")
@@ -57,6 +58,8 @@ TOKEN    = os.getenv("VIDA_TOKEN", "")
 RUTA_DB  = os.getenv("VIDA_DB", "/datos/vida.db")
 MAX_LOTE = 500
 MAX_CUERPO = 8 * 1024 * 1024
+# Las fichas (2026-12-18): el cerebro de Qwen, en solo lectura, si se monta. Ver fichas.py.
+CEREBRO_DB = os.getenv("CEREBRO_DB", "")
 SIGNIFICADO_URL   = os.getenv("SIGNIFICADO_URL", "").rstrip("/")
 SIGNIFICADO_LOTE  = int(os.getenv("SIGNIFICADO_LOTE", "16"))
 # La consulta espera poco: una búsqueda sin significado es mejor que una búsqueda lenta.
@@ -191,9 +194,23 @@ async def buscar(request):
     r = await asyncio.to_thread(request.app["indice"].buscar, consulta, fuentes,
                                 str(datos.get("desde") or ""), str(datos.get("hasta") or ""),
                                 datos.get("limite") or 10, vector)
+    if r["resultados"]:
+        r["fichas"] = await asyncio.to_thread(_fichas, request.app, r["resultados"])
     log.info("buscar: %d palabras, %d resultados (%s) en %d ms", len(r["palabras"]),
              len(r["resultados"]), r["modo"] or "nada", int((time.monotonic() - inicio) * 1000))
     return web.json_response(r)
+
+
+def _fichas(app, resultados) -> list:
+    cerebro = app["cerebro"].get("con")
+    if cerebro is None and CEREBRO_DB and time.monotonic() - app["cerebro"].get("probado", -1e9) > 600:
+        app["cerebro"]["probado"] = time.monotonic()      # aún no está: se reintenta luego
+        cerebro = app["cerebro"]["con"] = fichas.abrir_cerebro(CEREBRO_DB)
+    try:
+        return app["indice"].leer(fichas.fichas, resultados, cerebro)
+    except Exception as e:   # noqa: BLE001 — sin fichas, la búsqueda sigue valiendo
+        log.warning("fichas: sin ellas (%s)", type(e).__name__)
+        return []
 
 
 async def listar(request):
@@ -262,6 +279,7 @@ async def podar(request):
 def crear_app(indice: Indice) -> web.Application:
     app = web.Application(middlewares=[con_llave], client_max_size=MAX_CUERPO)
     app["indice"] = indice
+    app["cerebro"] = {"con": None}
     app.on_startup.append(_al_arrancar)
     app.on_cleanup.append(_al_parar)
     app.router.add_get("/vivo", vivo)
