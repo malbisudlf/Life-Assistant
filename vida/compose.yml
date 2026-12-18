@@ -11,16 +11,22 @@ services:
     environment:
       VIDA_HOST: 0.0.0.0
       VIDA_DB: /datos/vida.db
+      # La búsqueda por significado (fase 2). Sin ella, solo palabras.
+      SIGNIFICADO_URL: http://significado:8098
+      # Las fichas de los nombres (fichas.py): el cerebro, si está, en solo lectura.
+      CEREBRO_DB: /cerebro/cerebro.db
     user: "1000:1000"
     read_only: true
     tmpfs:
       - /tmp
     volumes:
       - ${HOME}/vida/datos:/datos
+      - ${HOME}/cerebro:/cerebro:ro
     ports:
       - "8773:8773"
     cpus: 1
-    mem_limit: 512m
+    # La matriz de vectores en int8: ~50 MB con cincuenta mil documentos, más numpy.
+    mem_limit: 768m
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8773/vivo', timeout=5)"]
       interval: 30s
@@ -58,6 +64,35 @@ services:
       - vida
     cpus: 1
     mem_limit: 384m
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+  # El modelo de la búsqueda por significado (2026-12-18): bge-m3 en la RX 580 por Vulkan,
+  # la misma imagen de llama.cpp que la visión. Sin puerto en el host: solo lo ve `vida`.
+  # El modelo, en ~/vida/modelos/bge-m3-q8_0.gguf (ggml-org/bge-m3-Q8_0-GGUF, 635 MB).
+  # Si la RX 580 está ocupada o el contenedor no está, vida busca solo por palabras.
+  significado:
+    image: ghcr.io/ggml-org/llama.cpp:server-vulkan
+    container_name: significado
+    restart: unless-stopped
+    command: ["-m", "/modelos/bge-m3-q8_0.gguf", "--embedding", "--pooling", "cls",
+              "--host", "0.0.0.0", "--port", "8098", "-ngl", "99", "-c", "8192",
+              "-b", "8192", "-ub", "8192", "-np", "2", "--no-webui"]
+    devices:
+      - /dev/dri:/dev/dri
+    volumes:
+      - ${HOME}/vida/modelos:/modelos:ro
+    # El de la imagen mira el 8080, y aquí escucha en el 8098: sin esto sale «unhealthy».
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:8098/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    mem_limit: 1g
     logging:
       driver: json-file
       options:

@@ -50,7 +50,7 @@ Tres herramientas, que solo existen con `RECADOS=1`:
 |---|---|
 | `recado_encargar` | Guarda el recado y hace la primera llamada. No se confirma: lo has pedido tú |
 | `recados` | Los abiertos (cuántas llamadas van, qué pasó en la última, cuándo es la siguiente) y los últimos cerrados |
-| `recado_dejar` | Lo deja: no se llama más. Por su código o por unas palabras («deja lo del dentista») |
+| `recado_dejar` | Lo deja: no se llama más. Por su código o por unas palabras («deja lo del dentista»). Si había una llamada sonando, al colgar se cuenta cómo acabó pero el recado sigue cerrado |
 
 Y una cuarta, `recado_seguir`, que **no se anuncia a ningún modelo** (`interna`): es lo que
 ejecuta el botón «Sí, llama».

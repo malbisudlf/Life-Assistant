@@ -26,6 +26,7 @@ import PanelProyectos from "./Proyectos";
 import MenuRadial from "./MenuRadial";
 import { useProyectos } from "./useProyectos";
 import { PanelVivo } from "./PanelesVivos";
+import Constelacion from "./Constelacion";
 import { usePanelesVivos } from "./usePanelesVivos";
 import { repartir } from "../../lib/hudPaneles";
 
@@ -138,6 +139,9 @@ export default function JarvisHUD({
   const [proyectosOn, setProyectosOn] = useState(false);
   // La maqueta de la casa abierta con el botón «Casa» (la que pone Jarvis es un panel vivo).
   const [casaOn, setCasaOn] = useState(false);
+  // La constelación: caja, jacobo y sus servicios como una red viva (Constelacion.jsx).
+  const [constelacionOn, setConstelacionOn] = useState(false);
+  const cerrarConstelacion = useCallback(() => setConstelacionOn(false), []);
   // El modo inmersivo: la cámara a pantalla completa, los paneles flotando encima como
   // ventanas de cristal y cada dedo pulsando (Manos.jsx). Enciende la cámara y las manos;
   // al salir se quedan como estén, y apagar la cámara lo apaga.
@@ -500,6 +504,9 @@ export default function JarvisHUD({
                   onClick={() => setProyectosOn(v => !v)} aria-pressed={proyectosOn}>Proyectos</button>
           <button type="button" className={`jh-boton-fino${casaOn ? " activo" : ""}`}
                   onClick={() => setCasaOn(v => !v)} aria-pressed={casaOn}>Casa</button>
+          <button type="button" className={`jh-boton-fino${constelacionOn ? " activo" : ""}`}
+                  onClick={() => setConstelacionOn(v => !v)} aria-pressed={constelacionOn}
+                  title="La infraestructura de casa como una red viva: caja, jacobo y sus servicios">Constelación</button>
           {mensajes.length > 0 && !enLlamada && (
             <button type="button" className="jh-boton-fino" onClick={onNueva} disabled={pensando}
                     title="Empezar una conversación nueva (no borra lo que Jarvis recuerda de usted)">
@@ -717,6 +724,8 @@ export default function JarvisHUD({
         ))}
         </div>
       </div>
+
+      {constelacionOn && <Constelacion onCerrar={cerrarConstelacion} />}
 
       {/* Las manos van por encima de todo, y sin atrapar el ratón: el clic de un pellizco
           tiene que caer en lo que hay debajo. */}

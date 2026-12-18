@@ -7,7 +7,7 @@ Description=Jarvis: repaso de las llamadas del día
 [Service]
 Type=oneshot
 # El repositorio que despliega desplegar.sh: el repaso es siempre el de la versión desplegada.
-ExecStart=/usr/bin/node %h/stack/Life-Assistant/telefono/simulador/repasar.js --pensar --avisar
+ExecStart=/usr/bin/node %h/stack/Life-Assistant/telefono/simulador/repasar.js --pensar --avisar --aprender
 # Una sesión de Claude como mucho, y solo si hubo roces: con esto no se queda colgado.
 TimeoutStartSec=600
 Nice=10

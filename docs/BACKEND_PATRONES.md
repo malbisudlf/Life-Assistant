@@ -58,8 +58,12 @@
   enteras sin tildes (las de uni ganan: «examen de educación física» es un examen), y
   **el calendario manda sobre el asunto**: lo que está en Deporte es deporte se llame como
   se llame. Lo que no se puede relajar:
-  - **Leer es leerlos todos.** `get_events` junta el de por defecto con Deporte y Uni, y
-    `/ha/events/soon` también. Todo lo que mira la agenda (Jarvis, `huecos_libres`, la
+  - **Leer es leerlos todos.** `get_events` junta el de por defecto con todos tus demás
+    calendarios menos el de clases (que trae `/calendar/classes`), con el interruptor
+    apagado también, y `/ha/events/soon` igual. Hasta el 2026-11-22 eran solo Deporte y
+    Uni, y el calendario del trabajo no existía para Jarvis. La lista se recuerda una hora
+    (`_agenda_cal_cache`), y un 404 de uno de ellos (borrado) se salta en vez de tumbar
+    la agenda. Todo lo que mira la agenda (Jarvis, `huecos_libres`, la
     alarma del entreno, el resumen, las entregas) pasa por ahí. Cualquier lectura nueva
     del calendario que vaya directa a `/me/calendarView` solo ve el de por defecto: usa
     `get_events` o suma `_calendarios_extra()`. Las entregas de Moodle se buscan también en

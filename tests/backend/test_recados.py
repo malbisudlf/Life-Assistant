@@ -212,6 +212,19 @@ class TestTrasLaLlamada:
         main._recado_tras_llamada(_mision(fila["id"], "hecha", "colgada", ["Sí, claro."]), "Dice que sí.")
         assert fila["estado"] == "activo"
 
+    def test_dejado_mientras_sonaba_no_se_reabre(self, recados):
+        # «Jarvis, déjalo» con la llamada en marcha: al colgar sin éxito no vuelve a «activo» (#345).
+        fila = self._abierto(recados)
+        fila["estado"] = "llamando"
+        assert main._j_recado_dejar("dentista")["ok"] is True
+        assert fila["estado"] == "abandonado"
+        recados.avisos.clear()
+        antes = dict(fila)
+        main._recado_tras_llamada(_mision(fila["id"]), "No lo ha cogido.")
+        assert fila == antes
+        ((_, texto, _),) = recados.avisos
+        assert texto.startswith("No lo ha cogido.") and "ya estaba cerrado" in texto
+
     def test_agotadas_las_llamadas_se_deja(self, recados):
         fila = self._abierto(recados)
         fila["intentos"] = main.RECADOS_INTENTOS

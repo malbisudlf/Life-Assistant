@@ -434,6 +434,16 @@ backend está en `docs/BACKEND_PATRONES.md`.
   Como con la economía, **la rutina que redacta el briefing tiene que saber que la sección
   existe**: su prompt no vive en este repositorio.
 
+- **Pre-mortem del día** (`_brief_premortem`, sección `## PRE-MORTEM DEL DÍA`, interruptor
+  `BRIEF_PREMORTEM`, **apagado por defecto**): dónde se puede romper hoy y la acción que lo
+  evita, con reglas fijas que cruzan la agenda, los trayectos, la lluvia por horas, la
+  noche y las señales del reloj. Va detrás del clima y reutiliza el calendario ya leído;
+  con el calendario caído no va (diría que el día está despejado). Es la ÚNICA sección del
+  correo con algo de interpretación, y por eso cada riesgo lleva su porqué en números y su
+  probabilidad e impacto con la razón: quien redacta cuenta, no decide. Todo en
+  `docs/PREMORTEM.md`; como con la economía, la rutina que redacta tiene que saber que
+  existe antes de encenderlo.
+
 - **Informe semanal** (`construir_informe_semanal`, `render_informe_texto`,
   `_enviar_informe_si_toca`, tabla `informe_envios`): los domingos (`INFORME_DIA`), medias
   **por semana** de las últimas `INFORME_SEMANAS`. Una media de 30 días dice dónde estás;

@@ -757,6 +757,84 @@ action:
     continue_on_error: true
 ```
 
+**El amanecer** (desde el 2026-12-18; ver «El amanecer» en `docs/ALARMAS.md`). Un script
+que el backend lanza con `script.turn_on` al avisar, dos minutos antes de la hora, y para
+con `script.turn_off` al confirmar. En el ritual de arriba, el paso de `play_media` va
+dentro de un `if` (`{{ not is_state('media_player.TU_ALTAVOZ', 'playing') }}`) para no
+volver a poner la canción que ya puso el amanecer. Pon `ALARMA_AMANECER=script.la_amanecer`
+en el backend.
+
+```yaml
+alias: Life Assistant - Amanecer
+mode: restart
+fields:
+  segundos: { description: "Segundos hasta la hora de la alarma" }
+  musica_antes: { description: "Segundos antes de la hora en que entra la música" }
+  volumen: { description: "Volumen final del Echo" }
+sequence:
+  - variables:
+      fin: "{{ now().timestamp() + (segundos | float(120)) }}"
+      antes: "{{ musica_antes | float(30) }}"
+      vol: "{{ volumen | float(0.35) }}"
+      pasos: 12
+      # Solo las que estaban apagadas: si dejaste la luz encendida, no se atenúa.
+      luces: "{{ ['light.luces_mesa', 'light.tira_led'] | select('is_state', 'off') | list }}"  # ← LAS TUYAS
+  - parallel:
+      # Las luces: 12 escalones con curva cuadrática hasta la hora (la Govee no admite
+      # `transition`). Una luz por llamada, con continue_on_error, como en el ritual.
+      - sequence:
+          - repeat:
+              count: "{{ pasos }}"
+              sequence:
+                - variables: { k: "{{ repeat.index }}" }
+                - repeat:
+                    for_each: "{{ luces }}"
+                    sequence:
+                      - action: light.turn_on
+                        target: { entity_id: "{{ repeat.item }}" }
+                        data: { brightness_pct: "{{ [1, (100 * (k / pasos) ** 2) | round(0) | int] | max }}" }
+                        continue_on_error: true
+                - delay:
+                    seconds: "{{ ([0, (fin - now().timestamp()) / ([1, pasos - k] | max)] | max | round(1)) if k < pasos else 0 }}"
+      # La música: entra `antes` segundos antes de la hora al 30 % del volumen y sube.
+      - sequence:
+          - delay: { seconds: "{{ [0, fin - antes - now().timestamp()] | max | round(1) }}" }
+          - action: switch.turn_off
+            target: { entity_id: switch.TU_ALTAVOZ_no_molestar }   # ← SUSTITÚYELO
+            continue_on_error: true
+          - action: media_player.volume_set
+            target: { entity_id: media_player.TU_ALTAVOZ }         # ← SUSTITÚYELO
+            data: { volume_level: "{{ (vol * 0.3) | round(2) }}" }
+            continue_on_error: true
+          - action: media_player.play_media
+            target: { entity_id: media_player.TU_ALTAVOZ }
+            data:
+              media_content_type: custom
+              media_content_id: "pon la canción Weltita de Bad Bunny"
+            continue_on_error: true
+          - repeat:
+              count: 5
+              sequence:
+                - delay: { seconds: "{{ (antes / 6) | round(1) }}" }
+                - action: media_player.volume_set
+                  target: { entity_id: media_player.TU_ALTAVOZ }
+                  data: { volume_level: "{{ (vol * (0.3 + 0.7 * repeat.index / 5)) | round(2) }}" }
+                  continue_on_error: true
+      # La luz que solo obedece a Alexa, en tres órdenes de texto.
+      - sequence:
+          - action: alexa_devices.send_text_command
+            data: { device_id: TU_DEVICE_ID, text_command: "Pon led mesa al 10 por ciento" }
+            continue_on_error: true
+          - delay: { seconds: "{{ [0, (fin - now().timestamp()) / 2] | max | round(1) }}" }
+          - action: alexa_devices.send_text_command
+            data: { device_id: TU_DEVICE_ID, text_command: "Pon led mesa al 40 por ciento" }
+            continue_on_error: true
+          - delay: { seconds: "{{ [0, fin - now().timestamp()] | max | round(1) }}" }
+          - action: alexa_devices.send_text_command
+            data: { device_id: TU_DEVICE_ID, text_command: "Pon led mesa al 100 por ciento" }
+            continue_on_error: true
+```
+
 **Cuando no suena, dónde mirar.** Hay tres piezas y cada una deja su huella:
 
 1. El **widget de alarmas del dashboard** (o `mis_alarmas` de Jarvis). Si la alarma está

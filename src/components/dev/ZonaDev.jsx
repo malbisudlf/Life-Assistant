@@ -21,6 +21,7 @@ import LineaTiempo from "./LineaTiempo";
 import Jobs from "./Jobs";
 import SaludDatos from "./SaludDatos";
 import Avisos from "./Avisos";
+import Disco from "./Disco";
 
 // Las pestañas (PESTANAS) viven en src/lib/dev.js: el parte necesita sus nombres.
 
@@ -197,6 +198,7 @@ export default function ZonaDev({ onSalir, agentId, filasExtra }) {
         {tab === "jobs"   && <Jobs />}
         {tab === "datos"  && <SaludDatos />}
         {tab === "avisos" && <Avisos />}
+        {tab === "disco"  && <Disco />}
       </main>
     </div>
   );

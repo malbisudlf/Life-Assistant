@@ -241,6 +241,11 @@ Por fases. Cada fase es un PR.
     silenciado solas —con el botón de devolverles la voz—, las reglas que propuso Jarvis y
     las páginas que vigila. Y el panel «Además del aviso, llámame»: qué reglas del día a
     día hacen sonar el teléfono y cuántas llamadas van hoy contra su tope.
+11b. **Disco de pelis** (2026-12-10) — qué se puede borrar del disco de jacobo para
+    hacer sitio, con su porqué y ordenado por GB (`GET /pelis/limpieza`), y el botón que
+    lo borra (`POST /pelis/limpiar`, con las claves y los títulos que enseña). Nada viene
+    marcado. Detalle y reglas en `docs/PELIS.md`, «Limpieza del disco». No entra en el
+    parte: lee tres servicios de jacobo y no es una avería.
 
 ### Lo que se decidió al escribir la fase 3
 

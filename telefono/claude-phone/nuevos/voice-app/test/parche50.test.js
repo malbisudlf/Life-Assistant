@@ -22,7 +22,7 @@ test('el sí listo: «sí, hazlo», «sí, dale» y los imperativos con pronombr
 
 test('el no también: «ni de coña», «cancélalo», «ahora no»', function () {
   for (const dicho of ['no', 'No, déjalo', 'mejor no', 'ni de coña', 'cancélalo', 'olvídalo',
-    'no lo hagas', 'ahora no', 'que va']) {
+    'no lo hagas', 'ahora no', 'que va', 'nunca', 'no, nunca']) {
     assert.strictEqual(siONo(dicho, PREGUNTA), 'no', dicho);
   }
 });

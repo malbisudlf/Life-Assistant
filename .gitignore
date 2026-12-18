@@ -84,6 +84,7 @@ skills-lock.json
 !.claude/skills/revision-nocturna/
 !.claude/skills/arreglar-revision/
 !.claude/skills/avisame/
+!.claude/skills/arreglar-issue/
 
 # Playwright (E2E): informes y trazas de cada ejecución
 /test-results/

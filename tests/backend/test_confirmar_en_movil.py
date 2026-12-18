@@ -170,11 +170,21 @@ class TestLoQueSeAmplio:
         mock_requests.add("DELETE", "rest/v1/ideas", FakeResponse([]))
         r = main._j_borrar_idea(idea_ids=[PID, otra])
         assert r == {"ok": True, "borradas": [PID, otra]}
-        assert len(mock_requests.called("DELETE", "rest/v1/ideas")) == 2
+        # Una sola petición para todas: o se borran todas o ninguna (#347).
+        borrados = mock_requests.called("DELETE", "rest/v1/ideas")
+        assert len(borrados) == 1
+        assert f"id=in.({PID},{otra})" in borrados[0][1]
         assert main._lo_hecho("borrar_idea", {"idea_ids": [PID, otra]}, r) == "2 notas borradas."
         # Lo que se guarda para el botón son los ids tal cual, como texto.
         assert main._args_de("borrar_idea", {"idea_ids": [PID, otra], "x": 1}) == {
             "idea_ids": [PID, otra]}
+
+    def test_borrar_varias_si_supabase_falla_no_queda_ninguna_a_medias(self, mock_requests):
+        otra = "1b6f7a52-2f5c-4b7e-9a51-6c2d1e0f9a11"
+        mock_requests.add("DELETE", "rest/v1/ideas", FakeResponse({"message": "x"}, 500))
+        with pytest.raises(Exception):
+            main._j_borrar_idea(idea_ids=[PID, otra])
+        assert len(mock_requests.called("DELETE", "rest/v1/ideas")) == 1
 
     def test_borrar_una_nota_que_no_existe(self, mock_requests):
         mock_requests.add("GET", "rest/v1/ideas", FakeResponse([]))

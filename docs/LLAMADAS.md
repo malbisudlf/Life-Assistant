@@ -250,6 +250,25 @@ con los frenos que sostienen esa regla, para que lo cotidiano no gaste el teléf
   la máquina: sin eso, quien descuelga con acceso de shell se pondría a buscar qué
   arreglar.
 
+## La agenda fuera de lo común (lunes y jueves)
+
+Pedida el 2026-12-09: «cada x días, que me llame Jarvis para contarme lo que tengo en el
+calendario fuera de lo común». `_agenda_rara_si_toca`, en el tick de HA.
+
+- **Días fijos**, lunes y jueves (`AGENDA_RARA_DIAS`), desde las 10:00
+  (`AGENDA_RARA_HORA`): fijos para que sepas cuándo va a sonar. Cada llamada cubre hasta
+  el final del día de la siguiente, así que entre las dos no queda hueco.
+- **Lo de siempre no se cuenta**: las clases, el trabajo (un evento que se llama solo
+  «NTT» o «NTT Data») y el deporte propio (piscina, pádel, gimnasio, entrenos).
+  **Sí se cuentan** los entrenamientos a otra gente («Entrenamiento gente (…)», los del
+  preparador), los exámenes y lo que lleve más que la palabra de siempre («Comida NTT»).
+- **Sin nada raro, no suena.** Ni para decir «nada».
+- Por `_llamar` (despierto, no en clase) y **solo por la centralita**; nunca pasada
+  `AVISOS_HORA_SILENCIO`. Una al día: reserva en `avisos_llamadas` con id determinista,
+  que se devuelve si no sonó; se reintenta cada `AGENDA_RARA_REINTENTO_MIN`. No gasta el
+  tope de las cotidianas.
+- Se apaga con `AGENDA_RARA=0`.
+
 Si en unas semanas dejas de coger estas llamadas, la solución no es bajar el tope: es
 apagar las reglas que no aportan, porque el coste de verdad es que dejes de coger
 también la de la avería.

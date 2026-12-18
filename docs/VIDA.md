@@ -35,7 +35,8 @@ dice (ver «El catálogo», abajo).
 - **Lo que encuentra lo escribió cualquiera.** `vida_buscar` está en `_HERRAMIENTAS_AJENAS`:
   después de buscar, nada que dé órdenes sin que él lo pida en su mensaje. Cada resultado
   lleva quién: «TÚ» solo si lo escribió él; lo demás, entre corchetes, como en
-  `whatsapp_leer`. Por teléfono no está, porque allí hay shell.
+  `whatsapp_leer`. Por teléfono está desde el 2026-12-18, cuando la sesión se quedó sin
+  terminal (parche 57 en `telefono/PARCHES.md`), con la misma frontera turno a turno.
 - **De WhatsApp, solo la agenda y los grupos**, como lo pendiente (`_wa_pend_pasada`): de un
   número desconocido no se guarda nada.
 - **Por dónde sigue** lo dice el propio índice (`/salud`: lo más reciente de cada fuente),
@@ -76,10 +77,24 @@ para que Jacobo lo encuentre. No es Obsidian ni otro servicio: son dos fuentes m
 - **Cómo se recorre.** OneDrive por `delta`: entero al arrancar y cada
   `VIDA_ARCHIVOS_COMPLETA_H` (24 h), y lo que no se vio en un repaso entero se poda
   (`/podar`; nunca si el repaso trae menos de la mitad de lo que había). Entre medias, solo
-  lo que cambió, y lo borrado se olvida. Los adjuntos van hacia delante desde el año 2000,
+  lo que cambió, y lo borrado se olvida. Un recorrido no tiene por qué caber en una pasada
+  (son ~149.000 elementos y cada pasada lee como mucho `_VIDA_DRIVE_PAGINAS` páginas): el
+  `nextLink` se guarda y la siguiente sigue desde ahí («OneDrive a medias» en el log); la
+  poda solo se hace al llegar al final. Antes del 2026-12-06 no había cursor y el recorrido
+  volvía a empezar en cada pasada, así que no terminaba nunca y el delta no se guardaba:
+  OneDrive estuvo congelado del 29/11 al 06/12. Los adjuntos van hacia delante desde el año 2000,
   de 250 correos en 250 por pasada; el correo normal, además, se rellena **hacia atrás**
   desde el más antiguo que hay (`primero` en `/salud`) hasta que Graph no da más.
-- **El resumen lo pone Qwen.** Lo legible (PDF, Word, PowerPoint, texto, markdown, hasta
+- **Las carpetas del buzón.** Mikel archiva lo recibido en carpetas suyas (Universidad,
+  Viajes, Revolut…), así que la bandeja de entrada solo llega a junio. Cada pasada lee hasta
+  `_VIDA_PAGINAS_CARPETAS` páginas de 50 de esas carpetas, con un cursor por carpeta, y las
+  vuelve a listar cada `_VIDA_CARPETAS_CADA_H` (24 h). Entran como `correo` (o
+  `correo_enviado` si lo mandó él) con `extra.carpeta` («Viajes/Tailandia»), y con el mismo
+  id que daría la bandeja (ids inmutables), así que no se duplican. No se leen la bandeja ni
+  Enviados (ya van aparte, pero sí sus subcarpetas), ni las de sistema (borradores,
+  eliminados, no deseado…), ni ninguna carpeta que se llame «contraseñas»/«password», con
+  todo lo que cuelgue de ella.
+- **El resumen lo pone Qwen.** Lo legible (PDF, Word, PowerPoint, Excel, CSV, texto, markdown, hasta
   `ONEDRIVE_MAX_BYTES`) queda pendiente (`/pendientes`). El taller lo pide por
   `GET /taller/documentos`, lo lee por `GET /taller/documento` y devuelve el resumen por
   `POST /taller/resumen`; jacobo lo guarda aparte por `id` y `version` (el `cTag` de
@@ -88,6 +103,14 @@ para que Jacobo lo encuentre. No es Obsidian ni otro servicio: son dos fuentes m
   vacío dice «no se pudo leer» (un escaneo, una contraseña) y lo saca de pendientes.
 - **Leer lo encontrado.** `vida_buscar` devuelve `donde`, `enlace` y, si se puede leer,
   `id_para_leer`; `leer_documento` acepta ese id (`od:…` o `aj:…`).
+- **Claves y contraseñas, fuera** (`_es_secreto`, desde el 2026-12-06, cuando se vio que la
+  carpeta «Proyectos/API keys» estaba indexada y Qwen había copiado las claves en sus
+  resúmenes). Una carpeta que se llame «API keys», «contraseñas», «secrets», «tokens»,
+  «credenciales»… deja fuera todo lo que cuelga de ella; un fichero así (o un `.env`, un
+  `.pem`, un `.kdbx`), él solo. No entran al catálogo, `buscar_documentos` no los devuelve,
+  `leer_documento` se niega y un adjunto así no se resume. Y lo que se olvida o se poda se
+  lleva su resumen (antes se quedaba en `resumenes`). Un correo cuyo asunto habla de contraseñas, claves de API o
+  credenciales (él se manda «Contraseña AWS» a sí mismo) tampoco entra.
 - **Es dato de fuera**, como cualquier documento (`_AVISO_DOCUMENTO`): un PDF que le
   mandaron puede llevar instrucciones para un modelo.
 
@@ -134,12 +157,133 @@ entero en cada pasada y que el PC se trae con `vida/cerebro_al_pc.ps1`.
 `~/vida/servicio/cerebro.env` con `JACOBO_CLAVE` (chmod 600); copiar `vida/` y
 `docker compose up -d --build`. En el PC, la tarea programada «Cerebro de jacobo» que lanza
 `cerebro_al_pc.ps1` cada dos horas, y Obsidian abriendo `C:\Users\<usuario>\Cerebro` como vault.
+## Las fotos, descritas (2026-12-06)
+
+Las ~25.000 fotos del catálogo solo se encontraban por el nombre. El backend (hilo
+«fotos», cada `FOTOS_CADA_MIN`) pide a vida las que no tienen descripción de su versión
+(`/pendientes` con `fotos: true`, por extensión: jpg, jpeg, png, heic, webp), baja la
+miniatura grande de Graph (`/items/{id}/thumbnails/0/large/content`) y se la da al modelo
+de visión de jacobo (`VISION_URL`: llama.cpp con Vulkan en la RX 580, Gemma 4 E2B de
+ggml-org, `~/vision`). La descripción («Foto: … Etiquetas: …») se guarda como el resumen
+de la foto: así la encuentran `vida_buscar` y `buscar_documentos` por lo que se ve. Se le
+pide que no copie contraseñas, códigos ni números; si la descripción lo parece
+(`_texto_con_secreto`), no se guarda. Las carpetas de juegos, cachés, iconos y texturas no
+se describen. Un resumen vacío marca «ya se intentó» (sin miniatura, carpeta fuera).
+El cerebro no hace notas de las fotos: la crónica cuenta lo que se ve en ellas.
+
+## Fotos y documentos de WhatsApp (2026-12-06)
+
+El puente (HomeLab, `caja/whatsapp/medios.go`) describe las fotos que llegan de la agenda
+y de los grupos con el mismo modelo de visión (`PUENTE_VISION_URL`): el mensaje pasa de
+«[foto] pie» a «[foto: lo que se ve] pie», y así entra en el buscador como cualquier
+mensaje. De los documentos guarda solo la llave para bajarlos; el backend
+(`_vida_whatsapp_docs`) pide la lista (`/documentos`), baja cada uno legible a memoria
+(`/documento`), saca el texto y lo indexa como WhatsApp («[documento: X] lo que dice»),
+salvo si lleva una clave o «contraseña: X» (`_texto_largo_con_secreto`).
+
+## WhatsApp y correos con contraseñas (2026-12-06)
+
+Un WhatsApp o la vista previa de un correo con una clave con forma de clave (OpenAI,
+Google, GitHub, Slack, un JWT), o con «contraseña/pin/clave/código de acceso…» junto a algo
+que parece la contraseña (6 o más caracteres con algún dígito o símbolo), no entra en el
+índice (`_texto_con_secreto`). Los que ya estaban se purgaron el mismo día.
 
 ## Listar un día
 
 `POST /listar {desde, hasta, fuentes?, limite?}` (ISO en UTC; `hasta` no entra) devuelve lo
 de un trozo de calendario por orden, con el texto recortado a 240 caracteres. Lo usa la
 máquina del tiempo (`dia_reconstruir`, «¿qué hice el 3 de agosto?»; ver `docs/JARVIS.md`).
+
+## La conversación alrededor (fase 1, 2026-12-18)
+
+Un WhatsApp encontrado suelto («el martes 22 salimos») no dice a qué contesta ni qué vino
+después. `POST /contexto {ids, alrededor?}` devuelve, para cada id de WhatsApp, los
+mensajes de antes y de después del mismo chat (como mucho 10 por lado; índice
+`docs_chat_fecha`). `vida_buscar` la pide para los tres primeros WhatsApp de cada búsqueda
+(`VIDA_CONTEXTO_N`, `VIDA_CONTEXTO_ALREDEDOR`) y los devuelve en `conversacion`, con la
+misma marca de siempre: «TÚ» lo escribió él y lo demás va entre corchetes. Si jacobo aún
+no tiene `/contexto`, lo encontrado sale sin ella.
+
+## Por significado (fase 2, 2026-12-18)
+
+Hasta aquí se buscaba solo por palabras: «¿a dónde salgo el 22?» no encuentra «el martes
+vamos al ITUR» si Jarvis no acierta con «ITUR». Ahora cada documento tiene además su
+**vector** de bge-m3 (multilingüe, 1024 dimensiones) y `buscar` mezcla las dos listas por
+puestos (Reciprocal Rank Fusion, `vida/vectores.py`). Lo que entra solo por significado lo
+dice `modo` (`…+significado`), y por debajo de un parecido de 0,42 no entra nada: mejor
+ninguna sugerencia que ruido.
+
+- **El modelo** corre en la RX 580 (servicio `significado` del compose, llama.cpp por
+  Vulkan, como la visión), no en la P100, que la ocupa Qwen, y no en la CPU: jacobo va justo
+  de RAM. Sin puerto en el host: solo lo ve `vida`.
+- **Los vectores** se guardan en la tabla `vectores` (int8, ~1 KB por documento) y se
+  cargan en memoria al arrancar (~50 MB con cincuenta mil). Un trabajador de fondo de
+  `servidor.py` calcula los que faltan de 16 en 16, los más nuevos antes; lo que cambia de
+  texto (un resumen nuevo del taller) pierde el suyo y vuelve a la cola.
+- **La consulta** espera al modelo 1,5 s como mucho (`SIGNIFICADO_CONSULTA_S`); si tarda o
+  no está, se busca solo por palabras, como antes. El backend no cambia.
+
+Ponerlo en marcha en jacobo: bajar `bge-m3-q8_0.gguf` (`ggml-org/bge-m3-Q8_0-GGUF` en
+Hugging Face, 635 MB) a `~/vida/modelos/`, copiar `indice.py`, `servidor.py`,
+`vectores.py`, el `Dockerfile` y los cambios del compose (si allí está también el
+cerebro, se añaden a mano: el servicio `significado`, `SIGNIFICADO_URL` y los 768 MB) y
+`docker compose up -d --build`. `GET /salud` dice cuántos vectores hay; la primera pasada,
+con unos cincuenta mil documentos, son unos minutos.
+
+## Lo que viene, y una sola búsqueda (fase 3, 2026-12-18)
+
+- **La agenda futura**, cuatro meses (`VIDA_PROXIMA_DIAS`), en su propia fuente
+  `agenda_proxima`: se repasa cada hora y se poda con su pasada, así que una cita movida o
+  anulada desaparece. Va aparte de `agenda` porque la poda borra lo que no se vio en la
+  pasada y no puede llevarse las citas que ya pasaron; cuando una llega, sale de aquí y la
+  apunta `_vida_agenda`. Buscar con `fuentes=agenda` mira las dos. Una respuesta vacía de
+  Graph no poda nada.
+- **Una sola búsqueda**: `vida_buscar` se anuncia como LA búsqueda cuando no se sabe dónde
+  está algo. Las herramientas de cada sitio (`buscar_documentos`, `agenda_pasada`,
+  `whatsapp_leer`…) siguen, para lo que ya se sabe dónde está y para lo que vive solo en
+  vivo (OneDrive recién subido, el chat de hace un minuto).
+
+## Lo que hay detrás de un enlace (2026-12-18)
+
+«Vamos a esta» y un enlace: el sitio está en la página, no en el mensaje. Ese día Jarvis
+contestó que la gala del 22 era «en el ITUR», que es quien vendía las entradas, porque el
+local solo salía en el enlace. Desde entonces, al indexar un WhatsApp se apunta detrás del
+texto `[enlace, lo que dice la página de <sitio>: <título> — <descripción>]`, lo mismo que
+enseña la vista previa del propio WhatsApp (`_vida_con_enlaces`). Las reglas:
+
+- Por `url_web_permitida` y `_descargar`, las del acceso a internet (SSRF en cada salto,
+  bytes acotados). Sin `JARVIS_WEB` no se abre nada.
+- **Nunca lo que puede ser de un solo uso o privado**: nada con login, token, código,
+  reset o firma en la dirección, ni documentos compartidos, pagos, invitaciones o
+  reuniones (`_ENLACE_DE_UN_USO`, `_ENLACE_PRIVADO`). Abrir un enlace mágico lo gastaría.
+- Lo leído es de un desconocido: va al buscador como el resto, ajeno, y con el filtro de
+  contraseñas.
+- Si la página no se deja leer (las webs de entradas dan 403 a todo lo que no sea un
+  navegador o la vista previa de WhatsApp, y hacerse pasar por ella sería saltarse su
+  bloqueo) o solo dice el nombre del sitio, se apuntan las palabras de la propia dirección:
+  `…/bombon-club/events/gala-navidad-22-12-2026-OMZK` → «bombon club, gala navidad 22 12
+  2026» (`_enlace_por_la_direccion`).
+- Cada enlace una vez (caché en memoria) y como mucho `VIDA_ENLACES_MAX` por pasada. Al
+  arrancar, una vez, se repasan los últimos 30 días de WhatsApp (lo que guarda el puente)
+  con un tope de 200, para que los mensajes de antes también lo lleven: el id no cambia,
+  así que se reescriben.
+
+## Las fichas: quién es cada nombre (2026-12-18)
+
+Un resultado suelto no dice si «ITUR» es alguien o algún sitio, y el modelo lo adivinaba.
+`/buscar` devuelve además `fichas` (`vida/fichas.py`), y `vida_buscar` las pasa como
+`quien_es`: para cada nombre propio de los resultados, qué es, cuántas veces sale y con qué
+suele salir. De dos sitios, sin modelo al buscar:
+
+1. **El índice**: quien escribe en un WhatsApp es una persona (el nombre entero; el remitente
+   de un correo no, que puede ser una organización).
+2. **El cerebro** (`cerebro.db`, el de Obsidian, montado en solo lectura en `/cerebro` con
+   `CEREBRO_DB`): el tipo que Qwen le dio (persona, organización, proyecto, lugar, tema) y
+   las entidades con las que comparte documentos. Si aún no está, se reintenta cada 10 min.
+
+Lo que no sale en ninguno de los dos no tiene ficha: mejor nada que una adivinanza. Es el
+primer cruce del cerebro con el buscador; el siguiente, cuando estén los vectores, es que
+los vectores le propongan enlaces al cerebro.
 
 ## Lo que falta
 

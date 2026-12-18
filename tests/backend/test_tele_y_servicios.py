@@ -193,3 +193,43 @@ class TestVigilante:
     def test_el_contexto_sin_averias_calla(self, vigia):
         _jacobo(vigia, True)
         assert main._contexto_averias() == ""
+
+
+class TestCalorDeJacobo:
+    """2026-12-18: la P100 pasó horas a 84 °C en reposo con el ventilador a 0 rpm y nadie avisó."""
+
+    @pytest.fixture
+    def termometro(self, vigia, monkeypatch):
+        lecturas = {"temp": 40.0, "giro": 1400.0}
+        monkeypatch.setattr(main, "PROMETHEUS_URL", "http://prometheus.test")
+
+        def consulta(q):
+            v = lecturas["temp"] if "p100_temperatura" in q else lecturas["giro"]
+            return [] if v is None else [{"metric": {}, "value": [0, str(v)]}]
+        monkeypatch.setattr(main, "_prom_consulta", consulta)
+        _jacobo(vigia, True)
+        vigia.lecturas = lecturas
+        return vigia
+
+    def test_fresco_no_dice_nada(self, termometro):
+        assert main._servicios_caidos() == []
+
+    def test_caliente_o_ventilador_parado_es_una_averia(self, termometro):
+        termometro.lecturas.update(temp=84.0, giro=0.0)
+        assert main._servicios_caidos() == ["jacobo_calor"]
+        texto = main._contexto_averias()
+        assert "84 °C" in texto and "0 rpm" in texto
+        termometro.lecturas.update(temp=50.0, giro=0.0)
+        assert main._servicios_caidos() == ["jacobo_calor"]
+
+    def test_sin_datos_no_es_calor(self, termometro):
+        termometro.lecturas.update(temp=None, giro=None)
+        assert main._servicios_caidos() == []
+
+    def test_llama_a_los_pocos_minutos(self, termometro):
+        termometro.lecturas.update(temp=84.0, giro=0.0)
+        _filas(termometro, [{"clave": "servicio:jacobo_calor", "primera_vez": _hace(3), "issue_url": None}])
+        termometro.add("PATCH", "vigilante_estado", FakeResponse({}))
+        assert main._vigilar_servicios()["llamada_servicios"] is True
+        assert "84 °C" in termometro.llamadas[0][0]
+        assert "apagar jacobo" in termometro.llamadas[0][0]

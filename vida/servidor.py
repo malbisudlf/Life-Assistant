@@ -30,6 +30,12 @@ API (todo con llave salvo `/vivo`):
   POST /resumir    {id, version, resumen} → {guardado, aplicado}
   POST /obtener    {ids}                 → {documentos}  (con su `extra`: dónde está)
   POST /podar      {fuente, pasada}      → {borrados}   (lo que no se vio en una pasada entera)
+  POST /contexto   {ids, alrededor?}     → {contextos: {id: [documentos]}}  (el chat alrededor)
+
+Por significado (fase 2, 2026-12-18): con `SIGNIFICADO_URL` (el llama-server de bge-m3 en la
+RX 580, servicio `significado` del compose), un trabajador de fondo le pide los vectores de
+lo que no lo tiene, de poco en poco, y `/buscar` pide el de la consulta (con un tope corto:
+si tarda, se busca solo por palabras). Sin la variable, todo como antes.
 """
 
 import asyncio
@@ -40,8 +46,10 @@ import os
 import sys
 import time
 
+import aiohttp
 from aiohttp import web
 
+import fichas
 from indice import DocumentoMalo, Indice
 
 HOST     = os.getenv("VIDA_HOST", "127.0.0.1")
@@ -50,6 +58,14 @@ TOKEN    = os.getenv("VIDA_TOKEN", "")
 RUTA_DB  = os.getenv("VIDA_DB", "/datos/vida.db")
 MAX_LOTE = 500
 MAX_CUERPO = 8 * 1024 * 1024
+# Las fichas (2026-12-18): el cerebro de Qwen, en solo lectura, si se monta. Ver fichas.py.
+CEREBRO_DB = os.getenv("CEREBRO_DB", "")
+SIGNIFICADO_URL   = os.getenv("SIGNIFICADO_URL", "").rstrip("/")
+SIGNIFICADO_LOTE  = int(os.getenv("SIGNIFICADO_LOTE", "16"))
+# La consulta espera poco: una búsqueda sin significado es mejor que una búsqueda lenta.
+SIGNIFICADO_CONSULTA_S = float(os.getenv("SIGNIFICADO_CONSULTA_S", "1.5"))
+# Entre lote y lote, respiro: la RX 580 es también la de la visión y la de Jellyfin.
+SIGNIFICADO_PAUSA_S = float(os.getenv("SIGNIFICADO_PAUSA_S", "0.5"))
 
 log = logging.getLogger("vida")
 
@@ -80,13 +96,75 @@ async def _json(request) -> dict:
     return datos
 
 
+async def vectorizar(sesion, textos: list, espera_s: float = 30.0) -> list:
+    """Los vectores de unos textos, del endpoint de OpenAI que da llama-server
+    (`/v1/embeddings`). Lanza si no contesta bien: quien llama decide qué hacer."""
+    async with sesion.post(SIGNIFICADO_URL + "/v1/embeddings",
+                           json={"input": textos, "model": "bge-m3"},
+                           timeout=aiohttp.ClientTimeout(total=espera_s)) as r:
+        if r.status != 200:
+            raise RuntimeError(f"significado: {r.status}")
+        datos = await r.json()
+    filas = sorted(datos.get("data") or [], key=lambda d: d.get("index", 0))
+    if len(filas) != len(textos):
+        raise RuntimeError("significado: no devuelve un vector por texto")
+    return [f["embedding"] for f in filas]
+
+
+async def trabajador_vectores(app):
+    """Va calculando los vectores pendientes, los más nuevos antes. Duerme si no hay nada
+    o si el modelo no contesta (jacobo arrancando, la GPU ocupada)."""
+    indice = app["indice"]
+    sesion = app["sesion"]
+    hechos, desde = 0, time.monotonic()
+    while True:
+        try:
+            pend = await asyncio.to_thread(indice.pendientes_vector, SIGNIFICADO_LOTE)
+            if not pend:
+                if hechos:
+                    log.info("vectores: %d nuevos en %d s (%d en total)", hechos,
+                             int(time.monotonic() - desde), indice.n_vectores())
+                    hechos = 0
+                await asyncio.sleep(60)
+                desde = time.monotonic()
+                continue
+            vecs = await vectorizar(sesion, [t or "-" for _, _, t in pend])
+            hechos += await asyncio.to_thread(
+                indice.poner_vectores, [(i, h, v) for (i, h, _), v in zip(pend, vecs)])
+            await asyncio.sleep(SIGNIFICADO_PAUSA_S)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:   # noqa: BLE001
+            log.warning("vectores: en pausa (%s)", type(e).__name__)
+            await asyncio.sleep(120)
+
+
+async def _al_arrancar(app):
+    if SIGNIFICADO_URL and indice_con_vectores(app["indice"]):
+        app["sesion"] = aiohttp.ClientSession()
+        app["trabajador"] = asyncio.create_task(trabajador_vectores(app))
+
+
+async def _al_parar(app):
+    tarea = app.get("trabajador")
+    if tarea:
+        tarea.cancel()
+    if app.get("sesion"):
+        await app["sesion"].close()
+
+
+def indice_con_vectores(indice) -> bool:
+    return getattr(indice, "matriz", None) is not None
+
+
 async def vivo(request):
     return web.json_response({"ok": True})
 
 
 async def salud(request):
     fuentes = await asyncio.to_thread(request.app["indice"].estado)
-    return web.json_response({"ok": True, "fuentes": fuentes})
+    return web.json_response({"ok": True, "fuentes": fuentes,
+                              "vectores": request.app["indice"].n_vectores()})
 
 
 async def indexar(request):
@@ -107,12 +185,32 @@ async def buscar(request):
     consulta = str(datos.get("consulta") or "")[:300]
     fuentes = datos.get("fuentes") if isinstance(datos.get("fuentes"), list) else None
     inicio = time.monotonic()
+    vector = None
+    if request.app.get("sesion") and consulta.strip():
+        try:
+            vector = (await vectorizar(request.app["sesion"], [consulta], SIGNIFICADO_CONSULTA_S))[0]
+        except Exception as e:   # noqa: BLE001
+            log.info("buscar: sin significado (%s)", type(e).__name__)
     r = await asyncio.to_thread(request.app["indice"].buscar, consulta, fuentes,
                                 str(datos.get("desde") or ""), str(datos.get("hasta") or ""),
-                                datos.get("limite") or 10)
+                                datos.get("limite") or 10, vector)
+    if r["resultados"]:
+        r["fichas"] = await asyncio.to_thread(_fichas, request.app, r["resultados"])
     log.info("buscar: %d palabras, %d resultados (%s) en %d ms", len(r["palabras"]),
              len(r["resultados"]), r["modo"] or "nada", int((time.monotonic() - inicio) * 1000))
     return web.json_response(r)
+
+
+def _fichas(app, resultados) -> list:
+    cerebro = app["cerebro"].get("con")
+    if cerebro is None and CEREBRO_DB and time.monotonic() - app["cerebro"].get("probado", -1e9) > 600:
+        app["cerebro"]["probado"] = time.monotonic()      # aún no está: se reintenta luego
+        cerebro = app["cerebro"]["con"] = fichas.abrir_cerebro(CEREBRO_DB)
+    try:
+        return app["indice"].leer(fichas.fichas, resultados, cerebro)
+    except Exception as e:   # noqa: BLE001 — sin fichas, la búsqueda sigue valiendo
+        log.warning("fichas: sin ellas (%s)", type(e).__name__)
+        return []
 
 
 async def listar(request):
@@ -137,7 +235,8 @@ async def olvidar(request):
 async def pendientes(request):
     datos = await _json(request)
     fuentes = datos.get("fuentes") if isinstance(datos.get("fuentes"), list) else None
-    r = await asyncio.to_thread(request.app["indice"].pendientes, fuentes, datos.get("limite") or 50)
+    r = await asyncio.to_thread(request.app["indice"].pendientes, fuentes, datos.get("limite") or 50,
+                                str(datos.get("sin") or ""), bool(datos.get("fotos")))
     log.info("pendientes: %d de %d", len(r["documentos"]), r["total"])
     return web.json_response(r)
 
@@ -161,6 +260,14 @@ async def obtener(request):
     return web.json_response(r)
 
 
+async def contexto(request):
+    datos = await _json(request)
+    ids = datos.get("ids") if isinstance(datos.get("ids"), list) else []
+    r = await asyncio.to_thread(request.app["indice"].contexto, ids, datos.get("alrededor") or 4)
+    log.info("contexto: %d", len(r["contextos"]))
+    return web.json_response(r)
+
+
 async def podar(request):
     datos = await _json(request)
     n = await asyncio.to_thread(request.app["indice"].podar, str(datos.get("fuente") or ""),
@@ -172,6 +279,9 @@ async def podar(request):
 def crear_app(indice: Indice) -> web.Application:
     app = web.Application(middlewares=[con_llave], client_max_size=MAX_CUERPO)
     app["indice"] = indice
+    app["cerebro"] = {"con": None}
+    app.on_startup.append(_al_arrancar)
+    app.on_cleanup.append(_al_parar)
     app.router.add_get("/vivo", vivo)
     app.router.add_get("/salud", salud)
     app.router.add_post("/indexar", indexar)
@@ -182,6 +292,7 @@ def crear_app(indice: Indice) -> web.Application:
     app.router.add_post("/resumir", resumir)
     app.router.add_post("/obtener", obtener)
     app.router.add_post("/podar", podar)
+    app.router.add_post("/contexto", contexto)
     return app
 
 

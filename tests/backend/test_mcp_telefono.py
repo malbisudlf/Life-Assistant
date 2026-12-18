@@ -196,3 +196,36 @@ class TestToolsCall:
 class TestListaBlancaEsCoherente:
     def test_toda_herramienta_expuesta_existe_de_verdad(self):
         assert main._MCP_SERVIDOR_HERRAMIENTAS <= set(main._JARVIS_HERRAMIENTAS)
+
+
+class TestAjenoEnLaLlamada:
+    """Lo que la anticipación aprende por teléfono (#346): una llamada que ya ha leído lo
+    que dijo un tercero (`recados`) no enseña hábitos con lo que se pida después."""
+
+    def _llamar(self, client, sesion, nombre, args, rpc_id):
+        return client.post("/mcp/telefono", headers={**TOKEN, "Mcp-Session-Id": sesion},
+                           json={"jsonrpc": "2.0", "id": rpc_id, "method": "tools/call",
+                                 "params": {"name": nombre, "arguments": args}})
+
+    def test_tras_leer_un_recado_el_resto_de_la_llamada_es_ajeno(self, client, monkeypatch):
+        vistos = []
+
+        def _despachar(nombre, argumentos, tras_ajeno=False):
+            vistos.append((nombre, tras_ajeno))
+            return {"ok": True}
+
+        monkeypatch.setattr(main, "_jarvis_despachar", _despachar)
+        monkeypatch.setattr(main, "_jarvis_confirma", lambda h, a: False)
+        monkeypatch.setattr(main, "_mcp_telefono_sanear", lambda n, a, r: r)
+        sesion = _initialize(client).headers["mcp-session-id"]
+        otra = _initialize(client).headers["mcp-session-id"]
+        assert "recados" in main._MCP_SERVIDOR_HERRAMIENTAS
+        assert "musica_poner" in main._MCP_SERVIDOR_HERRAMIENTAS
+
+        assert self._llamar(client, sesion, "musica_poner", {"que": "lofi"}, 1).status_code == 200
+        assert self._llamar(client, sesion, "recados", {}, 2).status_code == 200
+        assert self._llamar(client, sesion, "musica_poner", {"que": "lofi"}, 3).status_code == 200
+        # Otra llamada no hereda lo leído en esta.
+        assert self._llamar(client, otra, "musica_poner", {"que": "lofi"}, 4).status_code == 200
+        assert vistos == [("musica_poner", False), ("recados", False),
+                          ("musica_poner", True), ("musica_poner", False)]

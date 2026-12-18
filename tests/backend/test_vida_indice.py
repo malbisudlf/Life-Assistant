@@ -178,3 +178,53 @@ class TestCatalogo:
         i = Indice()
         i.guardar([_doc("1", "a", fecha="2020-01-01"), _doc("2", "b", fecha="2026-01-01")])
         assert i.estado()["whatsapp"]["primero"] == "2020-01-01"
+
+
+def test_un_sinonimo_que_no_sale_no_esconde_lo_demas():
+    """«cv curriculum»: el PDF del CV no dice «currículum», y tiene que salir igual."""
+    i = Indice()
+    i.guardar([_archivo("od:1", "Mikel_Albisu_CV.pdf"), _archivo("od:2", "CV_latex.pdf"),
+               _doc("a", "Actualizar el currículum y el CV", fuente="agenda")])
+    r = i.buscar("cv curriculum")
+    assert r["modo"] == "todas+alguna"
+    assert r["resultados"][0]["id"] == "a"                     # el que tiene las dos, primero
+    assert {x["id"] for x in r["resultados"]} == {"a", "od:1", "od:2"}
+
+
+def test_pendientes_sin_marca_da_los_resumenes_por_completar():
+    i = Indice()
+    i.guardar([_archivo("od:1", "cv.pdf"), _archivo("od:2", "poliza.pdf"), _archivo("od:3", "nuevo.pdf")])
+    i.resumir("od:1", "v1", "CV de Mikel. Temas: cv.")
+    i.resumir("od:2", "v1", "Póliza. Se busca como: seguro. Temas: coche.")
+    assert [d["id"] for d in i.pendientes(["archivo"])["documentos"]] == ["od:3"]
+    r = i.pendientes(["archivo"], sin="Se busca como:")
+    assert r["total"] == 1 and r["documentos"][0]["id"] == "od:1"
+    assert r["documentos"][0]["fragmento"] == "CV de Mikel. Temas: cv."
+
+
+class TestContexto:
+    def _chat(self, ix, chat, n=12):
+        ix.guardar([_doc(f"{chat}-{k}", f"mensaje {k}", fecha=f"2026-12-15T20:{k:02d}:00Z",
+                         extra={"chat": chat}) for k in range(n)])
+
+    def test_los_de_antes_y_despues_del_mismo_chat_en_orden(self):
+        ix = Indice()
+        self._chat(ix, "a")
+        self._chat(ix, "b")
+        r = ix.contexto(["a-5"], alrededor=2)["contextos"]["a-5"]
+        assert [d["id"] for d in r] == ["a-3", "a-4", "a-5", "a-6", "a-7"]
+
+    def test_en_los_bordes_no_se_inventa_nada(self):
+        ix = Indice()
+        self._chat(ix, "a", n=3)
+        assert [d["id"] for d in ix.contexto(["a-0"], 4)["contextos"]["a-0"]] == ["a-0", "a-1", "a-2"]
+
+    def test_un_correo_no_tiene_vecinos_y_lo_que_no_esta_tampoco(self):
+        ix = Indice()
+        ix.guardar([_doc("c", "un correo", fuente="correo")])
+        assert ix.contexto(["c", "no-existe"])["contextos"] == {}
+
+    def test_el_tope_manda(self):
+        ix = Indice()
+        self._chat(ix, "a", n=40)
+        assert len(ix.contexto(["a-20"], 500)["contextos"]["a-20"]) == 21

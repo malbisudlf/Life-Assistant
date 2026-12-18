@@ -67,8 +67,11 @@ categoría: casa, gimnasio, uni o fuera; nunca la zona ni coordenadas) y por dó
 - Cuando no se sabe dónde estás: «no lo sé» no se guarda como «fuera».
 - Texto de conversaciones. No hay columna donde quepa.
 
-Por teléfono el turno nunca cuenta como ajeno: allí el texto de otros no llega al modelo,
-lo lee la llamada (parches 36 y 37).
+Por teléfono los WhatsApp y las webs no llegan al modelo (los lee la llamada, parches 36
+y 37), pero `recados` y `llamadas_a_otros` sí traen lo que dijo un tercero. El teléfono no
+tiene turnos: desde que una de las de `_HERRAMIENTAS_AJENAS` contesta (o un resultado trae
+texto ajeno), **el resto de esa llamada** cuenta como ajeno (`_mcp_telefono_hay_ajeno`,
+por sesión MCP, que es una por llamada). Hasta el 2026-12-10 no contaba nunca (#346).
 
 ---
 

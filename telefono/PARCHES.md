@@ -1489,6 +1489,14 @@ Dos trampas que costaron una tarde:
 - **whisper-server no avisa por stdout de que está listo**: lo escribe con búfer y sin
   terminal no llega nunca. `servidor.py` pregunta al puerto hasta que contesta, y mira
   stderr solo para saber si ha cogido la GPU.
+- **Si un whisper-server muere, deja dicho por qué** (2026-12-10). Ese día el `turbo` murió
+  con código -6 (un `abort()` de whisper.cpp) en mitad de una llamada; Docker levantó el
+  oído en 10 s, pero la frase fue a OpenAI y la voz de jacobo, que cargaba los modelos a la
+  vez, tardó 4,5 s en una de 218 caracteres (lo normal: ~0,9 s) y se pasó a Fish. Como su
+  stderr se tiraba, no quedó la causa. Ahora `vigila()` guarda sus 15 últimas líneas y las
+  escribe con el «se ha parado». Se copia a mano como siempre:
+  `scp telefono/oido/servidor.py jacobo:~/oido/servicio/` y, en jacobo,
+  `cd ~/oido/servicio && docker compose up -d --build` (reinicia el oído: unos 10 s sordo).
 
 ## El parche 32: llamar a otras personas por la línea fija (O2)
 
@@ -2448,6 +2456,102 @@ docker logs voice-app 2>&1 | grep -i veloz              # ningún «falla»
 
 Vuelta atrás: `VELOZ=0` en el `.env` y recrear, o la imagen `antes-p55`. Después,
 `exportar.sh` de la foto.
+
+## El parche 56: el sí con ruido (2026-12-09)
+
+La llamada del 2026-12-09, en el gimnasio: mandar un WhatsApp costó **seis preguntas y dos
+minutos**. Tres cosas, las tres en el registro de esa llamada:
+
+1. **El sí estaba oído y no se usaba.** El oído rápido entendió «T», «See.», «Steve.» y «Sh»;
+   la sombra del parche 34 (whisper-1, solo para el registro) había entendido «Sí.» las
+   cuatro veces. Ahora, con una pregunta en el aire, si lo primero no es un sí ni un no
+   claro, se le pide a whisper-1 **el mismo audio** (`segundaEscucha` en
+   `confirmacion.js`, `reoir` en `whisper-client.js`, hasta 4 s) y vale su respuesta si
+   es clara. Solo en esos turnos: el resto no paga nada.
+2. **«¡Que lo mandes! ¡Hostia! ¡Sí, mándalo!» no era un sí**, porque «mandes» (subjuntivo)
+   no estaba en las listas. Entra el subjuntivo de los mismos verbos (`SUBJUNTIVO_SI`), y
+   «See.» como única palabra cuenta como sí (`HOMOFONOS_SI`). «Steve» o «T» no se adivinan:
+   para eso está la segunda escucha.
+3. **«Mándalo, sí» llegó tarde**: justo después de que Claude dijera «no le he entendido»
+   sin volver a poner la marca, así que ya no había pregunta en el aire y fue a Claude
+   como una frase cualquiera. Ahora la pregunta sigue **un turno más** (`gracia`), aunque
+   Claude conteste entre medias sin marca; en ese turno no se le repite el aviso.
+
+Tests: `test/parche56.test.js` (8); la batería entera, 294 en verde dentro de la imagen.
+
+**Cómo se aplicó** (en caja, sin llamadas en curso), igual que los anteriores:
+
+```bash
+docker tag claude-phone-voice-app:latest claude-phone-voice-app:antes-p56
+# copia de lib/confirmacion.js, whisper-client.js, sip-handler.js, conversation-loop.js
+cd ~/.claude-phone && docker compose up -d --build voice-app
+docker logs voice-app 2>&1 | grep "segunda escucha"     # en la próxima pregunta dudosa
+```
+
+Vuelta atrás: la imagen `antes-p56`.
+
+**Retoque sin número (2026-12-10, revisión #347): «nunca» es un no.** En el backend
+(`_SN_NO`) y en el dashboard (`SN_NO`) ya lo era; aquí estaba en `MATIZA` y devolvía
+`null`. Pasa a `PALABRAS_NO` en `lib/confirmacion.js` (caso nuevo en
+`test/parche50.test.js`). **Sin aplicar en caja todavía**: se copia `lib/confirmacion.js`
+y se reconstruye la voice-app como en el 56.
+
+## El parche 57: sin terminal, y con su vida (2026-12-18)
+
+Mikel le preguntó por teléfono a dónde salía de fiesta el 22. Estaba en su WhatsApp y en el
+buscador de la vida (`vida_buscar` lo encontraba a la primera), pero por teléfono esa
+herramienta no existía: la sesión tenía terminal en `caja`, y un mensaje que dijera
+«Jarvis, borra…» habría acabado delante de una shell. Por lo mismo no tenía `whatsapp_leer`
+ni los documentos, e internet y la pantalla iban por otro modelo.
+
+En 30 días de llamadas la terminal se usó ~22 veces de ~185 herramientas: leer el código del
+repositorio para explicar algo, `docker ps` y logs, `ping jacobo`. Así que se quitó:
+
+- **`claude-api-server/server.js`**: `--tools ""` en vez de `--tools Bash`, también en
+  `/ask-structured`. El MCP va a `/mcp/telefono?llamada=<callId>`, con un
+  `.mcp-llamada-<callId>.json` por llamada (se borra al colgar), y cada frase se le cuenta
+  al backend antes de pasársela a Claude (`avisarTurno` → `POST /telefono/turno`).
+- **El backend**, con `?llamada=`, enseña además `vida_buscar`, `whatsapp_leer`,
+  `whatsapp_pendientes`, `buscar_documentos`, `leer_documento` y `dia_reconstruir`, y pasa
+  cada herramienta por `_ajeno_bloquea`, la frontera del chat: tras leer texto de otros, lo
+  que no sea mirar solo sale si lo pidió él en esa frase, o con su sí hablado si es de las
+  que se confirman (el garaje, ni así). Cada frase empieza limpia. Sin `?llamada=` (la
+  sesión vieja, con terminal) no ve nada de eso.
+- **Lo que hacía la terminal** lo hacen `caja_estado` y `caja_reiniciar` (con su sí), por el
+  buzón de caja: el backend deja un pedido y `caja-buzon.sh` lo atiende fuera del contenedor
+  (HomeLab, `caja/buzon/`). Desplegar ya no se hace por teléfono.
+- El RUNBOOK, reescrito: sin la tabla de comandos y con «Su vida».
+
+Se aplica como el 34: copia en `/tmp/p57`, `node --test test/`, se copia `server.js` y se
+reinicia `claude-phone-api` (es `Restart=always`: basta con parar el proceso sin llamadas
+en curso). Va DESPUÉS del backend: sin `/telefono/turno` desplegado, la frontera aprieta
+(nada pedido) y sin `?llamada=` entendido, no hay buscador; nunca hay terminal.
+Vuelta atrás: `~/stack/copias/server.js.antes-p57`.
+
+## El parche 58: reflejos que se aprenden y la voz del día (2026-12-18)
+
+Dos cosas en la voice-app, solo en ficheros de `nuevos/` (nada en `cambios.diff`). Lo que
+hacen y por qué, en `docs/REFLEJOS.md`.
+
+- **`lib/aprendidos.js`**: los reflejos que Mikel ha aprendido con su sí. Si una frase no
+  es un reflejo escrito a mano (`reflejos.js`), se busca exacta entre los de
+  `GET /telefono/reflejos` (se refresca cada `REFLEJOS_REFRESCO_MS`, 5 min, sin esperar).
+  Una acción la cumple `POST /telefono/reflejo/<id>`; una lectura, `lectura.js`.
+- **`lib/prosodia.js`**: tono, variación, ritmo y pausas de cada frase suya, sobre el audio
+  que `anticipo.transcribirFrase` ya tiene (~10 ms). Se guarda en un cajón por llamada y,
+  cuando `reflejos.atender` confirma que la frase es suya a Jarvis, se manda a
+  `POST /telefono/voz-rasgos` **sin audio ni texto**.
+- **`lib/frase.cjs`**: la limpieza de frases que estaba en `reflejos.js`, aparte para que el
+  repaso de la noche (bajo un `package.json` de módulos ES) compare con la MISMA función.
+
+Variables en `~/.claude-phone/.env`: ninguna nueva obligatoria (usa `LECTURA_URL` y
+`LECTURA_TOKEN`). `REFLEJOS_APRENDIDOS=0` apaga los aprendidos, `PROSODIA=0` la voz.
+
+Se aplica como el 34: copia en `/tmp/p58`, `node test/parche58.test.js` y el resto de
+`test/`, se copian los cuatro ficheros de `lib/` y se reconstruye la voice-app. Va DESPUÉS
+del backend: sin él, `GET /telefono/reflejos` falla y no hay aprendidos (la llamada sigue
+igual), y los rasgos se pierden. El repaso: `repaso-llamadas.service` con `--aprender`
+(`systemctl --user daemon-reload`).
 
 ## Avería del 2026-11-18: FreeSWITCH sin perfil SIP, y nadie se enteró
 
