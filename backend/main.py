@@ -18071,7 +18071,12 @@ def _alarma_marcar_pendiente(cuando: Optional[datetime] = None) -> None:
     saltarse una alarma que otro camino acababa de apuntar.
     """
     global _alarma_siguiente
-    momento = cuando.timestamp() if cuando else time.time()
+    # Con el amanecer, lo primero que hay que hacer con una alarma es avisar ANTES de su
+    # hora. Apuntarla a su hora (como se hacía) dejaba dormir al tick hasta entonces y la
+    # alarma recién puesta sonaba a la antigua, sin aviso previo ni amanecer (la prueba del
+    # 2026-12-18). Adelantar de más no cuesta nada: el tick mira y vuelve a apuntar.
+    momento = ((cuando - timedelta(minutes=ALARMA_ANTELACION_MIN)).timestamp()
+               if cuando else time.time())
     with _alarma_lock:
         _alarma_apuntes.append((momento, time.time()))
         if _alarma_siguiente is None or momento < _alarma_siguiente:
