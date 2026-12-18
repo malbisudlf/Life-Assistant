@@ -820,6 +820,19 @@ sequence:
                   target: { entity_id: media_player.TU_ALTAVOZ }
                   data: { volume_level: "{{ (vol * (0.3 + 0.7 * repeat.index / 5)) | round(2) }}" }
                   continue_on_error: true
+      # La luz que solo obedece a Alexa, en tres órdenes de texto.
+      - sequence:
+          - action: alexa_devices.send_text_command
+            data: { device_id: TU_DEVICE_ID, text_command: "Pon led mesa al 10 por ciento" }
+            continue_on_error: true
+          - delay: { seconds: "{{ [0, (fin - now().timestamp()) / 2] | max | round(1) }}" }
+          - action: alexa_devices.send_text_command
+            data: { device_id: TU_DEVICE_ID, text_command: "Pon led mesa al 40 por ciento" }
+            continue_on_error: true
+          - delay: { seconds: "{{ [0, fin - now().timestamp()] | max | round(1) }}" }
+          - action: alexa_devices.send_text_command
+            data: { device_id: TU_DEVICE_ID, text_command: "Pon led mesa al 100 por ciento" }
+            continue_on_error: true
 ```
 
 **Cuando no suena, dónde mirar.** Hay tres piezas y cada una deja su huella:
