@@ -122,8 +122,12 @@ describe("RouterChat", () => {
     expect(screen.getByText(/9 tokens a 34,5 t\/s/)).toBeTruthy();
     const crear = llamadas.find(l => l.url.endsWith("/router/trabajos") && l.opciones.method === "POST");
     expect(JSON.parse(crear.opciones.body)).toMatchObject({ texto: "¿lista o tupla?", modo: "qwen", proyecto: "" });
-    const guardado = JSON.parse(localStorage.getItem("la_router_sesiones")).sesiones[0];
-    expect(guardado.mensajes[1]).toMatchObject({ trabajo: "abcdef012345", estado: "hecho", ruta: "qwen" });
+    // El guardado en localStorage es un efecto que corre después de pintar: sin esperar,
+    // el CI lo leía a veces antes de que escribiera (sesiones vacías).
+    await waitFor(() => {
+      const guardado = JSON.parse(localStorage.getItem("la_router_sesiones")).sesiones[0];
+      expect(guardado.mensajes[1]).toMatchObject({ trabajo: "abcdef012345", estado: "hecho", ruta: "qwen" });
+    });
   });
 
   it("al abrir se reengancha a lo que quedó en marcha, desde el último evento", async () => {
