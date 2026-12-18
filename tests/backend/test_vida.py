@@ -23,6 +23,8 @@ def vida(monkeypatch, mock_requests):
     monkeypatch.setattr(main, "VIDA_TOKEN", LLAVE)
     monkeypatch.setattr(main, "_vida_chats", {})
     monkeypatch.setattr(main, "_vida_agenda_hasta", None)
+    # El repaso de enlaces de 30 días es de una vez por arranque: aquí, ya hecho.
+    monkeypatch.setattr(main, "_vida_enlaces_repaso", True)
     return mock_requests
 
 
@@ -187,3 +189,50 @@ class TestAgendaProxima:
         vida.add("POST", "/buscar", FakeResponse({"modo": "", "palabras": [], "resultados": []}))
         main._j_vida_buscar("dentista", fuentes="agenda")
         assert vida.calls[0][2]["json"]["fuentes"] == ["agenda", "agenda_proxima"]
+
+
+class TestEnlaces:
+    PAGINA = ('<html><head><title>x</title><meta property="og:site_name" content="Bombón">'
+              '<meta property="og:title" content="Gala Deusto · martes 22">'
+              '<meta name="description" content="Entrada con dos copas"></head></html>')
+
+    @pytest.fixture(autouse=True)
+    def _limpio(self, monkeypatch):
+        monkeypatch.setattr(main, "_vida_enlaces_vistos", {})
+        monkeypatch.setattr(main, "_vida_enlaces_pasada", 0)
+        monkeypatch.setattr(main, "JARVIS_WEB", True)
+        monkeypatch.setattr(main, "url_web_permitida", lambda u: True)
+
+    def test_el_sitio_del_enlace_entra_en_el_texto(self, monkeypatch):
+        abiertas = []
+        monkeypatch.setattr(main, "_descargar", lambda u: abiertas.append(u) or (u, self.PAGINA))
+        t = main._vida_con_enlaces("vamos a esta https://entradas.ejemplo/gala-22")
+        assert t.startswith("vamos a esta https://entradas.ejemplo/gala-22 [enlace")
+        assert "Bombón: Gala Deusto · martes 22 — Entrada con dos copas" in t
+        main._vida_con_enlaces("otra vez https://entradas.ejemplo/gala-22")
+        assert abiertas == ["https://entradas.ejemplo/gala-22"]          # una sola vez
+
+    @pytest.mark.parametrize("url", [
+        "https://ejemplo.es/login?next=/", "https://ejemplo.es/reset-password/abc",
+        "https://ejemplo.es/x?token=123", "https://docs.google.com/document/d/1",
+        "https://chat.whatsapp.com/ABC", "https://ejemplo.es/confirmar?code=9"])
+    def test_lo_de_un_solo_uso_o_privado_no_se_abre(self, monkeypatch, url):
+        monkeypatch.setattr(main, "_descargar", lambda u: pytest.fail("abierto"))
+        assert main._vida_con_enlaces(f"mira {url}") == f"mira {url}"
+
+    def test_el_tope_por_pasada(self, monkeypatch):
+        monkeypatch.setattr(main, "VIDA_ENLACES_MAX", 1)
+        monkeypatch.setattr(main, "_descargar", lambda u: (u, self.PAGINA))
+        assert "[enlace" in main._vida_con_enlaces("https://a.ejemplo/1")
+        assert main._vida_con_enlaces("https://b.ejemplo/2") == "https://b.ejemplo/2"
+
+    def test_una_pagina_con_una_clave_no_entra(self, monkeypatch):
+        pagina = '<title>contraseña: hunter2hunter2</title>'
+        monkeypatch.setattr(main, "_descargar", lambda u: (u, pagina))
+        monkeypatch.setattr(main, "_texto_con_secreto", lambda t: "contraseña" in t)
+        assert main._vida_con_enlaces("https://a.ejemplo/1") == "https://a.ejemplo/1"
+
+    def test_apagado_no_abre_nada(self, monkeypatch):
+        monkeypatch.setattr(main, "VIDA_ENLACES", False)
+        monkeypatch.setattr(main, "_descargar", lambda u: pytest.fail("abierto"))
+        assert main._vida_con_enlaces("https://a.ejemplo/1") == "https://a.ejemplo/1"

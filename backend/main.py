@@ -40261,6 +40261,102 @@ def _vida_mandar(docs: list) -> int:
     return hechos
 
 
+# ── Vida: lo que hay detrás de un enlace ─────────────────────────────────────
+# «Vamos a esta» + un enlace: el sitio está en la página, no en el mensaje (2026-12-18: «¿a
+# dónde salgo el 22?» y el local solo salía en el enlace de las entradas). Al indexar un
+# WhatsApp se apunta el título y la descripción de cada enlace, lo mismo que enseña la
+# vista previa del propio WhatsApp. Con cuidado, porque abrir un enlace no es neutro:
+#   - Por `url_web_permitida` y `_descargar` (SSRF, cada salto, bytes acotados).
+#   - NUNCA lo que puede ser de un solo uso o privado: nada con token, código, login,
+#     reset o firma en la ruta o la query, ni documentos compartidos, pagos o reuniones.
+#     Abrir un enlace mágico de inicio de sesión lo gastaría.
+#   - Lo leído es de un desconocido: va al buscador como el resto (ajeno, entre corchetes)
+#     y con el mismo filtro de contraseñas.
+#   - Cada enlace una vez (caché en memoria) y como mucho VIDA_ENLACES_MAX por pasada.
+VIDA_ENLACES     = os.getenv("VIDA_ENLACES", "1") == "1"
+VIDA_ENLACES_MAX = int(os.getenv("VIDA_ENLACES_MAX", "20"))
+_URL_EN_TEXTO = re.compile(r"https?://[^\s<>\"'«»]+")
+_ENLACE_DE_UN_USO = re.compile(
+    r"token|code|codigo|key|clave|auth|login|signin|sign-in|logon|reset|passw|session|sesion|"
+    r"sig=|signature|firma|otp|magic|confirm|verif|unsubscribe|baja|invite|invit|pago|pay|"
+    r"checkout|ticket=|secret", re.I)
+_ENLACE_PRIVADO = ("docs.google.com", "drive.google.com", "forms.gle", "1drv.ms", "onedrive.live.com",
+                   "sharepoint.com", "dropbox.com", "icloud.com", "wetransfer.com", "we.tl",
+                   "wa.me", "whatsapp.com", "meet.google.com", "zoom.us", "teams.microsoft.com",
+                   "teams.live.com", "paypal.", "bizum", "revolut.", "outlook.", "live.com",
+                   "mail.google.com", "accounts.", "login.")
+_vida_enlaces_vistos: dict = {}      # url → lo que dice («» si no se pudo o no se debe)
+_vida_enlaces_pasada = 0
+_vida_enlaces_repaso = False
+VIDA_ENLACES_REPASO_MAX = 200
+
+
+def _enlace_se_puede_abrir(url: str) -> bool:
+    try:
+        partes = urlsplit(url)
+    except ValueError:
+        return False
+    host = (partes.hostname or "").lower()
+    if not host or any(p in host for p in _ENLACE_PRIVADO):
+        return False
+    return not _ENLACE_DE_UN_USO.search(partes.path + "?" + partes.query)
+
+
+def _enlace_meta(crudo: str, clave: str) -> str:
+    for patron in (rf'<meta[^>]+(?:property|name)=["\']{clave}["\'][^>]*content=["\']([^"\']*)',
+                   rf'<meta[^>]+content=["\']([^"\']*)["\'][^>]*(?:property|name)=["\']{clave}["\']'):
+        m = re.search(patron, crudo, re.I)
+        if m:
+            return html_mod.unescape(m.group(1))
+    return ""
+
+
+def _enlace_resumen(url: str) -> str:
+    """«sitio: título — descripción» de una página, o «» si no se abre (o no se debe)."""
+    global _vida_enlaces_pasada
+    if url in _vida_enlaces_vistos:
+        return _vida_enlaces_vistos[url]
+    if not _enlace_se_puede_abrir(url) or _vida_enlaces_pasada >= VIDA_ENLACES_MAX:
+        return ""
+    _vida_enlaces_pasada += 1
+    resumen = ""
+    try:
+        bajada = _descargar(url) if url_web_permitida(url) else None
+    except Exception as e:   # noqa: BLE001 — una web caída no para el índice
+        logger.info("Vida: enlace sin abrir (%s)", type(e).__name__)
+        bajada = None
+    if bajada:
+        final, crudo = bajada
+        crudo = crudo[:200_000]
+        titulo = _enlace_meta(crudo, "og:title")
+        if not titulo:
+            m = re.search(r"<title[^>]*>(.*?)</title>", crudo, re.I | re.S)
+            titulo = html_mod.unescape(m.group(1)) if m else ""
+        desc = _enlace_meta(crudo, "og:description") or _enlace_meta(crudo, "description")
+        sitio = _enlace_meta(crudo, "og:site_name") or (urlsplit(final).hostname or "")
+        titulo, desc, sitio = (" ".join(x.split())[:n] for x, n in ((titulo, 160), (desc, 300), (sitio, 60)))
+        if titulo or desc:
+            resumen = f"{sitio}: {titulo}" + (f" — {desc}" if desc else "")
+            if _texto_con_secreto(resumen):
+                resumen = ""
+    if len(_vida_enlaces_vistos) > 5000:
+        _vida_enlaces_vistos.clear()
+    _vida_enlaces_vistos[url] = resumen
+    return resumen
+
+
+def _vida_con_enlaces(texto: str) -> str:
+    """El texto de un mensaje con lo que dicen sus enlaces detrás, entre corchetes."""
+    if not VIDA_ENLACES or not JARVIS_WEB or "http" not in texto:
+        return texto
+    extra = []
+    for url in dict.fromkeys(_URL_EN_TEXTO.findall(texto)[:3]):
+        r = _enlace_resumen(url.rstrip(".,;:!?)"))
+        if r:
+            extra.append(f"[enlace, lo que dice la página de {r}]")
+    return (texto + " " + " ".join(extra)).strip() if extra else texto
+
+
 def _vida_desde(fuentes: dict, fuente: str) -> datetime:
     """Desde cuándo pedir una fuente: lo último que tiene jacobo, o VIDA_DIAS_INICIO atrás."""
     ultimo = _fecha_utc((fuentes.get(fuente) or {}).get("ultimo"))
@@ -40270,9 +40366,17 @@ def _vida_desde(fuentes: dict, fuente: str) -> datetime:
 def _vida_whatsapp(fuentes: dict) -> int:
     """Lo nuevo de cada chat de la agenda y de cada grupo, con un día de solape por si una
     pasada anterior se quedó a medias (el id estable hace que repetir no cueste nada)."""
+    global _vida_enlaces_repaso, _vida_enlaces_pasada
     base = _vida_desde(fuentes, "whatsapp") - timedelta(hours=24)
     ahora = time.time()
     total = 0
+    # Una vez por arranque, si se leen enlaces: lo de los últimos 30 días otra vez (lo que
+    # guarda el puente), para que los mensajes de antes de leer enlaces también los lleven.
+    # Mismo id, así que reescribe; y con más tope de enlaces, que es una sola vez.
+    repaso = VIDA_ENLACES and JARVIS_WEB and not _vida_enlaces_repaso
+    if repaso:
+        base = datetime.now(timezone.utc) - timedelta(days=30)
+        _vida_enlaces_pasada = -VIDA_ENLACES_REPASO_MAX
     for c in _whatsapp("GET", "/chats", {"q": "", "limite": 50}).get("chats") or []:
         chat = _wa_chat_valido(c.get("chat"))
         ultimo = _fecha_utc(c.get("ultimo"))
@@ -40280,7 +40384,7 @@ def _vida_whatsapp(fuentes: dict) -> int:
             continue
         if not chat.endswith("@g.us") and not c.get("en_agenda"):
             continue                   # de quien no está en tu agenda no se guarda nada
-        visto = _vida_chats.get(chat) or base.timestamp()
+        visto = base.timestamp() if repaso else (_vida_chats.get(chat) or base.timestamp())
         if ultimo.timestamp() <= visto:
             continue
         horas = int(min(24 * 30, max(1, (ahora - visto) / 3600 + 1)))
@@ -40294,11 +40398,14 @@ def _vida_whatsapp(fuentes: dict) -> int:
             if not texto or not hora or _texto_con_secreto(texto):
                 continue                   # una contraseña por WhatsApp no va al buscador
             quien = _wa_quien_leido(m, nombre).rstrip(":")
+            # El id, del texto tal cual: con o sin lo del enlace, es el mismo mensaje.
             docs.append({"id": _vida_id("wa:", chat, m.get("hora"), texto), "fuente": "whatsapp",
-                         "fecha": _vida_iso(hora), "titulo": nombre, "texto": texto,
+                         "fecha": _vida_iso(hora), "titulo": nombre, "texto": _vida_con_enlaces(texto),
                          "quien": quien, "extra": {"chat": chat}})
         total += _vida_mandar(docs)
         _vida_chats[chat] = ultimo.timestamp()
+    if repaso:
+        _vida_enlaces_repaso = True
     return total
 
 
@@ -40937,6 +41044,8 @@ def _documento_leer(ident: str) -> dict:
 
 def _vida_pasada() -> dict:
     """Una vuelta por todas las fuentes. Una que falla no para a las demás."""
+    global _vida_enlaces_pasada
+    _vida_enlaces_pasada = 0
     fuentes = _vida("/salud").get("fuentes") or {}
     hechos: dict = {}
     trabajos = [("whatsapp", lambda: _vida_whatsapp(fuentes) if _whatsapp_configurado() else 0),

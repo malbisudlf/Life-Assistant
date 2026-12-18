@@ -202,6 +202,26 @@ con unos cincuenta mil documentos, son unos minutos.
   `whatsapp_leer`…) siguen, para lo que ya se sabe dónde está y para lo que vive solo en
   vivo (OneDrive recién subido, el chat de hace un minuto).
 
+## Lo que hay detrás de un enlace (2026-12-18)
+
+«Vamos a esta» y un enlace: el sitio está en la página, no en el mensaje. Ese día Jarvis
+contestó que la gala del 22 era «en el ITUR», que es quien vendía las entradas, porque el
+local solo salía en el enlace. Desde entonces, al indexar un WhatsApp se apunta detrás del
+texto `[enlace, lo que dice la página de <sitio>: <título> — <descripción>]`, lo mismo que
+enseña la vista previa del propio WhatsApp (`_vida_con_enlaces`). Las reglas:
+
+- Por `url_web_permitida` y `_descargar`, las del acceso a internet (SSRF en cada salto,
+  bytes acotados). Sin `JARVIS_WEB` no se abre nada.
+- **Nunca lo que puede ser de un solo uso o privado**: nada con login, token, código,
+  reset o firma en la dirección, ni documentos compartidos, pagos, invitaciones o
+  reuniones (`_ENLACE_DE_UN_USO`, `_ENLACE_PRIVADO`). Abrir un enlace mágico lo gastaría.
+- Lo leído es de un desconocido: va al buscador como el resto, ajeno, y con el filtro de
+  contraseñas.
+- Cada enlace una vez (caché en memoria) y como mucho `VIDA_ENLACES_MAX` por pasada. Al
+  arrancar, una vez, se repasan los últimos 30 días de WhatsApp (lo que guarda el puente)
+  con un tope de 200, para que los mensajes de antes también lo lleven: el id no cambia,
+  así que se reescriben.
+
 ## Lo que falta
 
 - **WhatsApp en el catálogo** (segunda fase): hoy el puente guarda el texto 30 días y de un
