@@ -40200,12 +40200,16 @@ _VIDA_ETIQUETAS = {"whatsapp": "WhatsApp", "correo": "correo recibido",
                    "correo_enviado": "correo enviado", "agenda": "calendario", "ideas": "idea",
                    "archivo": "archivo de OneDrive", "adjunto": "adjunto de un correo",
                    "cronica": "crónica de su vida (lo que pasó ese mes o ese año)",
-                   "foto": "foto (descrita por un modelo de visión)"}
+                   "foto": "foto (descrita por un modelo de visión)",
+                   "agenda_proxima": "calendario (cita que aún no ha llegado)"}
 _vida_lock     = threading.Lock()
 _vida_corriendo = False
 _vida_ultima   = 0.0
 _vida_chats: dict = {}              # chat → instante del último mensaje ya mandado
 _vida_agenda_hasta: Optional[datetime] = None
+_vida_proxima_ultima = 0.0
+VIDA_PROXIMA_DIAS = 120      # cuánto futuro se apunta en el buscador
+VIDA_PROXIMA_CADA_S = 3600   # cada cuánto se repasa (una petición a Graph, con sus páginas)
 
 
 class VidaNoContesta(Exception):
@@ -40585,6 +40589,39 @@ def _vida_agenda(fuentes: dict) -> int:
     return total
 
 
+def _vida_agenda_proxima(fuentes: dict) -> int:
+    """Fase 3 (2026-12-18): lo que AÚN no ha pasado también se busca. «¿Cuándo es la cena de
+    Navidad?», «¿qué día tengo el dentista?»: la agenda futura entera, de cuatro meses,
+    repasada cada hora y PODADA con su pasada (una cita movida o anulada desaparece). Va en
+    su propia fuente, `agenda_proxima`, porque la poda borra lo que no se vio y no puede
+    llevarse por delante las citas pasadas de `agenda`; cuando una llega, sale de aquí sola
+    y la apunta `_vida_agenda` como siempre."""
+    global _vida_proxima_ultima
+    if time.time() - _vida_proxima_ultima < VIDA_PROXIMA_CADA_S:
+        return 0
+    ahora = datetime.now(timezone.utc)
+    r = _eventos_entre(_vida_iso(ahora), _vida_iso(ahora + timedelta(days=VIDA_PROXIMA_DIAS)),
+                       CALENDARIO_PAGINAS_MAX)
+    if isinstance(r, dict) and r.get("error"):
+        return 0
+    pasada = ahora.strftime("%Y%m%d%H%M%S")
+    docs = []
+    for ev in _sin_error(r, "events"):
+        inicio = _fecha_utc(ev.get("start"))
+        if not inicio or not ev.get("id"):
+            continue
+        titulo, oculto = _titulo_de_evento(ev)
+        lugar = "" if oculto else str(ev.get("location") or "")
+        docs.append({"id": _vida_id("ap:", ev["id"], ev.get("start")), "fuente": "agenda_proxima",
+                     "fecha": _vida_iso(inicio), "titulo": titulo[:200],
+                     "texto": lugar[:200] or titulo[:200], "extra": {"pasada": pasada}})
+    total = _vida_mandar(docs)
+    if docs:     # una respuesta vacía de Graph no puede vaciar el futuro: se poda con algo
+        _vida("/podar", {"fuente": "agenda_proxima", "pasada": pasada})
+    _vida_proxima_ultima = time.time()
+    return total
+
+
 def _vida_ideas(fuentes: dict) -> int:
     desde = _vida_desde(fuentes, "ideas") - timedelta(hours=1)
     ideas = get_ideas(credentials=None)
@@ -40907,6 +40944,7 @@ def _vida_pasada() -> dict:
                 ("correo", lambda: _vida_correo(fuentes, "inbox", "correo")),
                 ("correo_enviado", lambda: _vida_correo(fuentes, "sentitems", "correo_enviado")),
                 ("agenda", lambda: _vida_agenda(fuentes)),
+                ("agenda_proxima", lambda: _vida_agenda_proxima(fuentes)),
                 ("ideas", lambda: _vida_ideas(fuentes)),
                 ("archivos", lambda: _vida_archivos(fuentes)),
                 ("adjuntos", lambda: _vida_adjuntos(fuentes)),
@@ -41119,6 +41157,8 @@ def _j_vida_buscar(palabras: str, fuentes: str = "", desde: str = "", hasta: str
     lista = [f.strip() for f in str(fuentes or "").replace(" ", ",").split(",") if f.strip()]
     if "correo" in lista:
         lista.append("correo_enviado")
+    if "agenda" in lista:
+        lista.append("agenda_proxima")
     for nombre, valor in (("desde", desde), ("hasta", hasta)):
         if valor and not re.match(r"^\d{4}-\d{2}-\d{2}$", str(valor)):
             return {"ok": False, "error": f"«{nombre}» va como YYYY-MM-DD."}
@@ -45465,9 +45505,11 @@ _JARVIS_HERRAMIENTAS = {
     "vida_buscar": {
         "confirmar":     False,
         "fn":            _j_vida_buscar,
-        "descripcion":   "Busca en su pasado y en TODO lo que tiene: WhatsApp (también los de "
+        "descripcion":   "LA búsqueda única: si no sabes en qué sitio está algo suyo, empieza "
+                         "aquí, que mira en todos a la vez y entiende el sentido, no solo las "
+                         "palabras. Busca en su pasado, en lo que viene y en TODO lo que tiene: WhatsApp (también los de "
                          "hace meses, que el puente ya olvidó), correos recibidos y enviados, citas "
-                         "que ya pasaron, ideas, y el catálogo de sus archivos de OneDrive y de los "
+                         "que ya pasaron y las que vienen (cuatro meses), ideas, y el catálogo de sus archivos de OneDrive y de los "
                          "adjuntos de sus correos (con lo que dicen, resumido, y dónde están). "
                          "Para «¿qué le regalé a mi madre?», «¿dónde cené con Ane en Bilbao?», "
                          "«¿dónde está el PDF que me mandó mi padre sobre Microsoft?», "
@@ -45483,7 +45525,7 @@ _JARVIS_HERRAMIENTAS = {
                                        "description": "Palabras clave y sinónimos, sin frases."},
                           "fuentes":  {"type": "string",
                                        "description": "Para acotar: whatsapp, correo, agenda, "
-                                                      "ideas, archivo, adjunto, cronica, foto "
+                                                      "agenda_proxima (lo que viene), ideas, archivo, adjunto, cronica, foto "
                                                       "(separadas por comas). Vacío = todas."},
                           "desde":    {"type": "string", "description": "YYYY-MM-DD, opcional."},
                           "hasta":    {"type": "string", "description": "YYYY-MM-DD, opcional."},

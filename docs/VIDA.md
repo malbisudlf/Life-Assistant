@@ -189,6 +189,19 @@ cerebro, se añaden a mano: el servicio `significado`, `SIGNIFICADO_URL` y los 7
 `docker compose up -d --build`. `GET /salud` dice cuántos vectores hay; la primera pasada,
 con unos cincuenta mil documentos, son unos minutos.
 
+## Lo que viene, y una sola búsqueda (fase 3, 2026-12-18)
+
+- **La agenda futura**, cuatro meses (`VIDA_PROXIMA_DIAS`), en su propia fuente
+  `agenda_proxima`: se repasa cada hora y se poda con su pasada, así que una cita movida o
+  anulada desaparece. Va aparte de `agenda` porque la poda borra lo que no se vio en la
+  pasada y no puede llevarse las citas que ya pasaron; cuando una llega, sale de aquí y la
+  apunta `_vida_agenda`. Buscar con `fuentes=agenda` mira las dos. Una respuesta vacía de
+  Graph no poda nada.
+- **Una sola búsqueda**: `vida_buscar` se anuncia como LA búsqueda cuando no se sabe dónde
+  está algo. Las herramientas de cada sitio (`buscar_documentos`, `agenda_pasada`,
+  `whatsapp_leer`…) siguen, para lo que ya se sabe dónde está y para lo que vive solo en
+  vivo (OneDrive recién subido, el chat de hace un minuto).
+
 ## Lo que falta
 
 - **WhatsApp en el catálogo** (segunda fase): hoy el puente guarda el texto 30 días y de un

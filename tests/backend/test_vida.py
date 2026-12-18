@@ -153,9 +153,37 @@ class TestAlimentar:
         monkeypatch.setattr(main, "VIDA_FUENTES", frozenset({"agenda", "ideas"}))
         monkeypatch.setattr(main, "_vida_agenda", lambda f: 1 / 0)
         monkeypatch.setattr(main, "_vida_ideas", lambda f: 2)
-        assert main._vida_pasada() == {"ideas": 2}
+        monkeypatch.setattr(main, "_vida_agenda_proxima", lambda f: 0)
+        assert main._vida_pasada() == {"agenda_proxima": 0, "ideas": 2}
 
     def test_sin_configurar_no_se_lanza(self, monkeypatch):
         monkeypatch.setattr(main, "VIDA_URL", "")
         monkeypatch.setattr(main.threading, "Thread", lambda *a, **k: pytest.fail("hilo"))
         main._vida_lanzar()
+
+
+class TestAgendaProxima:
+    def test_lo_que_viene_se_apunta_y_se_poda(self, vida, monkeypatch):
+        monkeypatch.setattr(main, "_vida_proxima_ultima", 0.0)
+        monkeypatch.setattr(main, "_eventos_entre", lambda a, b, p: {"events": [
+            {"id": "ev1", "start": "2026-12-22T19:00:00Z", "subject": "Gala Deusto", "location": "ITUR"}]})
+        vida.add("POST", "/indexar", FakeResponse({"guardados": 1}))
+        vida.add("POST", "/podar", FakeResponse({"borrados": 0}))
+        assert main._vida_agenda_proxima({}) == 1
+        (doc,) = _enviados(vida)
+        assert doc["fuente"] == "agenda_proxima" and doc["texto"] == "ITUR"
+        podar = [kw["json"] for (m, u, kw) in vida.calls if u.endswith("/podar")]
+        assert podar == [{"fuente": "agenda_proxima", "pasada": doc["extra"]["pasada"]}]
+        # Y no vuelve a preguntar a Graph hasta dentro de una hora.
+        assert main._vida_agenda_proxima({}) == 0
+
+    def test_sin_citas_no_se_poda(self, vida, monkeypatch):
+        monkeypatch.setattr(main, "_vida_proxima_ultima", 0.0)
+        monkeypatch.setattr(main, "_eventos_entre", lambda a, b, p: {"events": []})
+        main._vida_agenda_proxima({})
+        assert not [u for (m, u, kw) in vida.calls if u.endswith("/podar")]
+
+    def test_buscar_en_la_agenda_incluye_lo_que_viene(self, vida):
+        vida.add("POST", "/buscar", FakeResponse({"modo": "", "palabras": [], "resultados": []}))
+        main._j_vida_buscar("dentista", fuentes="agenda")
+        assert vida.calls[0][2]["json"]["fuentes"] == ["agenda", "agenda_proxima"]
