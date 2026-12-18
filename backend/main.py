@@ -18023,6 +18023,16 @@ ALARMA_ALTAVOZ      = os.getenv("ALARMA_ALTAVOZ", "")
 ALARMA_NO_MOLESTAR  = os.getenv("ALARMA_NO_MOLESTAR", "")
 # «5 minutos más»: cuánto se calla una alarma que está sonando antes de volver a empezar.
 ALARMA_POSPONER_MIN = int(os.getenv("ALARMA_POSPONER_MIN", "5"))
+# El amanecer (2026-12-18): la alarma de Jarvis es la principal, así que «despiértame a las
+# 8» quiere decir que a las 8 SUENA la música, no que a las 8 empiece el aviso. El aviso al
+# móvil sale ALARMA_ANTELACION_MIN antes (7:58) y la primera escalada cae a la hora justa.
+# 0 vuelve a lo de antes: aviso a la hora y casa dos minutos después.
+ALARMA_ANTELACION_MIN = max(0, int(os.getenv("ALARMA_ANTELACION_MIN", "2")))
+# Mientras tanto, el script de HA que sube las luces poco a poco hasta la hora y pone la
+# música ALARMA_MUSICA_ANTES_SEG antes, subiendo el volumen hasta ALARMA_VOLUMEN. Vacío:
+# sin amanecer (el aviso se adelanta igual). Es un `script.` de la casa: va por variable.
+ALARMA_AMANECER       = os.getenv("ALARMA_AMANECER", "").strip()
+ALARMA_MUSICA_ANTES_SEG = max(0, int(os.getenv("ALARMA_MUSICA_ANTES_SEG", "30")))
 # Los estados en los que una alarma todavía tiene algo pendiente que hacer. `pospuesta`
 # es «5 minutos más»: callada, con la hora de volver a sonar en `avisado_at` (ver
 # `_alarma_posponer`).
@@ -18227,7 +18237,44 @@ def _alarma_callar() -> None:
     global _alarma_sonando
     with _alarma_lock:
         _alarma_sonando = None
+    _alarma_parar_amanecer()
     _alarma_parar_musica()
+
+
+def _alarma_amanecer_listo() -> bool:
+    """Hay amanecer si hay script y HA en directo. Va solo en directo porque el script
+    necesita la cuenta atrás exacta (variables), que la cola de órdenes no sabe llevar; y
+    sin él la alarma suena igual, solo que sin luces graduales."""
+    return ALARMA_AMANECER.startswith("script.") and _ha_directo()
+
+
+def _alarma_amanecer(fila: dict, ahora: datetime) -> None:
+    """Lanza el amanecer: luces de poco a mucho hasta la hora y la música antes."""
+    cuando = _alarma_cuando(fila)
+    if cuando is None or not _alarma_amanecer_listo():
+        return
+    segundos = int(min(600, max(0, (cuando - ahora).total_seconds())))
+    try:
+        resultado, _estado, detalle = _ha_llamar_servicio(
+            "script.turn_on", ALARMA_AMANECER,
+            {"variables": {"segundos": segundos, "musica_antes": ALARMA_MUSICA_ANTES_SEG,
+                           "volumen": ALARMA_VOLUMEN}})
+        if resultado != _HA_HECHA:
+            logger.warning("Alarma %s: el amanecer no ha arrancado (%s)", fila.get("id"), detalle)
+    except Exception as e:
+        # El amanecer adorna la alarma; que falle no puede impedir que suene.
+        logger.warning("Alarma %s: el amanecer ha fallado (%s)", fila.get("id"), type(e).__name__)
+
+
+def _alarma_parar_amanecer() -> None:
+    """Si dices que estás despierto a las 7:59, ni sigue subiendo la luz ni empieza la
+    música. `turn_off` de un script parado no hace nada, así que no hace falta saber si iba."""
+    if not _alarma_amanecer_listo():
+        return
+    try:
+        _ha_llamar_servicio("script.turn_off", ALARMA_AMANECER, {})
+    except Exception as e:
+        logger.warning("Alarma: no se pudo parar el amanecer (%s)", type(e).__name__)
 
 
 def _alarma_fuera_de_casa() -> Optional[str]:
@@ -18320,8 +18367,10 @@ def _correr_alarmas() -> dict:
             continue
 
         if estado == "armada":
-            if cuando > ahora:
-                siguiente = cuando if siguiente is None or cuando < siguiente else siguiente
+            # Con el amanecer, el aviso sale ALARMA_ANTELACION_MIN antes de la hora.
+            aviso = cuando - timedelta(minutes=ALARMA_ANTELACION_MIN)
+            if aviso > ahora:
+                siguiente = aviso if siguiente is None or aviso < siguiente else siguiente
                 continue
             # «Déjame dormir»: hoy no toca. Va antes que el «no pudo sonar» — una alarma
             # que pediste saltarte no tiene nada que contar aunque a su hora no hubiera
@@ -18335,11 +18384,15 @@ def _correr_alarmas() -> dict:
             if (ahora - cuando).total_seconds() >= ALARMA_MAX_MIN * 60:
                 _alarma_no_pudo_sonar(fila, ahora)
                 continue
+            # Avisada antes de su hora, `avisado_at` es la hora menos la espera: así la
+            # primera escalada cae justo a la hora de la alarma, sea cual sea el segundo
+            # del minuto en que el sondeo de HA trajo el aviso.
+            avisado = (cuando - timedelta(minutes=ALARMA_ESPERA_MIN)) if ahora < cuando else ahora
             if not _alarma_reservar(fila, "armada", {"estado": "avisada",
-                                                     "avisado_at": ahora.isoformat()}):
+                                                     "avisado_at": avisado.isoformat()}):
                 continue
-            _alarma_avisar(fila, ahora)
-            siguiente = ahora + timedelta(minutes=ALARMA_ESPERA_MIN)
+            _alarma_avisar(fila, ahora, amanecer=ahora < cuando)
+            siguiente = max(ahora, avisado + timedelta(minutes=ALARMA_ESPERA_MIN))
             continue
 
         # Ya avisada: o se rinde, o toca insistir, o todavía se le da margen.
@@ -18419,15 +18472,26 @@ def _alarma_acciones(rid: str) -> list:
              "title": f"{ALARMA_POSPONER_MIN} min más"}]
 
 
-def _alarma_avisar(fila: dict, ahora: datetime) -> None:
-    """El primer toque: la notificación con el botón «Estoy despierto»."""
+def _alarma_avisar(fila: dict, ahora: datetime, amanecer: bool = False) -> None:
+    """El primer toque: la notificación con el botón «Estoy despierto».
+
+    Con `amanecer` (avisada antes de su hora), además empieza a clarear el cuarto, si
+    estás en casa: ahí duerme más gente y fuera no hay nadie a quien despertar.
+    """
     rid = str(fila.get("id") or "")
     _alarma_preparar_altavoz()
+    cuando = _alarma_cuando(fila)
+    if amanecer and cuando:
+        if _alarma_fuera_de_casa() is None:
+            _alarma_amanecer(fila, ahora)
+        luego = (f"A las {cuando.astimezone(LOCAL_TZ).strftime('%H:%M')} suena la música "
+                 f"si no confirmas")
+    else:
+        luego = f"Si no confirmas, en {ALARMA_ESPERA_MIN} minutos te despierta Alexa"
     try:
         _notificar(
             f"⏰ {_alarma_texto(fila)}",
-            f"{_alarma_texto(fila)}.\n\nSi no confirmas, en {ALARMA_ESPERA_MIN} minutos "
-            f"te despierta Alexa.\n\n— Jarvis",
+            f"{_alarma_texto(fila)}.\n\n{luego}.\n\n— Jarvis",
             aviso_id=rid,
             acciones=_alarma_acciones(rid),
             # Aviso normal, no crítico: el crítico se salta el silencio del móvil y eso

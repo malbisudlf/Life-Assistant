@@ -48,6 +48,40 @@ Y si la alarma se repite, `confirmada` y `rendida` no son el final: vuelve sola 
 - **`cancelada`**: la quitaste. Cancelar **cambia el estado, no borra la fila** — una
   alarma que sonó y escaló es parte de por qué la casa hizo ruido a las 8:32.
 
+### El amanecer: la de Jarvis es la principal (2026-12-18)
+
+Desde diciembre Mikel usa la alarma de Jarvis como despertador, no como red. Así que
+«despiértame a las 8» quiere decir que **a las 8 suena la música**, y lo de antes de esa
+hora prepara el despertar en vez de llegar tarde:
+
+```
+7:58:00  aviso al móvil («A las 08:00 suena la música si no confirmas») y empieza a clarear
+7:59:30  entra la música en el Echo, flojita, y sube hasta ALARMA_VOLUMEN
+8:00:00  luces al 100 % y, si no has confirmado, la escalada de siempre (anuncio, led mesa)
+8:02     insistencia, cada ALARMA_ESPERA_MIN, hasta confirmar o rendirse
+```
+
+- **El aviso sale `ALARMA_ANTELACION_MIN` antes** (2; con 0 vuelve a ser como antes: aviso
+  a la hora y casa dos minutos después). Al avisar antes de la hora, `avisado_at` se apunta
+  como la hora menos `ALARMA_ESPERA_MIN`, no como «ahora»: el sondeo de HA trae el aviso en
+  cualquier segundo de las 7:58, y así la primera escalada cae a las 8:00 y no a las 8:00 y
+  pico más otro minuto de sondeo.
+- **Las luces y la música las hace un script de HA** (`ALARMA_AMANECER`, el
+  `script.la_amanecer` de `docs/HOME_ASSISTANT_JARVIS.md`), que el backend lanza **en
+  directo** con la cuenta atrás exacta (`segundos`, `musica_antes` =
+  `ALARMA_MUSICA_ANTES_SEG`, `volumen`). El tick va a 60 s y no sabe medir medio minuto; el
+  script sí. Sin HA en directo o sin la variable no hay amanecer, y la alarma suena igual.
+- **Solo las luces que estaban apagadas**, en 12 escalones con curva cuadrática (1 %, 3 %,
+  6 %… 100 %): la luz de la mesa (Govee) no admite `transition`. Y solo si estás en casa,
+  como la escalada.
+- **Decir que estás despierto lo para** por cualquiera de los cuatro caminos:
+  `_alarma_callar` manda `script.turn_off` además de parar la música. Confirmar a las 7:59
+  es no oír la canción.
+- **La escalada no repite la canción**: el paso de `play_media` va con la condición de que
+  el Echo no esté ya sonando.
+- Una alarma que se avisa **ya pasada su hora** (backend caído, o «5 min más») no amanece:
+  ahí no hay nada que preparar.
+
 ### Las que se repiten («todos los lunes»)
 
 Una alarma semanal es **una sola fila** con la columna `repetir` (texto: los días ISO
@@ -373,6 +407,9 @@ rendida es historia, y cambiarla reescribiría por qué la casa hizo ruido a las
 | `ALARMA_VOLUMEN` | `0.35` | A cuánto se pone el altavoz antes de hablar |
 | `ALARMA_ALTAVOZ` | — | El `media_player` del cuarto. Vacío: no se prepara el altavoz |
 | `ALARMA_NO_MOLESTAR` | — | El `switch` de "no molestar" de ese altavoz |
+| `ALARMA_ANTELACION_MIN` | `2` | Cuánto antes de la hora sale el aviso; la primera escalada cae a la hora justa. 0: como antes |
+| `ALARMA_AMANECER` | — | El `script.` de HA del amanecer. Vacío: sin luces graduales ni música previa |
+| `ALARMA_MUSICA_ANTES_SEG` | `30` | Segundos antes de la hora en que entra la música del amanecer |
 | `ALARMA_ENTRENO_TITULO` | — | Texto del título del evento que pone la alarma sola. Vacío: apagado |
 | `ALARMA_ENTRENO_HORA` | `07:15` | Hora a la que tiene que empezar ese evento |
 | `ALARMA_ENTRENO_ALARMA` | `06:45` | Hora de la alarma que se pone ese día |
