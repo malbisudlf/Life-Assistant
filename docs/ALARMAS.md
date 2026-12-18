@@ -73,7 +73,12 @@ hora prepara el despertar en vez de llegar tarde:
   script sí. Sin HA en directo o sin la variable no hay amanecer, y la alarma suena igual.
 - **Solo las luces que estaban apagadas**, en 12 escalones con curva cuadrática (1 %, 3 %,
   6 %… 100 %): la luz de la mesa (Govee) no admite `transition`. Y solo si estás en casa,
-  como la escalada.
+  como la escalada. **«Led mesa»**, la principal, solo obedece a Alexa: va en tres
+  órdenes de texto (10 %, 40 % y 100 %), sin poder saber si estaba encendida.
+- Probado el 2026-12-18 con una alarma de prueba: luz del 1 % al 100 % en dos minutos,
+  canción a los 90 s con el volumen de 0,10 a 0,35, escalada a la hora en punto. La
+  primera prueba destapó que una alarma recién puesta apuntaba el reloj del tick a su
+  hora y sonaba a la antigua; ahora `_alarma_marcar_pendiente` resta la antelación.
 - **Decir que estás despierto lo para** por cualquiera de los cuatro caminos:
   `_alarma_callar` manda `script.turn_off` además de parar la música. Confirmar a las 7:59
   es no oír la canción.
