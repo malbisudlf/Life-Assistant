@@ -175,3 +175,87 @@ class TestEnElIndice:
         assert ix.pendientes_vector() == [] and ix.n_vectores() == 0
         assert ix.buscar("fiesta", vector=_e(1))["modo"] == "todas"
         assert vectores is not None
+
+
+# ── El servidor: el trabajador de fondo y la búsqueda con el modelo ──────────
+import asyncio  # noqa: E402
+import importlib.util  # noqa: E402
+
+aiohttp = pytest.importorskip("aiohttp")
+from aiohttp import web  # noqa: E402
+from aiohttp.test_utils import TestClient, TestServer  # noqa: E402
+
+
+def _servidor(monkeypatch, url):
+    ruta = os.path.join(os.path.dirname(__file__), "..", "..", "vida", "servidor.py")
+    spec = importlib.util.spec_from_file_location("vida_servidor_prueba", ruta)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    monkeypatch.setattr(mod, "SIGNIFICADO_URL", url)
+    monkeypatch.setattr(mod, "TOKEN", "")
+    monkeypatch.setattr(mod, "SIGNIFICADO_PAUSA_S", 0.0)
+    return mod
+
+
+def _modelo_falso(llamadas, caido=False):
+    """Un llama-server de mentira: el vector de un texto es e_1 si habla de salir, e_2 si no."""
+    async def embeddings(request):
+        datos = await request.json()
+        llamadas.append(list(datos["input"]))
+        if caido:
+            return web.json_response({}, status=503)
+        return web.json_response({"data": [
+            {"index": k, "embedding": _e(1 if ("salimos" in t or "dónde salgo" in t) else 2).tolist()}
+            for k, t in enumerate(datos["input"])]})
+    app = web.Application()
+    app.router.add_post("/v1/embeddings", embeddings)
+    return app
+
+
+class TestServidor:
+    def test_el_trabajador_vectoriza_y_la_busqueda_usa_el_significado(self, monkeypatch):
+        async def prueba():
+            llamadas = []
+            modelo = TestServer(_modelo_falso(llamadas))
+            await modelo.start_server()
+            mod = _servidor(monkeypatch, str(modelo.make_url("")).rstrip("/"))
+            ix = Indice()
+            ix.guardar([_doc("itur", "el martes salimos al ITUR"), _doc("pan", "compra pan")])
+            cliente = TestClient(TestServer(mod.crear_app(ix)))
+            await cliente.start_server()
+            for _ in range(50):
+                if ix.n_vectores() == 2:
+                    break
+                await asyncio.sleep(0.05)
+            assert ix.n_vectores() == 2
+            r = await (await cliente.post("/buscar", json={"consulta": "¿a dónde salgo el 22?"})).json()
+            assert [x["id"] for x in r["resultados"]] == ["itur"] and "significado" in r["modo"]
+            salud = await (await cliente.get("/salud")).json()
+            assert salud["vectores"] == 2
+            await cliente.close()
+            await modelo.close()
+        asyncio.run(prueba())
+
+    def test_con_el_modelo_caido_se_busca_por_palabras(self, monkeypatch):
+        async def prueba():
+            modelo = TestServer(_modelo_falso([], caido=True))
+            await modelo.start_server()
+            mod = _servidor(monkeypatch, str(modelo.make_url("")).rstrip("/"))
+            ix = Indice()
+            ix.guardar([_doc("pan", "compra pan")])
+            cliente = TestClient(TestServer(mod.crear_app(ix)))
+            await cliente.start_server()
+            r = await (await cliente.post("/buscar", json={"consulta": "pan"})).json()
+            assert [x["id"] for x in r["resultados"]] == ["pan"] and r["modo"] == "todas"
+            await cliente.close()
+            await modelo.close()
+        asyncio.run(prueba())
+
+    def test_sin_url_no_hay_trabajador(self, monkeypatch):
+        async def prueba():
+            mod = _servidor(monkeypatch, "")
+            cliente = TestClient(TestServer(mod.crear_app(Indice())))
+            await cliente.start_server()
+            assert cliente.server.app.get("trabajador") is None
+            await cliente.close()
+        asyncio.run(prueba())

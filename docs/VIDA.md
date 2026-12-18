@@ -163,6 +163,32 @@ mensajes de antes y de después del mismo chat (como mucho 10 por lado; índice
 misma marca de siempre: «TÚ» lo escribió él y lo demás va entre corchetes. Si jacobo aún
 no tiene `/contexto`, lo encontrado sale sin ella.
 
+## Por significado (fase 2, 2026-12-18)
+
+Hasta aquí se buscaba solo por palabras: «¿a dónde salgo el 22?» no encuentra «el martes
+vamos al ITUR» si Jarvis no acierta con «ITUR». Ahora cada documento tiene además su
+**vector** de bge-m3 (multilingüe, 1024 dimensiones) y `buscar` mezcla las dos listas por
+puestos (Reciprocal Rank Fusion, `vida/vectores.py`). Lo que entra solo por significado lo
+dice `modo` (`…+significado`), y por debajo de un parecido de 0,42 no entra nada: mejor
+ninguna sugerencia que ruido.
+
+- **El modelo** corre en la RX 580 (servicio `significado` del compose, llama.cpp por
+  Vulkan, como la visión), no en la P100, que la ocupa Qwen, y no en la CPU: jacobo va justo
+  de RAM. Sin puerto en el host: solo lo ve `vida`.
+- **Los vectores** se guardan en la tabla `vectores` (int8, ~1 KB por documento) y se
+  cargan en memoria al arrancar (~50 MB con cincuenta mil). Un trabajador de fondo de
+  `servidor.py` calcula los que faltan de 16 en 16, los más nuevos antes; lo que cambia de
+  texto (un resumen nuevo del taller) pierde el suyo y vuelve a la cola.
+- **La consulta** espera al modelo 1,5 s como mucho (`SIGNIFICADO_CONSULTA_S`); si tarda o
+  no está, se busca solo por palabras, como antes. El backend no cambia.
+
+Ponerlo en marcha en jacobo: bajar `bge-m3-q8_0.gguf` (`ggml-org/bge-m3-Q8_0-GGUF` en
+Hugging Face, 635 MB) a `~/vida/modelos/`, copiar `indice.py`, `servidor.py`,
+`vectores.py`, el `Dockerfile` y los cambios del compose (si allí está también el
+cerebro, se añaden a mano: el servicio `significado`, `SIGNIFICADO_URL` y los 768 MB) y
+`docker compose up -d --build`. `GET /salud` dice cuántos vectores hay; la primera pasada,
+con unos cincuenta mil documentos, son unos minutos.
+
 ## Lo que falta
 
 - **WhatsApp en el catálogo** (segunda fase): hoy el puente guarda el texto 30 días y de un
