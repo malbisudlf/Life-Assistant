@@ -269,8 +269,11 @@ class Indice:
             if not viejos:
                 continue
             fuera = []
-            for f in self._db.execute(f"select id, fuente, titulo, quien, texto from docs where id in ({marcas})",
-                                      list(viejos)):
+            # Las marcas, de los que tienen vector, no del trozo entero: si no, sqlite
+            # rechaza el lote entero («400 marcas, 385 valores») y nada se reindexa.
+            con_vector = list(viejos)
+            for f in self._db.execute("select id, fuente, titulo, quien, texto from docs where id in (%s)"
+                                      % ",".join("?" * len(con_vector)), con_vector):
                 if vectores.huella(vectores.texto_para_vector(dict(f))) != viejos[f["id"]]:
                     fuera.append(f["id"])
             if fuera:

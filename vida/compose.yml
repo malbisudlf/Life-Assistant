@@ -54,6 +54,13 @@ services:
       - /dev/dri:/dev/dri
     volumes:
       - ${HOME}/vida/modelos:/modelos:ro
+    # El de la imagen mira el 8080, y aquí escucha en el 8098: sin esto sale «unhealthy».
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:8098/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
     mem_limit: 1g
     logging:
       driver: json-file

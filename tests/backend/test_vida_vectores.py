@@ -146,6 +146,16 @@ class TestEnElIndice:
         ix.guardar([_doc("a", "dos")])                     # otro texto: a recalcular
         assert ix.n_vectores() == 0 and [p[0] for p in ix.pendientes_vector()] == ["a"]
 
+    def test_un_lote_con_y_sin_vector_se_guarda(self):
+        # El fallo del 2026-12-18: si solo una parte del lote tenía vector, las marcas
+        # salían del lote entero y sqlite rechazaba el /indexar con un 500.
+        ix = Indice()
+        ix.guardar([_doc("a", "uno"), _doc("b", "dos")])
+        self._vectorizar(ix, {"a": _e(1), "b": _e(2)})
+        r = ix.guardar([_doc("a", "uno cambiado"), _doc("b", "dos"), _doc("c", "nuevo")])
+        assert r["guardados"] == 3
+        assert ix.n_vectores() == 1 and sorted(p[0] for p in ix.pendientes_vector()) == ["a", "c"]
+
     def test_un_vector_de_un_texto_viejo_no_se_guarda(self):
         ix = Indice()
         ix.guardar([_doc("a", "uno")])
