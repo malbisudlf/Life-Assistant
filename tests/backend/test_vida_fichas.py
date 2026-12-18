@@ -55,7 +55,7 @@ def test_sin_cerebro_solo_los_remitentes(tmp_path):
     ix.guardar([_doc("w1", "hola", quien="otro: Ane")])
     res = [{"id": "w1", "quien": "[otro: Ane]", "fragmento": "en Bilbao"}]
     assert ix.leer(fichas, res, None) == [
-        {"nombre": "Ane", "es": "persona (le escribe en WhatsApp o por correo)", "veces": 1}]
+        {"nombre": "Ane", "es": "persona (le escribe por WhatsApp)", "veces": 1}]
     assert abrir_cerebro(str(tmp_path / "no-existe.db")) is None
     assert abrir_cerebro("") is None
 
@@ -64,3 +64,11 @@ def test_tu_no_tiene_ficha():
     ix = Indice()
     ix.guardar([_doc("w1", "salimos", quien="TÚ")])
     assert ix.leer(fichas, [{"id": "w1", "quien": "TÚ", "fragmento": "salimos"}], None) == []
+
+
+def test_un_remitente_de_correo_o_un_trozo_de_nombre_no_es_una_persona():
+    ix = Indice()
+    ix.guardar([_doc("c1", "matrícula", quien="Universidad de Deusto", fuente="correo"),
+                _doc("w1", "hola", quien="otro: Ane Deusto")])
+    res = [{"id": "c1", "quien": "Universidad de Deusto", "fragmento": "Deusto y Ane Deusto"}]
+    assert [f["nombre"] for f in ix.leer(fichas, res, None)] == ["Ane Deusto"]

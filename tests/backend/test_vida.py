@@ -232,6 +232,18 @@ class TestEnlaces:
         monkeypatch.setattr(main, "_texto_con_secreto", lambda t: "contraseña" in t)
         assert main._vida_con_enlaces("https://a.ejemplo/1") == "https://a.ejemplo/1"
 
+    def test_si_la_pagina_no_se_deja_leer_vale_la_direccion(self, monkeypatch):
+        monkeypatch.setattr(main, "_descargar", lambda u: None)          # el 403 de las webs de entradas
+        t = main._vida_con_enlaces("https://site.fourvenues.com/es/bombon-club/events/gala-navidad-22-12-2026-OMZK")
+        assert "[enlace, lo que dice la página de site.fourvenues.com, por la dirección: " \
+               "bombon club, gala navidad 22 12 2026]" in t
+
+    def test_un_titulo_que_es_el_sitio_no_cuenta(self, monkeypatch):
+        pagina = '<meta property="og:site_name" content="X"><meta property="og:title" content="X">'
+        monkeypatch.setattr(main, "_descargar", lambda u: (u, pagina))
+        t = main._vida_con_enlaces("https://x.com/alguien/status/2131222358354534491")
+        assert "X: X" not in t and "por la dirección: alguien" in t
+
     def test_apagado_no_abre_nada(self, monkeypatch):
         monkeypatch.setattr(main, "VIDA_ENLACES", False)
         monkeypatch.setattr(main, "_descargar", lambda u: pytest.fail("abierto"))
@@ -241,9 +253,9 @@ class TestEnlaces:
 def test_las_fichas_llegan_recortadas(vida):
     vida.add("POST", "/buscar", FakeResponse({"modo": "todas", "palabras": ["x"], "resultados": [
         {"id": "c", "fuente": "correo", "fecha": "2026-12-15", "fragmento": "x"}],
-        "fichas": [{"nombre": "Itur", "es": "persona (le escribe en WhatsApp o por correo)", "veces": 3,
+        "fichas": [{"nombre": "Itur", "es": "persona (le escribe por WhatsApp)", "veces": 3,
                     "suele_salir_con": ["Deusto", "Bombón", "Gala", "otra"]}, {"es": "sin nombre"}]}))
     r = main._j_vida_buscar("x")
-    assert r["quien_es"] == [{"nombre": "Itur", "es": "persona (le escribe en WhatsApp o por correo)",
+    assert r["quien_es"] == [{"nombre": "Itur", "es": "persona (le escribe por WhatsApp)",
                               "veces": 3, "suele_salir_con": ["Deusto", "Bombón", "Gala"]}]
     assert "quien_es" in r["aviso"]

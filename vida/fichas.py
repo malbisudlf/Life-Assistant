@@ -7,8 +7,8 @@ adivina. Con la ficha al lado deja de adivinar.
 
 Dos fuentes, de más segura a menos, sin modelo en el momento de buscar:
 
-1. **El propio índice** (vida.db): quien escribe en un WhatsApp o manda un correo es una
-   persona. Eso no lo inventa nadie: es el remitente.
+1. **El propio índice** (vida.db): quien escribe en un WhatsApp es una persona. Eso no lo
+   inventa nadie: es el remitente. (El de un correo no: puede ser una organización.)
 2. **El cerebro** (cerebro.db, que llena Qwen en jacobo, ver `cerebro.py`): las entidades
    de cada documento con su tipo (persona, organización, proyecto, lugar, tema). Se usa si
    está; si no, solo lo primero. Se abre en solo lectura.
@@ -60,18 +60,19 @@ def candidatos(resultados: list) -> list:
 
 
 def _remitentes(vida: sqlite3.Connection, claves: dict) -> dict:
-    """{clave: veces} de los nombres que son remitentes de WhatsApp o de correo."""
+    """{clave: veces} de los nombres que son, TAL CUAL, alguien que escribe por WhatsApp.
+
+    Solo WhatsApp y solo el nombre entero: el remitente de un correo puede ser una
+    organización («Universidad de Deusto», un boletín), y comparar por trozos hacía de
+    «Deusto» una persona con 2.296 mensajes (2026-12-18, primera prueba de verdad)."""
     if not claves:
         return {}
     veces = Counter()
-    for f in vida.execute("select quien, count(*) n from docs where fuente in "
-                          "('whatsapp', 'correo', 'correo_enviado') and quien <> '' group by quien"):
+    for f in vida.execute("select quien, count(*) n from docs where fuente = 'whatsapp' "
+                          "and quien <> '' group by quien"):
         q = clave(_QUIEN_LIMPIO.sub("", f["quien"] or ""))
-        if not q or q.startswith("tu"):
-            continue
-        for c in claves:
-            if c == q or (len(c) >= 4 and re.search(rf"\b{re.escape(c)}\b", q)):
-                veces[c] += f["n"]
+        if q in claves:
+            veces[q] += f["n"]
     return dict(veces)
 
 
@@ -106,7 +107,7 @@ def _del_cerebro(cerebro: sqlite3.Connection, claves: dict, ids: list) -> dict:
 
 def fichas(vida: sqlite3.Connection, resultados: list, cerebro=None) -> list:
     """Las fichas de los nombres de unos resultados: [{nombre, es, veces, suele_salir_con}].
-    `es` es «persona (escribe en sus WhatsApp o correos)» si es un remitente, y si no, el
+    `es` es «persona (le escribe por WhatsApp)» si es un remitente, y si no, el
     tipo del cerebro. Lo que no sale en ninguna de las dos no tiene ficha: mejor nada que
     una adivinanza."""
     nombres = candidatos(resultados)
@@ -125,7 +126,7 @@ def fichas(vida: sqlite3.Connection, resultados: list, cerebro=None) -> list:
     for c in orden:
         ficha = None
         if c in remitentes:
-            ficha = {"nombre": claves.get(c) or cer[c][1], "es": "persona (le escribe en WhatsApp o por correo)",
+            ficha = {"nombre": claves.get(c) or cer[c][1], "es": "persona (le escribe por WhatsApp)",
                      "veces": remitentes[c]}
             if c in cer and cer[c][3]:
                 ficha["suele_salir_con"] = cer[c][3]

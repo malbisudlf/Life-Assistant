@@ -217,6 +217,11 @@ enseña la vista previa del propio WhatsApp (`_vida_con_enlaces`). Las reglas:
   reuniones (`_ENLACE_DE_UN_USO`, `_ENLACE_PRIVADO`). Abrir un enlace mágico lo gastaría.
 - Lo leído es de un desconocido: va al buscador como el resto, ajeno, y con el filtro de
   contraseñas.
+- Si la página no se deja leer (las webs de entradas dan 403 a todo lo que no sea un
+  navegador o la vista previa de WhatsApp, y hacerse pasar por ella sería saltarse su
+  bloqueo) o solo dice el nombre del sitio, se apuntan las palabras de la propia dirección:
+  `…/bombon-club/events/gala-navidad-22-12-2026-OMZK` → «bombon club, gala navidad 22 12
+  2026» (`_enlace_por_la_direccion`).
 - Cada enlace una vez (caché en memoria) y como mucho `VIDA_ENLACES_MAX` por pasada. Al
   arrancar, una vez, se repasan los últimos 30 días de WhatsApp (lo que guarda el puente)
   con un tope de 200, para que los mensajes de antes también lo lleven: el id no cambia,
@@ -229,7 +234,8 @@ Un resultado suelto no dice si «ITUR» es alguien o algún sitio, y el modelo l
 `quien_es`: para cada nombre propio de los resultados, qué es, cuántas veces sale y con qué
 suele salir. De dos sitios, sin modelo al buscar:
 
-1. **El índice**: quien escribe en un WhatsApp o manda un correo es una persona.
+1. **El índice**: quien escribe en un WhatsApp es una persona (el nombre entero; el remitente
+   de un correo no, que puede ser una organización).
 2. **El cerebro** (`cerebro.db`, el de Obsidian, montado en solo lectura en `/cerebro` con
    `CEREBRO_DB`): el tipo que Qwen le dio (persona, organización, proyecto, lugar, tema) y
    las entidades con las que comparte documentos. Si aún no está, se reintenta cada 10 min.

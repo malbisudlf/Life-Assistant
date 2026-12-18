@@ -40725,6 +40725,29 @@ def _enlace_meta(crudo: str, clave: str) -> str:
     return ""
 
 
+def _enlace_por_la_direccion(url: str) -> str:
+    """Lo que dice la propia dirección, cuando la página no se deja leer: muchas webs de
+    entradas dan 403 a todo lo que no sea un navegador o la vista previa de WhatsApp (y
+    hacerse pasar por ella sería saltarse su bloqueo), pero su ruta ya lo cuenta:
+    `/bombon-club/events/gala-navidad-22-12-2026-OMZK` → «bombon club, gala navidad 22 12
+    2026». Solo trozos con letras y sin pinta de identificador."""
+    partes = urlsplit(url)
+    trozos = []
+    for t in partes.path.split("/"):
+        t = unquote(t)
+        palabras = [w for w in re.split(r"[-_.+\s]+", t) if w]
+        # Un id (OMZK, a1b2c3…): corto en mayúsculas o mezcla de letras y cifras sin vocales.
+        palabras = [w for w in palabras if not (len(w) >= 4 and (w.isupper() or
+                    (re.search(r"\d", w) and re.search(r"[a-z]", w, re.I))) and len(palabras) > 1)]
+        texto = " ".join(palabras)
+        if len(texto) >= 4 and re.search(r"[a-záéíóúñ]{3}", texto, re.I) and texto.lower() not in (
+                "es", "en", "eu", "events", "event", "evento", "eventos", "status", "p", "watch"):
+            trozos.append(texto)
+    if not trozos:
+        return ""
+    return f"{partes.hostname}, por la dirección: " + ", ".join(trozos[-3:])[:160]
+
+
 def _enlace_resumen(url: str) -> str:
     """«sitio: título — descripción» de una página, o «» si no se abre (o no se debe)."""
     global _vida_enlaces_pasada
@@ -40749,10 +40772,16 @@ def _enlace_resumen(url: str) -> str:
         desc = _enlace_meta(crudo, "og:description") or _enlace_meta(crudo, "description")
         sitio = _enlace_meta(crudo, "og:site_name") or (urlsplit(final).hostname or "")
         titulo, desc, sitio = (" ".join(x.split())[:n] for x, n in ((titulo, 160), (desc, 300), (sitio, 60)))
+        if titulo.lower() == sitio.lower() and not desc:
+            titulo = ""                  # «X: X» no dice nada
         if titulo or desc:
             resumen = f"{sitio}: {titulo}" + (f" — {desc}" if desc else "")
             if _texto_con_secreto(resumen):
                 resumen = ""
+    if not resumen:
+        resumen = _enlace_por_la_direccion(url)
+        if _texto_con_secreto(resumen):
+            resumen = ""
     if len(_vida_enlaces_vistos) > 5000:
         _vida_enlaces_vistos.clear()
     _vida_enlaces_vistos[url] = resumen
