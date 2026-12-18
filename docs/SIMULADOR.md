@@ -128,11 +128,11 @@ lo dicho, quedan en `~/telefono-simulador/` de `caja`.
 visto con el cerebro real: «Jarvis, abre la puerta del garaje» → «De acuerdo.» + «¿Abro la
 puerta del garaje?» → «sí» → «Hecho.».
 
-### El repaso: tres pasos
+### El repaso: cuatro pasos
 
 ```bash
 node telefono/simulador/repasar.js                    # mira y escribe el informe
-node telefono/simulador/repasar.js --pensar --avisar  # lo de cada noche (el temporizador)
+node telefono/simulador/repasar.js --pensar --avisar --aprender  # lo de cada noche (el temporizador)
 node telefono/simulador/repasar.js --horas 72
 node telefono/simulador/repasar.js --json --horas 24  # solo mirar, en JSON: lo lee la fricción de la noche
 ```
@@ -161,6 +161,12 @@ node telefono/simulador/repasar.js --json --horas 24  # solo mirar, en JSON: lo 
 3. **Dejarlo a mano.** El informe (`~/telefono-repaso/AAAA-MM-DD.md`) y las llamadas con
    roces como casos del simulador (`casos-reales.json`, hasta 200). Con `--avisar`, una
    notificación al móvil por `mandar_notificacion` que **solo lleva cuentas**.
+
+4. **Aprender** (`--aprender`, desde el 2026-12-18). Mira los últimos 30 días buscando lo
+   que pide siempre con las mismas palabras y acaba siempre igual (`aprender.js`) y se lo
+   manda al backend, que le pregunta en el móvil si lo aprende como reflejo. Lo que sale
+   de `caja` son frases cortas de órdenes y el nombre de la herramienta. Ver
+   `docs/REFLEJOS.md`.
 
 **Todo se queda en `caja`, y eso no se relaja.** Las llamadas llevan nombres, mensajes y
 citas, y este repositorio es público: el repaso no abre issues ni escribe en el

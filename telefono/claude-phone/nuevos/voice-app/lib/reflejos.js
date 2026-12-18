@@ -13,6 +13,9 @@
 
 const { decirInterrumpible } = require('./turno-rapido');
 const tele = require('./tele');
+const { limpiar } = require('./frase.cjs');
+const aprendidos = require('./aprendidos');
+const prosodia = require('./prosodia');
 
 const N = tele.normalizar;
 
@@ -33,10 +36,8 @@ function numero(s) {
   return null;
 }
 
-// Lo que se dice de más al pedir algo, por delante y por detrás
-const DELANTE = /^(?:(?:oye|mira|venga|vale|hola|buenas|eh|em|ah|jarvis|harvis|senor|bueno|pues|y|ya|por favor|porfa|ahora|anda|a ver)\b ?)+/;
-const PETICION = /^(?:(?:puedes|podrias|quiero que|me gustaria que|necesito que|haz el favor de|hazme el favor de)\b ?)+/;
-const DETRAS = /(?: (?:por favor|porfa|jarvis|harvis|senor|ya|ahora|ahora mismo|anda|gracias))+$/;
+// La limpieza (lo de más por delante y por detrás) vive en frase.js: la comparte el
+// repaso de la noche, que aprende reflejos nuevos con el mismo criterio.
 
 const TELE = '(?:la )?(?:tele|television|tv)(?: (?:de|del|de la) (?:la )?(?:sala|salon))?';
 const OBRA = '(?:la (?:peli|pelicula|serie|tele|television|tv)|el (?:video|contenido|capitulo|programa|partido|episodio)|esto|eso)';
@@ -151,16 +152,6 @@ const REGLAS = [
   }],
 ];
 
-function limpiar(texto) {
-  let t = N(texto);
-  let antes;
-  do {
-    antes = t;
-    t = t.replace(DELANTE, '').replace(PETICION, '').replace(DETRAS, '').trim();
-  } while (t !== antes);
-  return t;
-}
-
 /** La orden que hay en lo dicho, o null si no es (del todo) una orden para la tele. */
 function interpretar(texto) {
   const t = limpiar(texto);
@@ -196,9 +187,12 @@ function interpretarVarias(texto) {
  * @returns {Promise<null|{interrumpio: boolean, aviso: string}>}
  */
 async function atender(transcript, p) {
+  // Esta es la puerta de sus turnos: cómo sonaba se mide aquí, y después (prosodia.js).
+  prosodia.alTurno(transcript, p.endpoint && p.endpoint.uuid);
   if (process.env.REFLEJOS === '0') return null;
   const ordenes = interpretarVarias(transcript);
-  if (!ordenes) return null;
+  // Los fijos primero; si no, los que se han aprendido de sus llamadas (aprendidos.js).
+  if (!ordenes) return aprendidos.atender(transcript, p);
   const t0 = Date.now();
   const log = p.log || function () {};
   // Lo que se dice mientras la orden tarda (encender, el permiso en pantalla) va en fila

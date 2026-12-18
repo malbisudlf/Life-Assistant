@@ -50,6 +50,7 @@
 
 const OPCIONES = { format: 'pcm', sampleRate: 16000, language: 'es' };
 const velozPorDefecto = require('./veloz');
+const prosodia = require('./prosodia');
 
 function umbralFin() {
   const n = parseFloat(process.env.SMART_TURN_UMBRAL || '0.5');
@@ -166,12 +167,16 @@ async function transcribirFrase(whisperClient, utterance, log) {
       const texto = await pausa.transcripcion;
       if (log) log('ANTICIPO: transcrita durante el silencio; al cerrar la frase, ' + (Date.now() - t0) + ' ms de espera');
       if (typeof whisperClient.sombra === 'function') whisperClient.sombra(utterance.audio, texto, OPCIONES);
+      prosodia.apuntar(utterance.audio, OPCIONES.sampleRate, texto);
       return texto;
     } catch (e) {
       if (log) log('ANTICIPO: falló (' + e.message + '); transcribo la frase entera');
     }
   }
-  return whisperClient.transcribe(utterance.audio, OPCIONES);
+  const texto = await whisperClient.transcribe(utterance.audio, OPCIONES);
+  // Cómo sonaba (prosodia.js): se guarda solo; lo reclama reflejos.atender si es su turno.
+  if (utterance) prosodia.apuntar(utterance.audio, OPCIONES.sampleRate, texto);
+  return texto;
 }
 
 // Lo que deja la frase claramente a medias, si acaba en ello. Whisper pone punto final

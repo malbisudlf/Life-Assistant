@@ -64,6 +64,9 @@ import constelacion
 # Dónde tropezó Jarvis (docs/EVALS.md, «Fricción»): detectores puros, sin red.
 import friccion
 import premortem
+# Los reflejos que se aprenden y cómo le suena el día (docs/REFLEJOS.md): puros, sin red.
+import reflejos_aprendidos
+import animo
 # Lo puro de los recordatorios por sitio o por persona (docs/JARVIS.md).
 import recordar
 
@@ -12429,6 +12432,15 @@ def _informe_jarvis() -> dict:
     except Exception as e:
         logger.warning("Informe semanal: sin fallos (%s)", type(e).__name__)
         salida["sin_fallos"] = True
+    # La semana de su voz (2026-12-18, «le nota el día»): solo si hay algo que contar.
+    try:
+        if LE_NOTA_EL_DIA:
+            semana = animo.termometro(_json_leer(VOZ_RASGOS_FICHERO, {"dias": {}}),
+                                      _ahora_local().date().isoformat())
+            if any(e != "—" for _d, e, _n in semana):
+                salida["voz"] = semana
+    except Exception as e:
+        logger.warning("Informe semanal: no se pudo leer la voz (%s)", type(e).__name__)
     return salida
 
 
@@ -12562,6 +12574,10 @@ def _render_bitacora(d: dict) -> list:
                 L.append("  Lo que ha fallado: nada en el registro.")
         elif j.get("sin_fallos"):
             L.append("  Lo que ha fallado: no se ha podido leer el registro.")
+        if j.get("voz"):
+            dias = " · ".join(f"{DIAS_SEMANA[date.fromisoformat(d_).weekday()][:3]} {e}"
+                              for d_, e, _n in j["voz"])
+            L.append(f"  Cómo le sonaba la voz: {dias}")
     return L
 
 
@@ -28845,7 +28861,10 @@ PREGUNTAS_ACCIONES           = {"crear_evento", "editar_evento", "borrar_evento"
                                 "pelis_pedir", "pelis_borrar", "jellyfin_reproducir",
                                 "series_pedir", "series_borrar", "pelis_limpiar",
                                 "whatsapp_enviar", "whatsapp_programar", "poner_alarma",
-                                "garaje", "recado_seguir", "llamar_a_alguien", "caja_reiniciar"}
+                                "garaje", "recado_seguir", "llamar_a_alguien", "caja_reiniciar",
+                                # 2026-12-18: «¿aprendo este reflejo?». Solo cambia a quién
+                                # escucha la llamada, y se deshace con olvidar_reflejo.
+                                "reflejo_activar"}
 # Lo que no es del calendario lleva su propio dibujo en el móvil: «📅 ¿Lo hago?» encima
 # de «Borrar El padrino» despista.
 PREGUNTAS_EMOJI              = {"poner_alarma": "⏰", "pelis_pedir": "🎬", "pelis_borrar": "🎬",
@@ -28853,7 +28872,8 @@ PREGUNTAS_EMOJI              = {"poner_alarma": "⏰", "pelis_pedir": "🎬", "p
                                 "series_pedir": "📺", "series_borrar": "📺",
                                 "jellyfin_reproducir": "🎬", "whatsapp_enviar": "💬",
                                 "whatsapp_programar": "💬", "garaje": "🚗", "recado_seguir": "🗂",
-                                "llamar_a_alguien": "📞", "caja_reiniciar": "🛠"}
+                                "llamar_a_alguien": "📞", "caja_reiniciar": "🛠",
+                                "reflejo_activar": "⚡"}
 PREGUNTA_SI                  = "Sí, hazlo"
 PREGUNTA_NO                  = "No"
 # Cuánto vale un «sí» desde que se propuso. Pulsar a las tres horas «Crear Dentista» no
@@ -29272,7 +29292,7 @@ def _lo_hecho(herramienta: str, args: dict, resultado: Optional[dict] = None) ->
         return "Enviado."
     if herramienta == "whatsapp_programar":
         return f"Programado para {r.get('cuando') or 'su hora'}."
-    if herramienta in ("garaje", "recado_seguir"):
+    if herramienta in ("garaje", "recado_seguir", "reflejo_activar"):
         return str(r.get("frase") or "Hecho.")
     if herramienta == "llamar_a_alguien":
         return f"Llamando a {r.get('llamando_a') or args.get('nombre') or 'quien pidió'}."
@@ -34329,6 +34349,14 @@ def telefono_contexto(request: Request):
             except Exception as e:
                 logger.warning("Contexto del teléfono: %s falló (%s)", nombre, _causa(e))
     lectura = _contexto_lectura()
+    # Le nota el día (2026-12-18): delante de todo lo demás, porque cambia CÓMO contesta.
+    try:
+        como_viene = _contexto_animo()
+    except Exception as e:
+        logger.warning("Contexto del teléfono: le nota el día falló (%s)", _causa(e))
+        como_viene = ""
+    if como_viene:
+        texto = f"{como_viene}\n\n{texto}" if texto else como_viene
     # El sueño y la alarma, al final y en su párrafo: lo que quedó a medias va justo detrás
     # de lo mirado (la llamada lo retoma), y esto es un extra que se consulta si se pregunta.
     for extra in (lectura, casa, averias, "\n".join(f"- {c}" for c in cuerpo)):
@@ -34568,6 +34596,275 @@ def telefono_casa(body: TelefonoCasaIn, request: Request):
     if _casa_pide_confirmar({"servicio": body.servicio, "entidad": body.entidad}):
         return {"ok": False, "motivo": "Eso se confirma desde el móvil."}
     return _j_casa_ordenar(body.servicio, body.entidad, body.datos)
+
+
+# ── Los reflejos que se aprenden y cómo le suena el día (2026-12-18) ──────────
+#
+# Dos cosas que salen de las llamadas y viven en ficheros de `/datos-wa` (como el pódcast),
+# sin migración: lo que se guarda es poco y solo lo lee este backend. Ver docs/REFLEJOS.md.
+#
+# **Los reflejos aprendidos.** El repaso de la noche (`telefono/simulador/aprender.js`)
+# manda aquí lo que Mikel pide siempre igual y acaba siempre igual; esto lo valida
+# (`reflejos_aprendidos`), le pregunta en el móvil «¿lo aprendo?» con el botón de siempre
+# (`reflejo_activar`, `_proponer_en_movil`) y, con su sí, la llamada lo cumple sin Claude
+# por `POST /telefono/reflejo/<id>`: la misma herramienta, los mismos argumentos y la misma
+# frontera que si la hubiera pedido Claude.
+#
+# **Le nota el día.** La llamada manda los rasgos de cada frase suya (`prosodia.js`: tono,
+# ritmo, pausas; ni audio ni texto) a `POST /telefono/voz-rasgos`; `animo` los compara con
+# su propia voz de las semanas anteriores y con la HRV, el pulso y el sueño de esa mañana.
+# Si viene cargado, el teléfono lo sabe al descolgar (`_contexto_animo`).
+REFLEJOS_FICHERO     = os.getenv("REFLEJOS_FICHERO", "/datos-wa/reflejos.json").strip()
+VOZ_RASGOS_FICHERO   = os.getenv("VOZ_RASGOS_FICHERO", "/datos-wa/voz_rasgos.json").strip()
+# Cuánto vale el «sí» del móvil a un reflejo: la pregunta sale de madrugada y se contesta
+# cuando se mire, no en la media hora de las demás.
+REFLEJOS_PREGUNTA_MIN = int(os.getenv("REFLEJOS_PREGUNTA_MIN", "1440"))
+LE_NOTA_EL_DIA       = os.getenv("LE_NOTA_EL_DIA", "1").strip() != "0"
+_REFLEJO_ID_RE       = re.compile(r"^r[0-9a-f]{10}$")
+_ficheros_lock       = threading.Lock()
+
+
+def _json_leer(ruta: str, vacio):
+    if not ruta:
+        return vacio
+    try:
+        with open(ruta, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, type(vacio)) else vacio
+    except FileNotFoundError:
+        return vacio
+    except (OSError, ValueError) as e:
+        logger.warning("No se pudo leer %s (%s)", os.path.basename(ruta), type(e).__name__)
+        return vacio
+
+
+def _json_guardar(ruta: str, datos) -> bool:
+    if not ruta:
+        return False
+    try:
+        tmp = ruta + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(datos, f, ensure_ascii=False)
+        os.replace(tmp, ruta)
+        return True
+    except OSError as e:
+        logger.warning("No se pudo guardar %s (%s)", os.path.basename(ruta), type(e).__name__)
+        return False
+
+
+def _reflejo_pide_confirmar(herramienta: str, entrada: dict) -> bool:
+    """¿Esa herramienta, con esos argumentos, se confirmaría si la pidiera Claude? Entonces
+    no puede ser un reflejo: un reflejo no pregunta (la alarma, el garaje, las cámaras)."""
+    h = _JARVIS_HERRAMIENTAS.get(herramienta)
+    if not h:
+        return True
+    c = h.get("confirmar")
+    try:
+        return bool(c(entrada or {})) if callable(c) else bool(c)
+    except Exception:
+        return True
+
+
+def _ahora_iso() -> str:
+    return _ahora_local().isoformat(timespec="seconds")
+
+
+class ReflejosProponerIn(BaseModel):
+    candidatos: list = Field(default_factory=list, max_length=50)
+
+
+@app.post("/telefono/reflejos/proponer")
+def telefono_reflejos_proponer(body: ReflejosProponerIn, request: Request):
+    """Los candidatos de la noche. Pregunta en el móvil los nuevos (pocos por noche)."""
+    if not _token_ok(_extract_service_token(request), JARVIS_MCP_TELEFONO_TOKEN):
+        raise HTTPException(status_code=401, detail="Token inválido")
+    ahora = _ahora_iso()
+    with _ficheros_lock:
+        estado = _json_leer(REFLEJOS_FICHERO, reflejos_aprendidos.vacio())
+        estado, a_preguntar, cuentas = reflejos_aprendidos.proponer(
+            estado, body.candidatos, ahora, _reflejo_pide_confirmar)
+        _json_guardar(REFLEJOS_FICHERO, estado)
+    preguntados = 0
+    for rid in a_preguntar:
+        r = _proponer_en_movil("reflejo_activar", {"id": rid}, caduca_min=REFLEJOS_PREGUNTA_MIN,
+                               titulo="⚡ ¿Aprendo este reflejo?")
+        # Sin móvil que lo recoja no hay botón: se vuelve a intentar otra noche.
+        if r.get("ok") and r.get("canal") not in ("ninguno", "correo"):
+            preguntados += 1
+            with _ficheros_lock:
+                estado = _json_leer(REFLEJOS_FICHERO, reflejos_aprendidos.vacio())
+                reflejos_aprendidos.preguntado(estado, rid, ahora)
+                _json_guardar(REFLEJOS_FICHERO, estado)
+    logger.info("Reflejos: %d candidatos, %d preguntados, %d ya conocidos, %d rechazados (%s)",
+                len(body.candidatos), preguntados, cuentas["ya"], cuentas["rechazados"],
+                ", ".join(sorted(set(cuentas["motivos"])))[:200])
+    return {"ok": True, "propuestos": preguntados, "ya": cuentas["ya"],
+            "rechazados": cuentas["rechazados"]}
+
+
+@app.get("/telefono/reflejos")
+def telefono_reflejos(request: Request):
+    """Los activos, para la llamada: frases y clase, sin argumentos (los pone el backend)."""
+    if not _token_ok(_extract_service_token(request), JARVIS_MCP_TELEFONO_TOKEN):
+        raise HTTPException(status_code=401, detail="Token inválido")
+    return {"ok": True, "reflejos": reflejos_aprendidos.activos(
+        _json_leer(REFLEJOS_FICHERO, reflejos_aprendidos.vacio()))}
+
+
+@app.post("/telefono/reflejo/{rid}")
+def telefono_reflejo(rid: str, request: Request):
+    """Cumplir un reflejo de acción. Siempre 200 con `ok` y la `frase` que dice la llamada."""
+    if not _token_ok(_extract_service_token(request), JARVIS_MCP_TELEFONO_TOKEN):
+        raise HTTPException(status_code=401, detail="Token inválido")
+    if not _REFLEJO_ID_RE.match(rid or ""):
+        raise HTTPException(status_code=400, detail="Id de reflejo inválido")
+    with _ficheros_lock:
+        estado = _json_leer(REFLEJOS_FICHERO, reflejos_aprendidos.vacio())
+        r, motivo = reflejos_aprendidos.usar(estado, rid, _ahora_iso())
+        if r:
+            _json_guardar(REFLEJOS_FICHERO, estado)
+    if not r:
+        return {"ok": False, "motivo": motivo}
+    if r.get("tipo") != "accion":
+        return {"ok": False, "motivo": "Ese reflejo es de leer: lo lee la llamada"}
+    herramienta, entrada = r.get("herramienta"), r.get("entrada") or {}
+    # Lo mismo que al aprenderlo, otra vez: la lista y la frontera pueden haber cambiado.
+    if herramienta not in reflejos_aprendidos.ACCIONES or _reflejo_pide_confirmar(herramienta, entrada):
+        return {"ok": False, "motivo": "Eso ya no se puede hacer sin confirmarlo"}
+    try:
+        resultado = _jarvis_despachar(herramienta, entrada) or {}
+    except Exception as e:
+        logger.exception("Reflejo %s: falló %s", rid, herramienta)
+        return {"ok": False, "motivo": f"falló al hacerlo ({type(e).__name__})"}
+    if resultado.get("error") or resultado.get("ok") is False or resultado.get("pendiente"):
+        return {"ok": False, "motivo": str(resultado.get("motivo") or resultado.get("error")
+                                           or "no se ha hecho")[:160]}
+    frase = str(resultado.get("dile_al_usuario_literalmente") or resultado.get("frase") or "Hecho, señor.")
+    return {"ok": True, "frase": frase[:200]}
+
+
+def _reflejos_estado() -> dict:
+    return _json_leer(REFLEJOS_FICHERO, reflejos_aprendidos.vacio())
+
+
+def _describir_reflejo_activar(args: dict) -> dict:
+    r = (_reflejos_estado().get("reflejos") or {}).get(str((args or {}).get("id") or ""))
+    if not r:
+        return {"error": "No encuentro ese reflejo."}
+    if r.get("estado") == "olvidado":
+        return {"error": "Ese reflejo lo olvidó él; no se vuelve a proponer."}
+    return {"texto": reflejos_aprendidos.pregunta(r)}
+
+
+def _j_reflejo_activar(id: str = "") -> dict:
+    with _ficheros_lock:
+        estado = _reflejos_estado()
+        r, motivo = reflejos_aprendidos.activar(estado, id, _ahora_iso())
+        if r and not _json_guardar(REFLEJOS_FICHERO, estado):
+            return {"ok": False, "motivo": "No he podido guardarlo."}
+    if not r:
+        return {"ok": False, "motivo": motivo}
+    return {"ok": True, "frase": f"Aprendido: cuando diga «{r['frases'][0]}», lo haré al momento."}
+
+
+def _j_mis_reflejos() -> dict:
+    lista = reflejos_aprendidos.listar(_reflejos_estado())
+    return {"reflejos": lista,
+            "nota": ("Los activos los cumple la llamada sin pasar por ti; los propuestos esperan "
+                     "su sí en el móvil. Para quitar uno, olvidar_reflejo con su número.")
+            if lista else "Todavía no ha aprendido ninguno: salen solos de lo que pide siempre igual."}
+
+
+def _j_olvidar_reflejo(numero: int = 0, frase: str = "") -> dict:
+    with _ficheros_lock:
+        estado = _reflejos_estado()
+        rid = reflejos_aprendidos.buscar(estado, numero or None, frase)
+        r, motivo = reflejos_aprendidos.olvidar(estado, rid, _ahora_iso()) if rid else (None, "No encuentro ese reflejo.")
+        if r:
+            _json_guardar(REFLEJOS_FICHERO, estado)
+    if not r:
+        return {"ok": False, "motivo": motivo}
+    return {"ok": True, "olvidado": r["frases"][0],
+            "dile_al_usuario_literalmente": f"Olvidado: «{r['frases'][0]}» vuelve a pasar por mí."}
+
+
+# ── Le nota el día ─────────────────────────────────────────────────────────────
+
+class VozRasgosIn(BaseModel):
+    llamada: str = Field("", max_length=64)
+    rasgos:  dict
+
+
+@app.post("/telefono/voz-rasgos")
+def telefono_voz_rasgos(body: VozRasgosIn, request: Request):
+    """Los rasgos de una frase suya (sin audio ni texto). 200 aunque no sirvan."""
+    if not _token_ok(_extract_service_token(request), JARVIS_MCP_TELEFONO_TOKEN):
+        raise HTTPException(status_code=401, detail="Token inválido")
+    if not LE_NOTA_EL_DIA:
+        return {"ok": False, "motivo": "apagado"}
+    r = animo.limpiar_rasgos(body.rasgos)
+    if not r:
+        return {"ok": False, "motivo": "rasgos fuera de rango"}
+    dia = _ahora_local().date().isoformat()
+    with _ficheros_lock:
+        estado = _json_leer(VOZ_RASGOS_FICHERO, {"dias": {}})
+        estado = animo.anotar(estado, dia, re.sub(r"[^A-Za-z0-9-]", "", body.llamada)[:64], r)
+        guardado = _json_guardar(VOZ_RASGOS_FICHERO, estado)
+    return {"ok": guardado}
+
+
+# El cuerpo de la mañana no cambia en el día y `_brief_salud` trae meses de Supabase: se
+# guarda media hora, para no pagar ese viaje cada vez que descuelga.
+_ANIMO_CUERPO_TTL = 1800
+_animo_cuerpo_cache: dict = {}
+
+
+def _animo_cuerpo(hoy: date) -> dict:
+    guardado = _animo_cuerpo_cache.get("v")
+    if guardado and guardado[0] == hoy and time.time() - guardado[1] < _ANIMO_CUERPO_TTL:
+        return guardado[2]
+    salud, sueno_h = {}, None
+    try:
+        salud = _brief_salud() or {}
+    except Exception as e:
+        logger.warning("Le nota el día: sin salud (%s)", type(e).__name__)
+    try:
+        noches = _j_sueno(1).get("noches") or []
+        if noches and str(noches[-1].get("fecha") or "")[:10] in (hoy.isoformat(), (hoy - timedelta(days=1)).isoformat()):
+            sueno_h = noches[-1].get("horas")
+    except Exception as e:
+        logger.warning("Le nota el día: sin sueño (%s)", type(e).__name__)
+    c = animo.cuerpo(salud, sueno_h)
+    # Si no se pudo mirar nada, no se guarda: la próxima llamada lo vuelve a intentar.
+    if c["mirado"]:
+        _animo_cuerpo_cache["v"] = (hoy, time.time(), c)
+    return c
+
+
+def _animo_hoy() -> dict:
+    """Cómo viene hoy: la voz de hoy contra su base, y el cuerpo de esta mañana."""
+    hoy = _ahora_local().date()
+    voz = animo.voz_del_dia(_json_leer(VOZ_RASGOS_FICHERO, {"dias": {}}), hoy.isoformat())
+    return animo.estado_del_dia(voz, _animo_cuerpo(hoy))
+
+
+def _contexto_animo() -> str:
+    """La línea del teléfono al descolgar; vacía si hoy no viene cargado."""
+    if not LE_NOTA_EL_DIA:
+        return ""
+    return animo.linea_contexto(_animo_hoy())
+
+
+def _j_como_me_notas() -> dict:
+    if not LE_NOTA_EL_DIA:
+        return {"error": "Está apagado (LE_NOTA_EL_DIA=0)."}
+    est = _animo_hoy()
+    semana = animo.termometro(_json_leer(VOZ_RASGOS_FICHERO, {"dias": {}}),
+                              _ahora_local().date().isoformat())
+    est["semana_voz"] = [{"dia": d, "voz": e, "frases": n} for d, e, n in semana]
+    est["nota"] = ("Dilo con los números que traen las señales. Si la voz no opina, di por "
+                   "qué (motivo) y quédate con lo del cuerpo. No es un diagnóstico.")
+    return est
 
 
 # ── Lo que el teléfono lee en voz alta ────────────────────────────────────────
@@ -46292,6 +46589,44 @@ _JARVIS_HERRAMIENTAS = {
         "parametros":  {},
     },
 
+    # ── Los reflejos que se aprenden y cómo le suena el día (docs/REFLEJOS.md) ──
+    "reflejo_activar": {
+        "confirmar":   True,
+        "fn":          _j_reflejo_activar,
+        "describir":   _describir_reflejo_activar,
+        "descripcion": "Enciende un reflejo aprendido que está propuesto (lo de mis_reflejos con "
+                       "estado «propuesto»): a partir de ahí la llamada lo cumple sin pasar por "
+                       "ti. Se confirma con un botón.",
+        "parametros":  {"id": {"type": "string", "description": "El id del reflejo en mis_reflejos."}},
+        "obligatorios": ["id"],
+    },
+    "mis_reflejos": {
+        "confirmar":   False,
+        "fn":          _j_mis_reflejos,
+        "descripcion": "Los reflejos que ha aprendido de sus llamadas (lo que pide siempre igual "
+                       "y la llamada cumple sin pensar) y los que esperan su sí: frases, qué hace "
+                       "cada uno y cuántas veces se ha usado. Para «¿qué reflejos tienes?».",
+        "parametros":  {},
+    },
+    "olvidar_reflejo": {
+        "confirmar":   False,
+        "fn":          _j_olvidar_reflejo,
+        "descripcion": "Olvida un reflejo aprendido, por su número en mis_reflejos o por una de "
+                       "sus frases: vuelve a pasar por ti y no se le vuelve a proponer. Solo si "
+                       "lo pide él.",
+        "parametros":  {"numero": {"type": "integer", "description": "Su número en mis_reflejos."},
+                        "frase":  {"type": "string", "description": "O una de sus frases."}},
+    },
+    "como_me_notas": {
+        "confirmar":   False,
+        "fn":          _j_como_me_notas,
+        "descripcion": "Cómo le notas hoy: su voz en las llamadas de hoy (ritmo, tono, pausas) "
+                       "frente a la suya de las últimas semanas, cruzada con la HRV, el pulso en "
+                       "reposo y el sueño de esta mañana, y la semana de la voz día a día. Para "
+                       "«¿cómo me notas?», «¿se me nota cansado?». No es un diagnóstico.",
+        "parametros":  {},
+    },
+
     # ── Servidores MCP (cada alta la aprueba el usuario) ─────────────────────
     "mcp_servidores": {
         "confirmar":   False,
@@ -47540,6 +47875,8 @@ def _jarvis_despachar_sin_apunte(nombre: str, argumentos: dict, tras_ajeno: bool
 # tareas, las notas y las pelis que se confirma va por `_MCP_SERVIDOR_CONFIRMA_EN_MOVIL`,
 # abajo.
 _MCP_SERVIDOR_SOLO_LECTURA = {
+    # 2026-12-18: los reflejos aprendidos y cómo le suena el día.
+    "mis_reflejos", "como_me_notas",
     "agenda", "agenda_pasada", "clima", "salud", "sueno", "donde_estoy", "entrenamiento",
     "finanzas", "estado_pc", "ideas", "diagnostico", "mis_capacidades",
     # 2026-12-18: lo que se miraba con la terminal (ver «CAJA: EL BUZÓN»).
@@ -47622,6 +47959,8 @@ _MCP_SERVIDOR_SOLO_LECTURA = {
 # papelera), así que este servidor la rechazaba siempre. Anunciarla en `tools/list` solo
 # servía para que el modelo la intentara y fallara delante de Mikel.
 _MCP_SERVIDOR_ACCIONES = {
+    # 2026-12-18: olvidar un reflejo es devolvérselo a Claude; se deshace al aprenderlo.
+    "olvidar_reflejo",
     "recordarme", "recordarme_en_un_lugar", "recordarme_con_alguien", "cancelar_recordatorio",
     "poner_alarma", "cancelar_alarma",
     "dejame_dormir", "estoy_despierto", "posponer_alarma", "guardar_idea",
