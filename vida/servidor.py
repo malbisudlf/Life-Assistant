@@ -30,6 +30,7 @@ API (todo con llave salvo `/vivo`):
   POST /resumir    {id, version, resumen} → {guardado, aplicado}
   POST /obtener    {ids}                 → {documentos}  (con su `extra`: dónde está)
   POST /podar      {fuente, pasada}      → {borrados}   (lo que no se vio en una pasada entera)
+  POST /contexto   {ids, alrededor?}     → {contextos: {id: [documentos]}}  (el chat alrededor)
 """
 
 import asyncio
@@ -162,6 +163,14 @@ async def obtener(request):
     return web.json_response(r)
 
 
+async def contexto(request):
+    datos = await _json(request)
+    ids = datos.get("ids") if isinstance(datos.get("ids"), list) else []
+    r = await asyncio.to_thread(request.app["indice"].contexto, ids, datos.get("alrededor") or 4)
+    log.info("contexto: %d", len(r["contextos"]))
+    return web.json_response(r)
+
+
 async def podar(request):
     datos = await _json(request)
     n = await asyncio.to_thread(request.app["indice"].podar, str(datos.get("fuente") or ""),
@@ -183,6 +192,7 @@ def crear_app(indice: Indice) -> web.Application:
     app.router.add_post("/resumir", resumir)
     app.router.add_post("/obtener", obtener)
     app.router.add_post("/podar", podar)
+    app.router.add_post("/contexto", contexto)
     return app
 
 

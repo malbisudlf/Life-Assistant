@@ -153,6 +153,16 @@ que parece la contraseña (6 o más caracteres con algún dígito o símbolo), n
 de un trozo de calendario por orden, con el texto recortado a 240 caracteres. Lo usa la
 máquina del tiempo (`dia_reconstruir`, «¿qué hice el 3 de agosto?»; ver `docs/JARVIS.md`).
 
+## La conversación alrededor (fase 1, 2026-12-18)
+
+Un WhatsApp encontrado suelto («el martes 22 salimos») no dice a qué contesta ni qué vino
+después. `POST /contexto {ids, alrededor?}` devuelve, para cada id de WhatsApp, los
+mensajes de antes y de después del mismo chat (como mucho 10 por lado; índice
+`docs_chat_fecha`). `vida_buscar` la pide para los tres primeros WhatsApp de cada búsqueda
+(`VIDA_CONTEXTO_N`, `VIDA_CONTEXTO_ALREDEDOR`) y los devuelve en `conversacion`, con la
+misma marca de siempre: «TÚ» lo escribió él y lo demás va entre corchetes. Si jacobo aún
+no tiene `/contexto`, lo encontrado sale sin ella.
+
 ## Lo que falta
 
 - **WhatsApp en el catálogo** (segunda fase): hoy el puente guarda el texto 30 días y de un

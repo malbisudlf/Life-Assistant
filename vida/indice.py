@@ -41,6 +41,8 @@ LISTAR_MAX  = 400
 RESUMEN_MAX = 2500
 PENDIENTES_MAX = 200
 OBTENER_MAX = 50
+CONTEXTO_MAX = 10       # mensajes de antes y de después, cada lado
+CONTEXTO_IDS_MAX = 8
 # Lo que separa el texto que manda el backend del resumen que se le pega detrás.
 MARCA_RESUMEN = "\n\nResumen: "
 # Palabras que no ayudan a encontrar nada y que, en modo «todas», dejarían sin resultados
@@ -63,6 +65,8 @@ create table if not exists docs (
     extra   text not null default '{}'
 );
 create index if not exists docs_fuente_fecha on docs (fuente, fecha);
+create index if not exists docs_chat_fecha on docs (json_extract(extra, '$.chat'), fecha)
+    where fuente = 'whatsapp';
 create table if not exists resumenes (
     id      text primary key,
     version text not null default '',
@@ -291,6 +295,39 @@ class Indice:
                 "select id, fuente, fecha, titulo, quien, extra, substr(texto, 1, 600) as fragmento "
                 "from docs where id in (%s)" % ",".join("?" * len(ids)), ids).fetchall()
         return {"documentos": [self._fila(f) for f in filas]}
+
+    def contexto(self, ids, alrededor: int = 4) -> dict:
+        """Lo que rodea a unos documentos encontrados: un WhatsApp suelto («el 22 salimos»)
+        no dice a qué contesta ni qué se dijo después. Para cada id de WhatsApp, los
+        `alrededor` mensajes de antes y de después del MISMO chat, en orden; los demás
+        (correo, archivo) no tienen vecinos: su texto ya es entero. Fase 1 del buscador
+        (2026-12-18): lo pide el backend para los primeros resultados de cada búsqueda."""
+        ids = [str(i)[:ID_MAX] for i in (ids or []) if str(i).strip()][:CONTEXTO_IDS_MAX]
+        try:
+            alrededor = max(1, min(int(alrededor or 4), CONTEXTO_MAX))
+        except (TypeError, ValueError):
+            alrededor = 4
+        salida = {}
+        campos = "id, fuente, fecha, titulo, quien, extra, substr(texto, 1, 400) as fragmento"
+        with self._lock:
+            for id_ in ids:
+                fila = self._db.execute(
+                    "select fuente, fecha, json_extract(extra, '$.chat') as chat from docs where id = ?",
+                    (id_,)).fetchone()
+                if not fila or fila["fuente"] != "whatsapp" or not fila["chat"]:
+                    continue
+                params = ("whatsapp", fila["chat"], fila["fecha"], alrededor)
+                antes = self._db.execute(
+                    f"select {campos} from docs where fuente = ? and json_extract(extra, '$.chat') = ? "
+                    "and fecha < ? order by fecha desc limit ?", params).fetchall()
+                despues = self._db.execute(
+                    f"select {campos} from docs where fuente = ? and json_extract(extra, '$.chat') = ? "
+                    "and fecha > ? order by fecha limit ?", params).fetchall()
+                mismo = self._db.execute(
+                    f"select {campos} from docs where fuente = ? and json_extract(extra, '$.chat') = ? "
+                    "and fecha = ? order by rowid", params[:3]).fetchall()
+                salida[id_] = [self._fila(f) for f in [*reversed(antes), *mismo, *despues]]
+        return {"contextos": salida}
 
     def podar(self, fuente: str, pasada: str) -> int:
         """Tras repasar una fuente ENTERA, borra lo que no se vio en esa pasada (lo que ya

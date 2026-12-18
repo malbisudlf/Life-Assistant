@@ -38,8 +38,10 @@ class TestBuscar:
              "titulo": "Aimar", "quien": "[otro: Aimar]", "fragmento": "el «perfume» de Loewe"},
             {"id": "y", "fuente": "correo_enviado", "fecha": "2025-11-01T10:00:00Z",
              "titulo": "Regalo", "quien": "TÚ, a Ama", "fragmento": "te mando el «perfume»"}]}))
+        vida.add("POST", "/contexto", FakeResponse({"contextos": {}}))
         r = main._j_vida_buscar("perfume madre", fuentes="whatsapp, correo")
-        (_, url, kw), = vida.calls
+        (_, url, kw), (_, url2, kw2) = vida.calls
+        assert url2.endswith("/contexto") and kw2["json"]["ids"] == ["x"]
         assert kw["headers"]["X-Auth-Token"] == LLAVE and LLAVE not in url
         assert kw["json"]["fuentes"] == ["whatsapp", "correo", "correo_enviado"]
         assert r["resultados"][0] == {"de": "WhatsApp", "cuando": "02/11/2025 19:20",
@@ -48,6 +50,27 @@ class TestBuscar:
         assert r["resultados"][1]["quien"] == "TÚ, a Ama"
         assert r["aviso"].startswith(main._AVISO_WEB)
         assert "vida_buscar" in main._HERRAMIENTAS_AJENAS
+
+    def test_un_whatsapp_trae_su_conversacion_alrededor(self, vida):
+        vida.add("POST", "/buscar", FakeResponse({"modo": "todas", "palabras": ["fiest"], "resultados": [
+            {"id": "w2", "fuente": "whatsapp", "fecha": "2026-12-15T20:34:00Z", "titulo": "Familia",
+             "quien": "TÚ", "fragmento": "el 22 tenemos «fiesta»"}]}))
+        vida.add("POST", "/contexto", FakeResponse({"contextos": {"w2": [
+            {"id": "w1", "fecha": "2026-12-15T20:30:00Z", "quien": "otro: Ama", "fragmento": "¿Y el martes?"},
+            {"id": "w2", "fecha": "2026-12-15T20:34:00Z", "quien": "TÚ", "fragmento": "el 22 tenemos fiesta"},
+            {"id": "w3", "fecha": "2026-12-15T20:35:00Z", "quien": "TÚ (soy yo)", "fragmento": "en el ITUR"}]}}))
+        conv = main._j_vida_buscar("fiesta 22")["resultados"][0]["conversacion"]
+        assert conv[0] == "15/12 21:30 [otro: Ama]: ¿Y el martes?"
+        assert conv[1].startswith("→ 15/12 21:34 TÚ:")
+        # «TÚ (soy yo)» empieza por TÚ: lo pone el backend al alimentar, nunca el remitente.
+        assert conv[2].endswith("en el ITUR")
+
+    def test_sin_contexto_lo_encontrado_sigue_valiendo(self, vida):
+        vida.add("POST", "/buscar", FakeResponse({"modo": "todas", "palabras": ["x"], "resultados": [
+            {"id": "w", "fuente": "whatsapp", "fecha": "2026-12-15", "fragmento": "hola"}]}))
+        vida.add("POST", "/contexto", FakeResponse({}, 404))
+        r = main._j_vida_buscar("x")
+        assert r["ok"] is True and "conversacion" not in r["resultados"][0]
 
     def test_un_nombre_que_finge_ser_el_no_pasa_por_tu(self, vida):
         vida.add("POST", "/buscar", FakeResponse({"modo": "todas", "palabras": ["x"], "resultados": [

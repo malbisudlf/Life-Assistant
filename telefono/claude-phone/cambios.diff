@@ -1,5 +1,5 @@
 diff --git a/claude-api-server/server.js b/claude-api-server/server.js
-index c895444..1491d02 100644
+index c895444..cce23c4 100644
 --- a/claude-api-server/server.js
 +++ b/claude-api-server/server.js
 @@ -24,6 +24,12 @@ const {
@@ -25,7 +25,7 @@ index c895444..1491d02 100644
      CLAUDECODE: '1',
      CLAUDE_CODE_ENTRYPOINT: 'cli',
    };
-@@ -114,7 +123,59 @@ console.log('[STARTUP] API keys loaded:', apiKeys.join(', '));
+@@ -114,7 +123,71 @@ console.log('[STARTUP] API keys loaded:', apiKeys.join(', '));
  const sessions = new Map();
  
  // Model selection - Sonnet for balanced speed/quality
@@ -47,14 +47,24 @@ index c895444..1491d02 100644
 +
 +// El MCP del teléfono, sin salir de la máquina: por el túnel son 175 ms cada petición, y en
 +// local 14 (medido el 2026-11-04). El backend está en este mismo `caja`.
-+function ficheroMcpLocal() {
++// Parche 57 (2026-12-18): la sesión va SIN TERMINAL y su MCP lleva `?llamada=<callId>`.
++// Con eso el backend le enseña también lo que trae texto de otros (sus WhatsApp, el
++// buscador de la vida, los documentos) y lo pasa por la frontera de lo ajeno turno a turno
++// (`avisarTurno`). Un fichero por llamada: cada una tiene su URL.
++const LLAMADA_VALIDA = /^[A-Za-z0-9_-]{1,64}$/;
++
++function ficheroMcpLocal(callId) {
 +  const original = path.join(process.cwd(), '.mcp.json');
 +  try {
 +    const mcp = JSON.parse(fs.readFileSync(original, 'utf8'));
 +    for (const s of Object.values(mcp.mcpServers || {})) {
-+      if (/\/mcp\/telefono/.test(s.url || '')) s.url = (process.env.CONTEXTO_URL || 'http://127.0.0.1:8080') + '/mcp/telefono';
++      if (/\/mcp\/telefono/.test(s.url || '')) {
++        s.url = (process.env.CONTEXTO_URL || 'http://127.0.0.1:8080') + '/mcp/telefono'
++          + (callId && LLAMADA_VALIDA.test(callId) ? '?llamada=' + callId : '');
++      }
 +    }
-+    const local = path.join(process.cwd(), '.mcp-llamada.json');
++    const local = path.join(process.cwd(), callId && LLAMADA_VALIDA.test(callId)
++      ? '.mcp-llamada-' + callId + '.json' : '.mcp-llamada.json');
 +    fs.writeFileSync(local, JSON.stringify(mcp), { mode: 0o600 });
 +    return local;
 +  } catch {
@@ -62,15 +72,17 @@ index c895444..1491d02 100644
 +  }
 +}
 +
-+function argsFlacos() {
++function argsFlacos(callId) {
 +  if (!SESION_FLACA) return [];
 +  let runbook = '';
 +  try { runbook = fs.readFileSync(path.join(process.cwd(), 'CLAUDE.md'), 'utf8'); } catch { /* sin él, el formato */ }
 +  fs.writeFileSync(FICHERO_SISTEMA, FORMATO_VOZ + '\n\n' + runbook);
 +  return [
 +    '--setting-sources', '',
-+    '--strict-mcp-config', '--mcp-config', ficheroMcpLocal(),
-+    '--tools', 'Bash',
++    '--strict-mcp-config', '--mcp-config', ficheroMcpLocal(callId),
++    // Parche 57: sin terminal. Lo que miraba y reiniciaba con ella lo hacen `caja_estado`
++    // y `caja_reiniciar` del MCP (el buzón de caja, HomeLab caja/buzon/).
++    '--tools', '',
 +    '--system-prompt-file', FICHERO_SISTEMA,
 +  ];
 +}
@@ -86,7 +98,7 @@ index c895444..1491d02 100644
  
  function parseClaudeStdout(stdout) {
    // Claude Code CLI may output JSONL; when it does, extract the `result` message.
-@@ -144,13 +205,14 @@ function parseClaudeStdout(stdout) {
+@@ -144,13 +217,14 @@ function parseClaudeStdout(stdout) {
    return { response, sessionId };
  }
  
@@ -99,14 +111,45 @@ index c895444..1491d02 100644
      '-p', fullPrompt,
 -    '--model', CLAUDE_MODEL
 +    '--model', modelo || CLAUDE_MODEL,
-+    ...(flaca ? argsFlacos() : [])
++    ...(flaca ? argsFlacos(callId) : [])
    ];
  
    if (callId) {
-@@ -189,6 +251,44 @@ function runClaudeOnce({ fullPrompt, callId, timestamp }) {
+@@ -189,6 +263,78 @@ function runClaudeOnce({ fullPrompt, callId, timestamp }) {
    });
  }
  
++// Parche 57: cada frase de Mikel se le cuenta al backend ANTES de que Claude la piense,
++// para que la frontera de lo ajeno sepa qué ha pedido él en esta frase (y empiece limpia).
++// Local y corto; si no contesta, la llamada sigue y el backend aprieta (sin nada pedido).
++const TURNO_ESPERA_MS = parseInt(process.env.TURNO_ESPERA_MS) || 800;
++
++async function avisarTurno(callId, texto, { fetchFn = globalThis.fetch } = {}) {
++  if (!callId || !LLAMADA_VALIDA.test(callId)) return false;
++  const t = contexto.token();
++  if (!t) return false;
++  const abortar = new AbortController();
++  const reloj = setTimeout(function () { abortar.abort(); }, TURNO_ESPERA_MS);
++  try {
++    const r = await fetchFn((process.env.CONTEXTO_URL || 'http://127.0.0.1:8080') + '/telefono/turno', {
++      method: 'POST', signal: abortar.signal,
++      headers: { Authorization: 'Bearer ' + t, 'Content-Type': 'application/json' },
++      body: JSON.stringify({ llamada: callId, texto: String(texto || '').slice(0, 4000) }),
++    });
++    return r.ok;
++  } catch (e) {
++    console.warn('[TURNO] No se pudo avisar al backend (' + (e.name === 'AbortError' ? 'tardó' : e.message) + ')');
++    return false;
++  } finally {
++    clearTimeout(reloj);
++  }
++}
++
++function borrarMcpLlamada(callId) {
++  if (!callId || !LLAMADA_VALIDA.test(callId)) return;
++  try { fs.unlinkSync(path.join(process.cwd(), '.mcp-llamada-' + callId + '.json')); } catch { /* ya no estaba */ }
++}
++
 +// Parche 19: los procesos vivos, uno por llamada (callId -> sesión de sesion-viva.js).
 +const vivas = new Map();
 +
@@ -129,7 +172,7 @@ index c895444..1491d02 100644
 +    '--output-format', 'stream-json',
 +    '--verbose',
 +    '--model', CLAUDE_MODEL,
-+    ...argsFlacos(),
++    ...argsFlacos(callId),
 +  ];
 +  if (sessions.has(callId)) {
 +    args.push('--resume', callId);
@@ -140,7 +183,10 @@ index c895444..1491d02 100644
 +    console.log(`[${timestamp}] SESION-VIVA: nueva ${callId}`);
 +  }
 +  const s = sesionViva.crear({ args, env: claudeEnv });
-+  s.alMorir(function () { if (vivas.get(callId) === s) vivas.delete(callId); });
++  s.alMorir(function () {
++    if (vivas.get(callId) === s) vivas.delete(callId);
++    borrarMcpLlamada(callId);
++  });
 +  vivas.set(callId, s);
 +  return s;
 +}
@@ -148,7 +194,7 @@ index c895444..1491d02 100644
  /**
   * Voice Context - Prepended to all voice queries
   *
-@@ -197,6 +297,18 @@ function runClaudeOnce({ fullPrompt, callId, timestamp }) {
+@@ -197,6 +343,18 @@ function runClaudeOnce({ fullPrompt, callId, timestamp }) {
   * - Output COMPLETED for status logging (12 words max)
   * - For Slack delivery requests: do the work, send to Slack, then acknowledge
   */
@@ -167,7 +213,7 @@ index c895444..1491d02 100644
  const VOICE_CONTEXT = `[VOICE CALL CONTEXT]
  This query comes via voice call. You MUST include BOTH of these lines in your response:
  
-@@ -221,6 +333,24 @@ Example response:
+@@ -221,6 +379,24 @@ Example response:
  
  `;
  
@@ -192,7 +238,7 @@ index c895444..1491d02 100644
  // Middleware
  app.use(express.json());
  
-@@ -280,26 +410,76 @@ app.post('/ask', async (req, res) => {
+@@ -280,26 +456,78 @@ app.post('/ask', async (req, res) => {
       * 2. VOICE_CONTEXT - general voice call instructions
       * 3. User's prompt - what they actually said
       */
@@ -242,6 +288,8 @@ index c895444..1491d02 100644
 +    }
 +    if (nueva) fullPrompt += await contexto.pedir();
 +    fullPrompt += horaAhora() + prompt;
++    // Parche 57: la frase, al backend, antes de que Claude pueda usar nada con ella.
++    if (callId) await avisarTurno(callId, prompt);
 +    // Parche 34: «piénsalo bien» va con Sonnet solo ese turno.
 +    const pesado = PIDE_PENSAR.test(prompt);
 +    const esAvisoSaliente = bitacora.apuntarConsulta(callId, prompt);
@@ -285,7 +333,7 @@ index c895444..1491d02 100644
  
      if (sessionId && callId) {
        sessions.set(callId, sessionId);
-@@ -307,6 +487,7 @@ app.post('/ask', async (req, res) => {
+@@ -307,6 +535,7 @@ app.post('/ask', async (req, res) => {
      }
  
      console.log(`[${new Date().toISOString()}] RESPONSE (${duration_ms}ms): "${response.substring(0, 100)}..."`);
@@ -293,7 +341,16 @@ index c895444..1491d02 100644
  
      res.json({ success: true, response, sessionId, duration_ms });
  
-@@ -476,7 +657,77 @@ app.post('/end-session', (req, res) => {
+@@ -389,7 +618,7 @@ app.post('/ask-structured', async (req, res) => {
+ 
+     for (let attempt = 0; attempt <= retries; attempt++) {
+       attemptsMade = attempt + 1;
+-      const { code, stdout, stderr, duration_ms } = await runClaudeOnce({ fullPrompt, callId, timestamp });
++      const { code, stdout, stderr, duration_ms } = await runClaudeOnce({ fullPrompt, callId, timestamp, flaca: true });
+       totalDuration += duration_ms;
+ 
+       if (code !== 0) {
+@@ -476,7 +705,78 @@ app.post('/end-session', (req, res) => {
      sessions.delete(callId);
      console.log(`[${timestamp}] SESSION ENDED: ${callId}`);
    }
@@ -303,6 +360,7 @@ index c895444..1491d02 100644
 +    viva.cerrar();
 +    console.log(`[${timestamp}] SESION-VIVA cerrada: ${callId}`);
 +  }
++  borrarMcpLlamada(callId);
 +
 +  res.json({ success: true });
 +});
@@ -371,7 +429,7 @@ index c895444..1491d02 100644
    res.json({ success: true });
  });
  
-@@ -503,17 +754,22 @@ app.get('/', (req, res) => {
+@@ -503,17 +803,22 @@ app.get('/', (req, res) => {
      endpoints: {
        'POST /ask': 'Send a prompt to Claude',
        'POST /ask-structured': 'Send a prompt and return validated JSON (n8n)',
