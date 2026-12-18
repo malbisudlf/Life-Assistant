@@ -19684,7 +19684,48 @@ _VIGIA_DETALLE = {
                           "se ha quedado sin red.",
 }
 _VIGIA_NOMBRE = {"jacobo": "jacobo", "home_assistant": "Home Assistant (el token)",
-                 "home_assistant_red": "Home Assistant (la red)"}
+                 "home_assistant_red": "Home Assistant (la red)", "jacobo_calor": "el calor de la P100"}
+
+# El calor de jacobo (pedido el 2026-12-18): ese día la P100 pasó horas a 84 °C EN REPOSO
+# (frena a 82, se apaga a 85) porque su ventilador (`fan3`, el de SYS_FAN2, que no baja de
+# ~560 rpm si gira) marcaba 0 rpm, y nadie avisó: la alerta de Grafana era a 85 °C, justo
+# donde ya se apaga sola. Se mira en el Prometheus de caja, sostenido unos minutos para
+# que un pico de carga no sea una llamada. Sin datos (jacobo apagado o durmiendo) no hay
+# aviso de calor: de eso ya se encarga la caída de «jacobo».
+VIGIA_P100_MAX       = float(os.getenv("VIGIA_P100_MAX", "80"))
+VIGIA_CALOR_MIN      = int(os.getenv("VIGIA_CALOR_MIN", "2"))
+_VIGIA_MIN = {"jacobo_calor": VIGIA_CALOR_MIN}
+_vigia_calor_detalle = {"texto": ""}
+
+
+def _jacobo_calor() -> str:
+    """Qué pasa con el calor de la P100, en una frase, o «» si nada (o no se sabe)."""
+    if not PROMETHEUS_URL:
+        return ""
+    def valor(consulta):
+        for fila in _prom_consulta(consulta):
+            try:
+                return float(fila["value"][1])
+            except (KeyError, IndexError, TypeError, ValueError):
+                continue
+        return None
+    temp = valor('min_over_time(p100_temperatura_celsius{maquina="jacobo"}[3m])')
+    giro = valor('max_over_time(node_hwmon_fan_rpm{maquina="jacobo",sensor="fan3"}[3m])')
+    partes = []
+    if temp is not None and temp >= VIGIA_P100_MAX:
+        partes.append(f"la P100 de jacobo lleva unos minutos a {temp:.0f} °C (frena a 82 y se apaga a 85)")
+    if giro is not None and giro <= 0:
+        partes.append("su ventilador está parado (0 rpm)")
+    if not partes:
+        return ""
+    return ("Señor, " + " y ".join(partes) + ". Conviene apagar jacobo o mirar el ventilador "
+            "antes de que se apague él solo.")
+
+
+def _vigia_detalle(clave: str) -> str:
+    if clave == "jacobo_calor":
+        return _vigia_calor_detalle["texto"] or "La P100 de jacobo se está calentando, señor."
+    return _VIGIA_DETALLE[clave]
 
 
 def _servicios_caidos() -> list:
@@ -19708,6 +19749,14 @@ def _servicios_caidos() -> list:
                 caidos.append("home_assistant")
         except requests.RequestException:
             caidos.append("home_assistant_red")
+    try:
+        calor = _jacobo_calor()
+    except Exception as e:   # noqa: BLE001 — un fallo del termómetro no tumba al vigilante
+        logger.info("Servicios: no se ha podido mirar el calor de jacobo (%s)", type(e).__name__)
+        calor = ""
+    if calor:
+        _vigia_calor_detalle["texto"] = calor
+        caidos.append("jacobo_calor")
     return caidos
 
 
@@ -19721,7 +19770,7 @@ def _contexto_averias() -> str:
     if not caidos:
         return ""
     return ("AVERÍAS AHORA (díselo en tu primera respuesta, antes de nada, en una frase):\n- "
-            + "\n- ".join(_VIGIA_DETALLE[c] for c in caidos))
+            + "\n- ".join(_vigia_detalle(c) for c in caidos))
 
 
 def _vigia_filas() -> dict:
@@ -19779,18 +19828,17 @@ def _vigilar_servicios() -> dict:
         if fila.get("issue_url"):
             continue
         desde = datetime.fromisoformat(str(fila["primera_vez"]).replace("Z", "+00:00"))
-        if (ahora - desde).total_seconds() >= VIGIA_SERVICIOS_MIN * 60:
+        if (ahora - desde).total_seconds() >= _VIGIA_MIN.get(clave, VIGIA_SERVICIOS_MIN) * 60:
             pendientes.append((clave, fila))
     if not pendientes:
         return salida
     # Una sola llamada, aunque se hayan caído varias cosas a la vez
-    texto = " ".join(_VIGIA_DETALLE[c] for c, _ in pendientes)
-    contexto = ("Has llamado tú a Mikel porque esto lleva más de "
-                f"{VIGIA_SERVICIOS_MIN} minutos caído: "
+    texto = " ".join(_vigia_detalle(c) for c, _ in pendientes)
+    contexto = ("Has llamado tú a Mikel porque esto lleva varios minutos mal: "
                 + "; ".join(_VIGIA_NOMBRE.get(c, c) for c, _ in pendientes)
                 + ". No puedes arreglarlo desde aquí salvo que te diga cómo.")
     for clave, fila in pendientes:
-        _apuntar_aviso(REGLA_SERVICIOS, _VIGIA_DETALLE[clave], prioridad=PRIO_ALTA,
+        _apuntar_aviso(REGLA_SERVICIOS, _vigia_detalle(clave), prioridad=PRIO_ALTA,
                        id=str(uuid.uuid5(uuid.NAMESPACE_URL,
                                          f"life-assistant:servicio-cae:{clave}:{fila.get('primera_vez')}")))
     if _llamar(texto[:900], rid="servicios:" + ",".join(c for c, _ in pendientes),
