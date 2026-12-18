@@ -78,14 +78,24 @@ function leerSesion(lineas, id) {
     const cuando = d.timestamp ? Date.parse(d.timestamp) : NaN;
     if (d.type === 'user' && typeof contenido === 'string') {
       const p = separarPrompt(contenido);
-      actual = p ? { cuando: cuando, dicho: p.dicho, avisos: p.avisos, voz: '', herramientas: [], errores: [], fin: cuando } : null;
+      actual = p ? { cuando: cuando, dicho: p.dicho, avisos: p.avisos, voz: '', herramientas: [], llamadas: [], leer: '', errores: [], fin: cuando } : null;
       if (actual) turnos.push(actual);
       return;
     }
     if (!actual || !Array.isArray(contenido)) return;
     contenido.forEach(function (b) {
-      if (d.type === 'assistant' && b.type === 'text' && b.text) actual.voz = extraerVoz(b.text);
-      if (d.type === 'assistant' && b.type === 'tool_use') actual.herramientas.push(String(b.name || '').replace(/^mcp__.+?__/, ''));
+      if (d.type === 'assistant' && b.type === 'text' && b.text) {
+        actual.voz = extraerVoz(b.text);
+        // Lo que pidió leer a la llamada (`📖 LEER: semana`): el reflejo aprendido de leer.
+        const leer = String(b.text).match(/📖\s*LEER:\s*([^\n]+)/);
+        if (leer) actual.leer = leer[1].trim();
+      }
+      if (d.type === 'assistant' && b.type === 'tool_use') {
+        const nombre = String(b.name || '').replace(/^mcp__.+?__/, '');
+        actual.herramientas.push(nombre);
+        // Con sus argumentos: lo que el repaso necesita para aprender un reflejo (aprender.js).
+        actual.llamadas.push({ nombre: nombre, entrada: (b.input && typeof b.input === 'object') ? b.input : {} });
+      }
       if (d.type === 'user' && b.type === 'tool_result') {
         const texto = Array.isArray(b.content) ? b.content.map(function (x) { return x.text || ''; }).join(' ') : String(b.content || '');
         if (b.is_error || /"ok":\s*false|"error":/.test(texto)) actual.errores.push(texto.replace(/\s+/g, ' ').slice(0, 160));

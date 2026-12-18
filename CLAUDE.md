@@ -233,6 +233,7 @@ arquitectura, invariantes del backend, despliegue y convenciones. Lo demás:
 |---|---|
 | `docs/BACKEND_PATRONES.md` | **Antes de tocar `backend/main.py`.** El núcleo: cliente HTTP saliente, ideas, zonas horarias, tokens de Graph, cola de jobs, ingesta de salud, flags del PC, presencia, clima, consultas en paralelo y registro persistente |
 | `docs/ALARMAS.md` | Las alarmas de respaldo: si no confirmas que estás despierto, la casa te despierta. La máquina de estados, por qué el reloj es propio y por qué el ritual vive en Home Assistant |
+| `docs/REFLEJOS.md` | Los reflejos que se aprenden de las llamadas (el repaso los encuentra, él los aprueba en el móvil, la llamada los cumple sin Claude) y «le nota el día»: su voz frente a la suya más el cuerpo de la mañana, y qué cambia en el teléfono |
 | `docs/BRIEF.md` | El resumen diario por correo y el informe semanal: qué va dentro, cuándo sale, la idempotencia y el interruptor |
 | `docs/JACOBO.md` | Jacobo, el Qwen de la P100 de casa: su chat (el mismo bucle de Jarvis con `motor: jacobo`), el núcleo de herramientas con buscar/usar para llegar a todas, las ranuras de caché y las tareas de fondo que prueban jacobo antes que OpenAI |
 | `docs/ROUTER.md` | La sección Router: Haiku decide si una petición la contesta el Qwen de jacobo o la hace Opus pensando de jefe con la cuadrilla. El servicio `router/` de caja (trabajos que sobreviven a la pestaña), lo que el jefe puede y no puede tocar, y cómo se instala |

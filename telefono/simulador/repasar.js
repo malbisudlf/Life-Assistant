@@ -9,6 +9,7 @@
  *   node telefono/simulador/repasar.js --pensar --avisar    # lo de cada noche
  *   node telefono/simulador/repasar.js --horas 72           # más atrás
  *   node telefono/simulador/repasar.js --json --horas 24    # solo mirar, en JSON, sin escribir nada
+ *   node telefono/simulador/repasar.js --aprender           # y propone reflejos nuevos (aprender.js)
  *
  * Tres pasos, y solo el segundo gasta algo:
  *   1. **Mirar** (`friccion.js`, sin modelo): las transcripciones de las sesiones del
@@ -24,6 +25,11 @@
  * issue ni se escribe nada en el repositorio. El aviso al móvil (`--avisar`) solo lleva
  * cuentas («3 llamadas, 2 con roces»), nunca lo que se dijo.
  *
+ * Con `--aprender`, además, mira el último mes (`--dias`, 30) buscando lo que pide siempre
+ * igual y acaba siempre igual, y se lo manda al backend como candidato a reflejo
+ * (`aprender.js`, docs/REFLEJOS.md). Al backend solo van la frase limpia, la herramienta y
+ * sus argumentos; el backend decide qué preguntarle al móvil.
+ *
  * Lo que NO hace: arreglar. Dice qué rozó y lo deja reproducible; el cambio lo hace una
  * sesión con las manos en el código, que puede pasar `simular.js --casos` antes y después.
  */
@@ -35,6 +41,7 @@ const path = require('path');
 const { spawn } = require('child_process');
 
 const { leerSesion, fricciones, casoDe, resumen, NOMBRES } = require('./friccion');
+const aprender = require('./aprender');
 
 const MAX_CASOS_GUARDADOS = 200;
 const MAX_LLAMADAS_A_PENSAR = 8;     // las que se le pasan a Claude, las de más roces
@@ -45,12 +52,14 @@ function opciones(argv) {
   const o = { horas: 24, trabajo: path.join(casa, 'telefono-jarvis'), sesiones: '',
               salida: path.join(casa, 'telefono-repaso'), backend: 'http://127.0.0.1:8080',
               modelo: 'claude-sonnet-5-5', pensar: false, avisar: false, json: false,
+              aprender: false, dias: 30,
               simulador: path.join(casa, 'telefono-simulador') };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--pensar') o.pensar = true;
     else if (a === '--avisar') o.avisar = true;
     else if (a === '--json') o.json = true;
+    else if (a === '--aprender') o.aprender = true;
     else if (a.indexOf('--') === 0 && a.slice(2) in o) {
       const v = argv[++i];
       o[a.slice(2)] = (typeof o[a.slice(2)] === 'number') ? parseInt(v, 10) : v;
@@ -138,12 +147,29 @@ function pensar(texto, modelo) {
   });
 }
 
-/** Una notificación al móvil por el MCP del teléfono (`mandar_notificacion`). */
-async function avisar(backend, dirTrabajo, texto) {
+/** La llave del MCP del teléfono, la misma que usa la sesión de las llamadas. */
+function llaveTelefono(dirTrabajo) {
   const mcp = JSON.parse(fs.readFileSync(path.join(dirTrabajo, '.mcp.json'), 'utf8'));
   const servidor = Object.values(mcp.mcpServers || {}).find(function (s) { return /\/mcp\/telefono/.test(s.url || ''); });
+  return ((servidor || {}).headers || {}).Authorization || '';
+}
+
+/** Los candidatos a reflejo, al backend, que decide cuáles le pregunta. */
+async function proponerReflejos(backend, dirTrabajo, candidatos, fetchImpl) {
+  const r = await (fetchImpl || fetch)(backend.replace(/\/+$/, '') + '/telefono/reflejos/proponer', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: llaveTelefono(dirTrabajo) },
+    body: JSON.stringify({ candidatos: candidatos }),
+    signal: AbortSignal.timeout(20000),
+  });
+  if (!r.ok) throw new Error('el backend contestó ' + r.status);
+  return r.json();
+}
+
+/** Una notificación al móvil por el MCP del teléfono (`mandar_notificacion`). */
+async function avisar(backend, dirTrabajo, texto) {
   const cabeceras = { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream',
-                      Authorization: ((servidor || {}).headers || {}).Authorization || '' };
+                      Authorization: llaveTelefono(dirTrabajo) };
   const url = backend.replace(/\/+$/, '') + '/mcp/telefono';
   const rpc = function (cuerpo) {
     return fetch(url, { method: 'POST', headers: cabeceras, body: JSON.stringify(cuerpo), signal: AbortSignal.timeout(15000) });
@@ -224,6 +250,7 @@ async function principal() {
   }
   const noche = simulacionDeAnoche(o.simulador, Date.now());
   if (noche) informe += '\n' + noche.informe;
+  if (o.aprender) informe += '\n' + await aprenderReflejos(o);
   const ruta = path.join(o.salida, dia + '.md');
   fs.writeFileSync(ruta, informe, { mode: 0o600 });
   console.log('Informe: ' + ruta);
@@ -239,8 +266,34 @@ async function principal() {
   }
 }
 
+/** Los reflejos del último mes: la sección del informe. Nunca lanza. */
+async function aprenderReflejos(o, fetchImpl) {
+  let lista;
+  try {
+    lista = aprender.candidatos(mirar(o.sesiones, o.dias * 24));
+  } catch (e) {
+    return '## Reflejos\n\nNo se han podido mirar las llamadas del mes (' + e.message + ').\n';
+  }
+  let texto = '## Reflejos que se pueden aprender (' + o.dias + ' días)\n\n';
+  if (!lista.length) return texto + 'Ninguno: nada se ha pedido igual y acabado igual bastantes veces.\n';
+  texto += lista.map(function (c) {
+    return '- «' + c.frases.join('» / «') + '» → ' + (c.tipo === 'lectura' ? 'leer ' + c.que : c.herramienta + ' ' + aprender.estable(c.entrada)) +
+           ' (' + c.veces + ' veces, ' + c.dias + ' días)';
+  }).join('\n') + '\n';
+  try {
+    const r = await proponerReflejos(o.backend, o.trabajo, lista, fetchImpl);
+    texto += '\nAl backend: ' + (r.propuestos || 0) + ' preguntados al móvil, ' + (r.ya || 0) + ' ya conocidos, ' +
+             (r.rechazados || 0) + ' que no pueden ser reflejo.\n';
+    console.log('Reflejos: ' + lista.length + ' candidatos, ' + (r.propuestos || 0) + ' preguntados');
+  } catch (e) {
+    texto += '\nNo se han podido mandar al backend (' + e.message + ').\n';
+    console.warn('Repaso: los reflejos no han llegado al backend (' + e.message + ')');
+  }
+  return texto;
+}
+
 if (require.main === module) {
   principal().catch(function (e) { console.error('Repaso: ' + e.message); process.exitCode = 2; });
 }
 
-module.exports = { mirar, escribirLlamada, guardarCasos, opciones, simulacionDeAnoche };
+module.exports = { mirar, escribirLlamada, guardarCasos, opciones, simulacionDeAnoche, aprenderReflejos };

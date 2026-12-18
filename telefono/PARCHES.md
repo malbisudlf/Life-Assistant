@@ -2528,6 +2528,31 @@ en curso). Va DESPUÉS del backend: sin `/telefono/turno` desplegado, la fronter
 (nada pedido) y sin `?llamada=` entendido, no hay buscador; nunca hay terminal.
 Vuelta atrás: `~/stack/copias/server.js.antes-p57`.
 
+## El parche 58: reflejos que se aprenden y la voz del día (2026-12-18)
+
+Dos cosas en la voice-app, solo en ficheros de `nuevos/` (nada en `cambios.diff`). Lo que
+hacen y por qué, en `docs/REFLEJOS.md`.
+
+- **`lib/aprendidos.js`**: los reflejos que Mikel ha aprendido con su sí. Si una frase no
+  es un reflejo escrito a mano (`reflejos.js`), se busca exacta entre los de
+  `GET /telefono/reflejos` (se refresca cada `REFLEJOS_REFRESCO_MS`, 5 min, sin esperar).
+  Una acción la cumple `POST /telefono/reflejo/<id>`; una lectura, `lectura.js`.
+- **`lib/prosodia.js`**: tono, variación, ritmo y pausas de cada frase suya, sobre el audio
+  que `anticipo.transcribirFrase` ya tiene (~10 ms). Se guarda en un cajón por llamada y,
+  cuando `reflejos.atender` confirma que la frase es suya a Jarvis, se manda a
+  `POST /telefono/voz-rasgos` **sin audio ni texto**.
+- **`lib/frase.cjs`**: la limpieza de frases que estaba en `reflejos.js`, aparte para que el
+  repaso de la noche (bajo un `package.json` de módulos ES) compare con la MISMA función.
+
+Variables en `~/.claude-phone/.env`: ninguna nueva obligatoria (usa `LECTURA_URL` y
+`LECTURA_TOKEN`). `REFLEJOS_APRENDIDOS=0` apaga los aprendidos, `PROSODIA=0` la voz.
+
+Se aplica como el 34: copia en `/tmp/p58`, `node test/parche58.test.js` y el resto de
+`test/`, se copian los cuatro ficheros de `lib/` y se reconstruye la voice-app. Va DESPUÉS
+del backend: sin él, `GET /telefono/reflejos` falla y no hay aprendidos (la llamada sigue
+igual), y los rasgos se pierden. El repaso: `repaso-llamadas.service` con `--aprender`
+(`systemctl --user daemon-reload`).
+
 ## Avería del 2026-11-18: FreeSWITCH sin perfil SIP, y nadie se enteró
 
 De las 15:19 a las 16:13 (hora de Madrid) **todas las llamadas fallaron con 503**, las de Mikel
