@@ -113,6 +113,16 @@ class TestElAvisoSeAdelanta:
         assert "en 2 minutos te despierta" in canal_movil[0]["texto"]
 
 
+class TestElRelojDelTick:
+    def test_una_alarma_recien_puesta_despierta_al_tick_antes_de_su_hora(self, monkeypatch):
+        # La prueba del 2026-12-18: puesta para dentro de 4 minutos, el tick dormía hasta
+        # su hora y sonaba sin aviso previo ni amanecer.
+        monkeypatch.setattr(main, "_alarma_siguiente", main.time.time() + 86400)
+        cuando = datetime.now(timezone.utc) + timedelta(minutes=4)
+        main._alarma_marcar_pendiente(cuando)
+        assert abs(main._alarma_siguiente - (cuando - timedelta(minutes=2)).timestamp()) < 1
+
+
 class TestElAmanecer:
     def test_fuera_de_casa_no_amanece(self, mock_requests, canal_movil, ha, monkeypatch):
         monkeypatch.setattr(main, "presencia_vigente", lambda: {"en_casa": False, "zona": "calle"})
