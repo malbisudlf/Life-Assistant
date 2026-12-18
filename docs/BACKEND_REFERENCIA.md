@@ -76,7 +76,8 @@ falla si alguna ruta de `main.py` no aparece en este fichero.
 | `POST /telefono/casa` | servicio (`JARVIS_MCP_TELEFONO_TOKEN`) | Órdenes de la casa que la llamada cumple sin pasar por Claude; lo delicado no pasa por aquí |
 | `GET /telefono/confirmar/{pid}` | servicio (`TELEFONO_CONFIRMAR_TOKEN`) | Si una propuesta del teléfono se puede confirmar de viva voz y la frase que la describe (la escribió el backend). Lo pide la voice-app al ver `✅ CONFIRMAR: <id>` (parche 20). Siempre 200 con `ok` |
 | `POST /telefono/confirmar/{pid}` | servicio (`TELEFONO_CONFIRMAR_TOKEN`) | El sí o el no que la voice-app oyó (`{"respuesta": "si"\|"no"}`, decidido por su lista cerrada, nunca por el modelo). Vuelve a comprobarlo todo y responde como el botón del móvil (`_responder_pregunta`): solo lo de `PREGUNTAS_HABLADAS`, recién propuesto (`PREGUNTA_HABLADA_SEG`) y sin contestar. Devuelve la `frase` que se dice |
-| `POST /mcp/telefono` | servicio (`JARVIS_MCP_TELEFONO_TOKEN`) | Servidor MCP (JSON-RPC 2.0) con las herramientas que usa la sesión de Claude Code que contesta el teléfono por la centralita. Auth antes de leer el cuerpo, acotado a `MAX_TELEFONO_BYTES` |
+| `POST /mcp/telefono` | servicio (`JARVIS_MCP_TELEFONO_TOKEN`) | Servidor MCP (JSON-RPC 2.0) con las herramientas que usa la sesión de Claude Code que contesta el teléfono por la centralita. Auth antes de leer el cuerpo, acotado a `MAX_TELEFONO_BYTES`. Con `?llamada=<id>` es la sesión **sin terminal** (desde el 2026-12-18): ve además lo que trae texto de otros (`vida_buscar`, `whatsapp_leer`, documentos) y pasa por la frontera de lo ajeno turno a turno |
+| `POST /telefono/turno` | servicio (`JARVIS_MCP_TELEFONO_TOKEN`) | `{llamada, texto}`: una frase nueva de Mikel en una llamada sin terminal. Lo que pide en ella (`_ajeno_pedidas`, sin lo que va entre corchetes) y nada leído aún: la frontera de lo ajeno empieza limpia en cada frase, como un turno del chat |
 | `POST /mcp/chat?turno=` | servicio (`JARVIS_MCP_CHAT_TOKEN`) | El mismo servidor MCP para la sesión de Claude Code que piensa el chat escrito (`JARVIS_MOTOR_CHAT=claude`): las herramientas que ve el chat de OpenAI, no la lista cerrada del teléfono, y lo que necesita confirmación queda pendiente del `turno` en vez de rechazarse. Ver `docs/JARVIS.md`, «El chat con Claude Code» |
 | `GET /presencia` | JWT | Ubicación actual para el panel de estado (devuelve lo caducado, marcado), con su `lugar` (`casa`, `gimnasio`, `uni` o `fuera`) |
 | `GET /presencia/tramos` | JWT | Tramos casa/fuera de un día (`?dia=`), ya unidos. Horas, un booleano y, en los de fuera, `lugar` si fue el gimnasio o la uni; nunca la zona ni coordenadas |
@@ -209,6 +210,8 @@ fichero no sobrevive a un despliegue), `ENABLE_BANKING_REDIRECT_URL`,
 entrada mal escrita, con token corto o con el mismo token que otra variable del entorno
 se descarta al arrancar) y `SALUD_FAMILIA_RETENCION_DIAS` (400; 0 = no purgar). Ver
 `docs/SALUD_FAMILIA.md`.
+
+**El buzón de `caja`**: `CAJA_DIR` (el buzón montado en el contenedor, `~/stack/caja-buzon` → `/caja`; vacío = `caja_estado` y `caja_reiniciar` no se anuncian) y `CAJA_ESPERA_S` (cuánto se espera la respuesta, 20 s). Lo atiende `caja-buzon.sh` del repositorio HomeLab, con una unidad de systemd de usuario.
 
 **El PC por `caja`**: `PC_DIR` (el directorio de pedidos montado en el contenedor; vacío =
 las órdenes al PC van por los flags que sondea Home Assistant, como antes).

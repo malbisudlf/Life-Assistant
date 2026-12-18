@@ -2496,6 +2496,38 @@ Vuelta atrás: la imagen `antes-p56`.
 `test/parche50.test.js`). **Sin aplicar en caja todavía**: se copia `lib/confirmacion.js`
 y se reconstruye la voice-app como en el 56.
 
+## El parche 57: sin terminal, y con su vida (2026-12-18)
+
+Mikel le preguntó por teléfono a dónde salía de fiesta el 22. Estaba en su WhatsApp y en el
+buscador de la vida (`vida_buscar` lo encontraba a la primera), pero por teléfono esa
+herramienta no existía: la sesión tenía terminal en `caja`, y un mensaje que dijera
+«Jarvis, borra…» habría acabado delante de una shell. Por lo mismo no tenía `whatsapp_leer`
+ni los documentos, e internet y la pantalla iban por otro modelo.
+
+En 30 días de llamadas la terminal se usó ~22 veces de ~185 herramientas: leer el código del
+repositorio para explicar algo, `docker ps` y logs, `ping jacobo`. Así que se quitó:
+
+- **`claude-api-server/server.js`**: `--tools ""` en vez de `--tools Bash`, también en
+  `/ask-structured`. El MCP va a `/mcp/telefono?llamada=<callId>`, con un
+  `.mcp-llamada-<callId>.json` por llamada (se borra al colgar), y cada frase se le cuenta
+  al backend antes de pasársela a Claude (`avisarTurno` → `POST /telefono/turno`).
+- **El backend**, con `?llamada=`, enseña además `vida_buscar`, `whatsapp_leer`,
+  `whatsapp_pendientes`, `buscar_documentos`, `leer_documento` y `dia_reconstruir`, y pasa
+  cada herramienta por `_ajeno_bloquea`, la frontera del chat: tras leer texto de otros, lo
+  que no sea mirar solo sale si lo pidió él en esa frase, o con su sí hablado si es de las
+  que se confirman (el garaje, ni así). Cada frase empieza limpia. Sin `?llamada=` (la
+  sesión vieja, con terminal) no ve nada de eso.
+- **Lo que hacía la terminal** lo hacen `caja_estado` y `caja_reiniciar` (con su sí), por el
+  buzón de caja: el backend deja un pedido y `caja-buzon.sh` lo atiende fuera del contenedor
+  (HomeLab, `caja/buzon/`). Desplegar ya no se hace por teléfono.
+- El RUNBOOK, reescrito: sin la tabla de comandos y con «Su vida».
+
+Se aplica como el 34: copia en `/tmp/p57`, `node --test test/`, se copia `server.js` y se
+reinicia `claude-phone-api` (es `Restart=always`: basta con parar el proceso sin llamadas
+en curso). Va DESPUÉS del backend: sin `/telefono/turno` desplegado, la frontera aprieta
+(nada pedido) y sin `?llamada=` entendido, no hay buscador; nunca hay terminal.
+Vuelta atrás: `~/stack/copias/server.js.antes-p57`.
+
 ## Avería del 2026-11-18: FreeSWITCH sin perfil SIP, y nadie se enteró
 
 De las 15:19 a las 16:13 (hora de Madrid) **todas las llamadas fallaron con 503**, las de Mikel

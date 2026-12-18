@@ -34,7 +34,8 @@ dice (ver «El catálogo», abajo).
 - **Lo que encuentra lo escribió cualquiera.** `vida_buscar` está en `_HERRAMIENTAS_AJENAS`:
   después de buscar, nada que dé órdenes sin que él lo pida en su mensaje. Cada resultado
   lleva quién: «TÚ» solo si lo escribió él; lo demás, entre corchetes, como en
-  `whatsapp_leer`. Por teléfono no está, porque allí hay shell.
+  `whatsapp_leer`. Por teléfono está desde el 2026-12-18, cuando la sesión se quedó sin
+  terminal (parche 57 en `telefono/PARCHES.md`), con la misma frontera turno a turno.
 - **De WhatsApp, solo la agenda y los grupos**, como lo pendiente (`_wa_pend_pasada`): de un
   número desconocido no se guarda nada.
 - **Por dónde sigue** lo dice el propio índice (`/salud`: lo más reciente de cada fuente),

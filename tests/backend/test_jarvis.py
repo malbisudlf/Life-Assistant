@@ -485,6 +485,8 @@ class TestJarvisDespachador:
         monkeypatch.setattr(main, "MISIONES", True)
         # Y los recordatorios por persona, que nacen apagados.
         monkeypatch.setattr(main, "RECORDAR_CUANDO", True)
+        # Y el buzón de caja, que sin él montado no tiene a quién pedirle nada.
+        monkeypatch.setattr(main, "_caja_listo", lambda: True)
         esquema = main._jarvis_esquema()
         nombres = {h["function"]["name"] for h in esquema}
         # Todas menos las internas, que solo ejecuta un botón y no se anuncian a ningún modelo.
