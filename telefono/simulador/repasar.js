@@ -194,12 +194,23 @@ function guardarCasos(ruta, nuevos) {
 
 /**
  * Lo que dejó el simulador de la noche con el Mikel que improvisa (simular.js --improvisa):
- * una sección del informe y media frase del aviso. Nada si no corrió en las últimas 12 h.
+ * una sección del informe y media frase del aviso. Nada si nunca ha corrido aquí.
+ *
+ * Si ha corrido y anoche no, se dice: estuvo cuatro noches seguidas cayéndose al montar
+ * (18-21 de diciembre de 2026) y el informe simplemente no lo mencionaba. Al móvil solo va
+ * la primera noche que falta; las siguientes quedan en el informe.
  */
 function simulacionDeAnoche(dir, ahora) {
   let r;
   try { r = JSON.parse(fs.readFileSync(path.join(dir, 'ultima-noche.json'), 'utf8')); } catch { return null; }
-  if (!r || !r.cuando || ahora - Date.parse(r.cuando) > 12 * 3600 * 1000) return null;
+  if (!r || !r.cuando) return null;
+  const horas = (ahora - Date.parse(r.cuando)) / 3600000;
+  if (horas > 12) {
+    const ultima = new Date(r.cuando).toLocaleDateString('sv-SE', { timeZone: 'Europe/Madrid' });
+    return { mal: horas < 36 ? 1 : 0, linea: 'El simulador no corrió anoche.',
+             informe: '## El simulador de anoche\n\nNo corrió: la última vez que acabó fue el ' + ultima + '. ' +
+                      'Por qué: `journalctl --user -u simulador-noche -n 20`.\n' };
+  }
   const mal = (r.mal || []).length;
   let informe = '## El simulador de anoche (Mikel improvisado)\n\n' + r.bien + ' de ' + r.total + ' llamadas bien.\n';
   (r.mal || []).forEach(function (m) {

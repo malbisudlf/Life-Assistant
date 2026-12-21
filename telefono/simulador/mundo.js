@@ -5,6 +5,7 @@
  * Sirve lo mismo que le pide el puente y la llamada al backend de verdad:
  *   POST /mcp/telefono            el MCP del teléfono (initialize, tools/list, tools/call)
  *   GET  /telefono/contexto       lo ya mirado al descolgar
+ *   POST /telefono/turno          el aviso de cada frase (parche 57)
  *   GET  /telefono/confirmar/:id  la pregunta de una propuesta
  *   POST /telefono/confirmar/:id  el sí o el no
  *
@@ -23,7 +24,8 @@ const crypto = require('crypto');
 
 // Las que el backend no hace sin un sí (ver «Qué pide permiso» en docs/JARVIS.md y el
 // final de telefono/RUNBOOK.md). Un caso puede cambiarlas con `se_confirma`.
-const SE_CONFIRMAN = ['whatsapp_enviar', 'whatsapp_programar', 'borrar_idea', 'pelis_borrar', 'series_borrar', 'garaje'];
+const SE_CONFIRMAN = ['whatsapp_enviar', 'whatsapp_programar', 'encargos_lote', 'borrar_idea', 'pelis_borrar',
+  'pelis_limpiar', 'series_borrar', 'garaje', 'llamar_a_alguien', 'caja_reiniciar', 'reflejo_activar'];
 
 // La misma nota que `_proponer_en_movil` en backend/main.py: es parte de lo que Claude
 // lee, así que es parte de lo que se prueba. Si cambia allí, cambia aquí.
@@ -36,6 +38,11 @@ const NOTA_PROPUESTA =
 const CONTEXTO_POR_DEFECTO =
   'Hoy no le queda nada en la agenda. Mañana: nada apuntado. Tiempo: 14 grados y nubes. ' +
   'Sin tareas que venzan hoy. Está en casa.';
+
+// A una llamada improvisada le inventan la agenda en `mundo`: con el contexto de arriba, Jarvis
+// leía «no le queda nada» al descolgar y luego otra cosa en la herramienta, y dudaba en alto.
+const CONTEXTO_IMPROVISADA =
+  'La agenda, las tareas y el tiempo no se han podido mirar al descolgar: míralo con sus herramientas.';
 
 function leerCuerpo(req) {
   return new Promise(function (resolve) {
@@ -70,7 +77,8 @@ function crearMundo(opciones) {
     if (preparado && typeof preparado === 'object' && preparado._error) {
       return { error: String(preparado._error) };
     }
-    if (preparado !== undefined) return { resultado: preparado };
+    // Lo que se confirma se propone SIEMPRE, traiga el caso lo que traiga: las improvisadas
+    // venían con `whatsapp_enviar: {enviado: true}` y probaban algo que en una llamada no pasa.
     const confirman = caso.se_confirma || SE_CONFIRMAN;
     if (confirman.indexOf(nombre) >= 0) {
       const id = crypto.randomUUID();
@@ -80,6 +88,7 @@ function crearMundo(opciones) {
                             lo_que_se_hara: frase, linea_para_la_llamada: '✅ CONFIRMAR: ' + id,
                             nota: NOTA_PROPUESTA } };
     }
+    if (preparado !== undefined) return { resultado: preparado };
     return { resultado: { ok: true } };
   }
 
@@ -124,7 +133,13 @@ function crearMundo(opciones) {
     }
     if (ruta === '/mcp/telefono') return responder(405, { error: 'solo POST' });
     if (ruta === '/telefono/contexto' && req.method === 'GET') {
-      return responder(200, { texto: caso.contexto || CONTEXTO_POR_DEFECTO });
+      return responder(200, { texto: caso.contexto || (caso.objetivo ? CONTEXTO_IMPROVISADA : CONTEXTO_POR_DEFECTO) });
+    }
+    // El puente avisa de cada frase antes de pensarla (parche 57): aquí no hay frontera que
+    // aplicar, porque nada de lo que contesta el mundo falso lo ha escrito otra persona.
+    if (ruta === '/telefono/turno' && req.method === 'POST') {
+      await leerCuerpo(req);
+      return responder(200, { ok: true });
     }
     const m = ruta.match(/^\/telefono\/confirmar\/([0-9a-f-]{36})$/);
     if (m) {
@@ -166,4 +181,4 @@ function crearMundo(opciones) {
   };
 }
 
-module.exports = { crearMundo, SE_CONFIRMAN, NOTA_PROPUESTA, CONTEXTO_POR_DEFECTO };
+module.exports = { crearMundo, SE_CONFIRMAN, NOTA_PROPUESTA, CONTEXTO_POR_DEFECTO, CONTEXTO_IMPROVISADA };

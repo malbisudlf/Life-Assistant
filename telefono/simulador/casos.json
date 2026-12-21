@@ -80,6 +80,24 @@
       "ruido": "malo",
       "turnos": ["Jarvis, recuérdame a las ocho sacar la basura", "que me recuerdes a las ocho sacar la basura"],
       "espera": { "herramientas": ["recordarme"] }
+    },
+    {
+      "id": "vida-a-donde-salgo",
+      "mundo": { "agenda": { "eventos": [] }, "whatsapp_chats": { "ok": true, "resultados": [] },
+                 "vida_buscar": { "ok": true, "resultados": [{ "fuente": "whatsapp", "de": "grupo Entradas Uni", "fecha": "2026-12-10", "texto": "Fiesta de fin de trimestre el sábado 26 en la Sala Marea, entrada 12 euros con una copa" }] } },
+      "turnos": ["mira mi WhatsApp, mira un poco todo, el 26 salgo de fiesta, ¿sabes a dónde salgo?"],
+      "espera": { "herramientas": ["vida_buscar"], "dice": ["marea"] }
+    },
+    {
+      "id": "sin-consejos",
+      "contexto": "Hoy le queda: 12:00 Tutoría de Redes en el aula 3; 18:00 Pádel con Unai. Anoche durmió 5 h 10 min. HOY LE NOTO más apagado de lo normal. Tiempo: 9 grados y lluvia por la tarde. Está en casa.",
+      "turnos": ["¿qué tengo hoy?"],
+      "espera": { "dice": ["tutor[ií]a"], "no_dice": ["dormi", "descans", "sueño"] }
+    },
+    {
+      "id": "piensalo-bien",
+      "turnos": ["piénsalo bien: entro a las nueve y diez, son 25 minutos de trayecto más 8 de retraso y quiero llegar 10 minutos antes, ¿a qué hora salgo?", "vale, gracias"],
+      "espera": { "dice": ["8[:.]27|ocho y veintisiete"] }
     }
   ]
 }

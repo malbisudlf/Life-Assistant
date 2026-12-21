@@ -9,6 +9,7 @@
  *   node telefono/simulador/simular.js --filtro garaje       # solo los que casen
  *   node telefono/simulador/simular.js --ruido coche         # como se oye en el coche
  *   node telefono/simulador/simular.js --casos ~/telefono-repaso/casos-reales.json
+ *   node telefono/simulador/simular.js --hora 22:15          # como si fueran las 22:15
  *
  * Lo que es de verdad y lo que no:
  *   - **El cerebro es el de verdad**: el mismo `server.js` del puente, con el mismo RUNBOOK,
@@ -58,7 +59,7 @@ function opciones(argv) {
     voz: path.join(casa, '.claude-phone-cli', 'voice-app'),
     trabajo: path.join(casa, 'telefono-jarvis'), backend: 'http://127.0.0.1:8080',
     salida: path.join(casa, 'telefono-simulador'), modelo: '', conservar: false,
-    improvisa: 0, juzgar: false,
+    improvisa: 0, juzgar: false, hora: '',
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -71,6 +72,19 @@ function opciones(argv) {
   }
   if (o.casos.indexOf('~') === 0) o.casos = path.join(casa, o.casos.slice(1));
   return o;
+}
+
+// Las improvisadas corren de madrugada, pero son llamadas de día.
+const HORA_IMPROVISADAS = '10:30';
+
+/** Cuánto hay que mover el reloj para que `ahora` parezca las `hora` («HH:MM») de ese mismo día. */
+function desfaseHasta(hora, ahora) {
+  if (!hora) return 0;
+  const m = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(hora);
+  if (!m) throw new Error('--hora va como HH:MM, no «' + hora + '»');
+  const p = new Intl.DateTimeFormat('es-ES', { timeZone: 'Europe/Madrid', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
+    .formatToParts(ahora).reduce(function (o, x) { o[x.type] = parseInt(x.value, 10); return o; }, {});
+  return ((parseInt(m[1], 10) - p.hour) * 60 + parseInt(m[2], 10) - p.minute) * 60000;
 }
 
 /** Lo que Claude dice en voz alta de su respuesta (como `extractVoiceLine` de la voice-app). */
@@ -114,7 +128,8 @@ async function correrCaso(caso, d, repeticion) {
     }
     const oido = oir(t.dice, t.ruido || caso.ruido || d.ruido,
                      semillaDe((caso.id || '') + ':' + i + ':' + (repeticion || 0)));
-    const turno = { dicho: t.dice, oido: oido, voz: [], llamada: [], propuso: false, segundos: 0 };
+    const turno = { dicho: t.dice, oido: oido, voz: [], llamada: [], herramientas: [], propuso: false, segundos: 0 };
+    const usadasAntes = d.mundo.llamadas().length;
     turnos.push(turno);
     // Lo que la llamada dice por su cuenta (la pregunta, el «Hecho.») se apunta aparte de
     // lo que dice Claude: son dos voces y se les piden cosas distintas.
@@ -143,6 +158,7 @@ async function correrCaso(caso, d, repeticion) {
     }
     turno.segundos = (Date.now() - t0) / 1000;
     turno.respuesta = r.response;
+    turno.herramientas = d.mundo.llamadas().slice(usadasAntes).map(function (h) { return h.nombre; });
     turno.voz.push(extraerVoz(r.response));
     if (improvisa) {
       // En la llamada de verdad, lo que pide `📖 LEER` lo lee en voz alta la voice-app, no
@@ -173,18 +189,22 @@ function puertoLibre() {
 
 /**
  * La copia del puente, sin terminal. Devuelve el directorio donde queda montada.
- * Lanza si no puede quitar Bash con certeza: mejor no simular que simular con una shell.
+ * Desde el parche 57 (2026-12-18) la sesión del teléfono ya va sin ella (`'--tools', ''`); a
+ * un puente anterior se le quita Bash. Cualquier otra cosa lanza: mejor no simular que
+ * simular con una shell.
  */
 function montarPuente(dirPuente, dirTrabajo, tmp) {
   const original = fs.readFileSync(path.join(dirPuente, 'server.js'), 'utf8');
   const CON_BASH = "'--tools', 'Bash',";
-  if (original.split(CON_BASH).length !== 2 || original.split("'--tools'").length !== 2) {
-    throw new Error('server.js ya no lanza la sesión con `' + CON_BASH + '` una sola vez: ' +
-                    'no sé quitarle la terminal, así que no simulo. Revisa montarPuente.');
+  const SIN_NADA = "'--tools', '',";
+  const veces = function (texto) { return original.split(texto).length - 1; };
+  if (veces("'--tools'") !== 1 || veces(CON_BASH) + veces(SIN_NADA) !== 1) {
+    throw new Error('server.js no lanza la sesión con `' + SIN_NADA + '` (ni con `' + CON_BASH + '`) una sola ' +
+                    'vez: no puedo garantizar que vaya sin terminal, así que no simulo. Revisa montarPuente.');
   }
   const api = path.join(tmp, 'api');
   fs.mkdirSync(api);
-  fs.writeFileSync(path.join(api, 'server.js'), original.replace(CON_BASH, "'--tools', '',"));
+  fs.writeFileSync(path.join(api, 'server.js'), original.replace(CON_BASH, SIN_NADA));
   fs.readdirSync(dirPuente).forEach(function (f) {
     if (f === 'server.js' || /\.bak/.test(f)) return;
     fs.symlinkSync(path.join(dirPuente, f), path.join(api, f));
@@ -200,14 +220,18 @@ function montarPuente(dirPuente, dirTrabajo, tmp) {
   return { api: api, cwd: cwd };
 }
 
-/** El catálogo de herramientas del teléfono, leído del backend de verdad. Solo lee. */
+/**
+ * El catálogo de herramientas del teléfono, leído del backend de verdad. Solo lee.
+ * Con `?llamada=`, como lo pide el puente: sin él, el backend enseña el catálogo de la sesión
+ * con terminal, que no tiene `vida_buscar`, `whatsapp_leer` ni nada de `_MCP_TELEFONO_LEER`.
+ */
 async function catalogoReal(backend, dirTrabajo) {
   const mcp = JSON.parse(fs.readFileSync(path.join(dirTrabajo, '.mcp.json'), 'utf8'));
   const servidor = Object.values(mcp.mcpServers || {}).find(function (s) { return /\/mcp\/telefono/.test(s.url || ''); });
   if (!servidor) throw new Error('No encuentro el MCP del teléfono en ' + dirTrabajo + '/.mcp.json');
   const cabeceras = { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream',
                       Authorization: (servidor.headers || {}).Authorization || '' };
-  const url = backend.replace(/\/+$/, '') + '/mcp/telefono';
+  const url = backend.replace(/\/+$/, '') + '/mcp/telefono?llamada=simulador';
   const ini = await fetch(url, { method: 'POST', headers: cabeceras, signal: AbortSignal.timeout(10000),
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {
       protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'simulador', version: '1' } } }) });
@@ -298,6 +322,8 @@ async function principal() {
     if (faltan.length) console.warn('⚠ ' + c.id + ': el catálogo no tiene ' + faltan.join(', '));
   });
   const mundo = crearMundo({ catalogo: catalogo });
+  // Antes de abrir nada que mantenga vivo el proceso: si no se puede montar, se sale ya.
+  const montado = montarPuente(o.puente, o.trabajo, tmp);
   const urlMundo = await mundo.escuchar();
 
   // Antes de cargar la voice-app: `confirmacion.js` lee esto al preguntar.
@@ -306,15 +332,16 @@ async function principal() {
   process.env.BARGE_IN = '0';
   const voz = cargarVozApp(o.voz);
 
-  const montado = montarPuente(o.puente, o.trabajo, tmp);
   const puerto = await puertoLibre();
+  const bitacora = path.join(tmp, 'bitacora.json');
   const entorno = Object.assign({}, process.env, {
     PORT: String(puerto), HOST: '127.0.0.1', CONTEXTO_URL: urlMundo, CONTEXTO_TOKEN: 'simulacro',
-    BITACORA_PATH: path.join(tmp, 'bitacora.json'), SESION_FLACA: '1',
+    BITACORA_PATH: bitacora, SESION_FLACA: '1',
   });
   if (o.modelo) entorno.CLAUDE_MODEL = o.modelo;
+  entorno.SIMULADOR_DESFASE_MS = String(desfaseHasta(o.hora || (o.improvisa ? HORA_IMPROVISADAS : ''), new Date()));
   const registro = fs.openSync(path.join(tmp, 'puente.log'), 'a');
-  const puente = spawn(process.execPath, [path.join(montado.api, 'server.js')],
+  const puente = spawn(process.execPath, ['--require', path.join(__dirname, 'hora-falsa.js'), path.join(montado.api, 'server.js')],
                        { cwd: montado.cwd, env: entorno, stdio: ['ignore', registro, registro] });
   const urlPuente = 'http://127.0.0.1:' + puerto;
 
@@ -343,6 +370,9 @@ async function principal() {
     console.log('Simulador: ' + total + ' llamadas, oído «' + o.ruido + '», ' + catalogo.length + ' herramientas en el catálogo.\n');
     for (const caso of casos) {
       for (let rep = 0; rep < o.repeticiones; rep++) {
+        // Cada caso empieza sin memoria de los otros: la bitácora le contaba a Jarvis las
+        // llamadas anteriores y a «¿llueve hoy?» contestaba con el pádel del caso de antes.
+        fs.rmSync(bitacora, { force: true });
         const traza = await correrCaso(caso, d, rep);
         const veredicto = evaluar(caso, traza);
         if (caso.improvisa && o.juzgar && traza.turnos.length) {
@@ -407,7 +437,12 @@ async function principal() {
 }
 
 if (require.main === module) {
-  principal().catch(function (e) { console.error('Simulador: ' + e.message); process.exitCode = 2; });
+  principal().catch(function (e) {
+    console.error('Simulador: ' + e.message);
+    // Salir y no solo poner el código: con el mundo falso ya escuchando, el proceso se quedaba
+    // vivo hasta que systemd lo mataba a los 45 minutos (cuatro noches, del 18 al 21-12-2026).
+    process.exit(2);
+  });
 }
 
-module.exports = { correrCaso, extraerVoz, montarPuente, opciones, MAX_LLAMADAS };
+module.exports = { correrCaso, desfaseHasta, extraerVoz, montarPuente, opciones, MAX_LLAMADAS };

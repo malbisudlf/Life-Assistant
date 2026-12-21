@@ -20,6 +20,7 @@ caso que se puede volver a pasar.
 |---|---|
 | `simular.js` | El runner del simulador. Monta una copia del puente, el mundo falso, y pasa los casos |
 | `mundo.js` | El backend de mentira: el MCP del teléfono, el contexto al descolgar y la confirmación |
+| `hora-falsa.js` | El reloj de la copia del puente (`--hora`): las llamadas de madrugada son «de día» |
 | `oido.js` | Estropea la frase como la estropea el oído en el coche, siempre igual para el mismo caso |
 | `juez.js` | Qué tenía que pasar y si pasó. Sin modelo |
 | `casos.json` | Los casos versionados. **Todos inventados** |
@@ -35,7 +36,7 @@ igual que el teléfono y el chat:
 
 - **Simulador**: cada llamada simulada gasta lo que una de verdad igual de larga (un turno
   de Sonnet por frase; el sí o el no de una confirmación no gasta, lo decide la voice-app).
-  Los doce casos son unos catorce turnos. Por eso **no corre solo** y tiene un tope de 15
+  Los quince casos son unos veinte turnos. Por eso **no corre solo** y tiene un tope de 15
   llamadas por tirada (`--max` para subirlo a propósito).
 - **Repaso**: mirar no gasta nada. Pensar es **una** sesión de Sonnet sin herramientas, y
   solo las noches en que hubo algún roce.
@@ -67,6 +68,21 @@ node telefono/simulador/simular.js --casos ~/telefono-simulador/casos-improvisad
   pasarla después de arreglar. Y `ultima-noche.json`, que **el repaso de las 05:10 cuenta**
   en su informe y en su aviso (no hay aviso aparte).
 
+**Lo que falseaba la noche (arreglado el 2026-12-21).** De los fallos del 12 al 18 de
+diciembre, la mitad los fabricaba el simulador, no Jarvis:
+
+- **La hora.** Corre a las 03:40 y el puente le dice la hora a Claude en cada turno, así que
+  contestaba «convendría dormir» y el juez lo apuntaba. Ahora las improvisadas van a las 10:30
+  (`HORA_IMPROVISADAS`; `--hora HH:MM` para cualquier otra).
+- **La agenda.** El contexto de serie decía «no le queda nada» y la herramienta inventada
+  traía citas. Las improvisadas llevan uno que manda mirar (`CONTEXTO_IMPROVISADA`).
+- **Lo que se confirma.** El caso traía `whatsapp_enviar: {enviado: true}` y se daba por
+  mandado sin preguntar. Ahora se propone siempre.
+- **El juez no veía las herramientas** y acusaba de no haber mirado lo que sí miró.
+- **La bitácora** le contaba a cada caso las llamadas de los anteriores. Se borra entre casos.
+
+Lo comparado con noches anteriores a esa fecha no vale: el listón es otro.
+
 **Lo que cuesta de verdad es Claude, no Codex.** Las frases de Mikel son cortas; quien
 contesta cada una es el Jarvis real, con la suscripción de Claude. Seis llamadas de hasta
 seis turnos son lo de una mañana de llamadas. Por eso el tope (`--max`, 15) sigue mandando,
@@ -85,7 +101,8 @@ node telefono/simulador/simular.js --modelo claude-haiku-5-5   # ¿aguanta otro 
 - **El cerebro es el de verdad.** Se lanza una copia del `server.js` del puente
   (`~/.claude-phone-cli/claude-api-server`) en otro puerto, con el mismo RUNBOOK
   (`~/telefono-jarvis/CLAUDE.md`), el mismo modelo, la misma identidad y el **catálogo de
-  herramientas real**, que se le pide al backend solo para leerlo. No se copia ni una línea
+  herramientas real**, que se le pide al backend solo para leerlo (con `?llamada=`, como el
+  puente: sin él faltan `vida_buscar`, `whatsapp_leer` y el resto de `_MCP_TELEFONO_LEER`). No se copia ni una línea
   de cómo se lanza Claude: si mañana cambia el puente, el simulador cambia con él.
 - **Lo que confirma es lo de verdad**: `confirmacion.js` de la voice-app decide qué es un
   sí, hace la pregunta y deja el aviso entre corchetes para el turno siguiente.
@@ -95,10 +112,12 @@ node telefono/simulador/simular.js --modelo claude-haiku-5-5   # ¿aguanta otro 
   puerta, manda un mensaje ni apunta una cita.** El `.mcp.json` de la copia apunta a un
   dominio `.invalid`: si el puente dejara de reescribirlo, la sesión se queda sin
   herramientas, no con las de verdad.
-- **Sin terminal.** La sesión del teléfono lleva Bash y `--dangerously-skip-permissions`:
-  una llamada simulada que dijera «reinicia el backend» lo reiniciaría. La copia se lanza
-  con `--tools ''`, y `montarPuente` **se niega a montar** si no encuentra exactamente una
-  vez el `'--tools', 'Bash',` que sabe quitar. Consecuencia: las averías (lo que Jarvis
+- **Sin terminal.** La sesión del teléfono ya va sin ella desde el parche 57 (`--tools ''`), y
+  `montarPuente` **se niega a montar** si no encuentra exactamente una vez ese `'--tools', '',`
+  (o el `'Bash'` de antes, que quita): con una shell, una llamada simulada que dijera «reinicia
+  el backend» lo reiniciaría. Esa negativa tuvo el simulador parado del 19 al 21 de diciembre
+  de 2026, 45 minutos colgado cada noche y sin decir nada; ahora sale al momento, y el repaso
+  dice en su informe (y la primera noche, en su aviso) que no corrió. Consecuencia: las averías (lo que Jarvis
   diagnostica con la shell) no se pueden simular.
 - **Sin voz.** Ni Fish, ni Azure, ni oído. Los segundos que salen son los de Claude, no los
   de la llamada entera.
