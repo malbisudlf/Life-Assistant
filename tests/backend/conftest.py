@@ -212,12 +212,12 @@ def _limpiar_estado():
     # Los intentos de login viven en Supabase (login_attempts), no en memoria: no hace
     # falta limpiarlos aquí, cada test que los necesite mockea su propia respuesta.
     with main._rate_lock:
-        # La llamada, a más: lo último que Jarvis quiso decirle, y lo que está a medias.
+        main._rate_buckets.clear()
+    # La llamada, a más: lo último que Jarvis quiso decirle, y lo que está a medias.
     main._llamada_ultima.update(ts=0.0, texto="", cogida=True)
     main._lote_ultimo.update(pid="", ts=0.0)
     for d in (main._saludos_vivos, main._saludos_pids, main._notas_voz, main._trabajos_contados):
         d.clear()
-    main._rate_buckets.clear()
     # Los contadores de sondeos fallidos: si se quedaran de un test a otro, una avería
     # de un test contaría como tercer sondeo del siguiente.
     main._vigilancia.clear()
