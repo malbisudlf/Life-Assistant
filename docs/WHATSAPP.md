@@ -170,6 +170,13 @@ llega así a la frase del botón y, por ella, a Claude. Sin signos ni más de cu
 no da para una instrucción que se siga; quitarlo del todo sería no saber a qué grupo dices
 que sí.
 
+### Los audios, con la voz de cada uno (2026-12-21)
+
+«Mándale un audio a Aimar» y «ponme el audio de Ane»: los graba y los pone la llamada, y
+Claude solo elige a quién o cuál. El puente guarda la llave de cada nota recibida, no el audio
+(`caja/whatsapp/audios.go` en HomeLab: `/audios`, `/audio`, `/enviar_audio`). Ver
+`docs/LLAMADAS_PLUS.md`.
+
 ## La vigilancia
 
 «Quiero que Jarvis siempre pueda leer WhatsApp y avisarme si me llega algo importante, como

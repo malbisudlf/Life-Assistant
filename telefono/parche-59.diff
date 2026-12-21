@@ -1,0 +1,2837 @@
+diff --git a/claude-api-server/server.js b/claude-api-server/server.js
+index 91e1579..735ca2a 100644
+--- a/claude-api-server/server.js
++++ b/claude-api-server/server.js
+@@ -28,8 +28,11 @@ const bitacora = require('./bitacora');
+ // Parche 19: un proceso de Claude por llamada y el contexto ya mirado al descolgar.
+ const sesionViva = require('./sesion-viva');
+ const contexto = require('./contexto');
++// Parche 59: lo que se queda haciendo aparte mientras siguen hablando.
++const { Trabajos } = require('./trabajos');
++const { randomUUID } = require('crypto');
+ const SESION_VIVA = process.env.SESION_VIVA !== '0';
+-const SESION_VIVA_MAX = parseInt(process.env.SESION_VIVA_MAX) || 3;
++const SESION_VIVA_MAX = parseInt(process.env.SESION_VIVA_MAX) || 6;
+ 
+ const app = express();
+ const PORT = process.env.PORT || 3333;
+@@ -294,6 +297,15 @@ function borrarMcpLlamada(callId) {
+   try { fs.unlinkSync(path.join(process.cwd(), '.mcp-llamada-' + callId + '.json')); } catch { /* ya no estaba */ }
+ }
+ 
++/** Parche 59: si `promesa` acaba (bien o mal) antes de `ms`. */
++function acabaAntes(promesa, ms) {
++  let reloj;
++  return Promise.race([
++    promesa.then(() => true, () => true),
++    new Promise((r) => { reloj = setTimeout(() => r(false), ms); }),
++  ]).finally(() => clearTimeout(reloj));
++}
++
+ // Parche 19: los procesos vivos, uno por llamada (callId -> sesión de sesion-viva.js).
+ const vivas = new Map();
+ 
+@@ -303,7 +315,7 @@ const vivas = new Map();
+  * Se crea ANTES de pedir el contexto al backend para que los dos arranques —el de
+  * Claude Code y la consulta— vayan a la vez.
+  */
+-function obtenerViva(callId, timestamp) {
++function obtenerViva(callId, timestamp, origen) {
+   const actual = vivas.get(callId);
+   if (actual && actual.viva) return actual;
+   if (vivas.size >= SESION_VIVA_MAX) {
+@@ -318,7 +330,13 @@ function obtenerViva(callId, timestamp) {
+     '--model', CLAUDE_MODEL,
+     ...argsFlacos(callId),
+   ];
+-  if (sessions.has(callId)) {
++  if (origen) {
++    // Parche 59: una copia de la conversación hasta ahora, con su propio id (y su propio
++    // `?llamada=` en el MCP: la frontera de lo ajeno va por sesión, no se comparte).
++    args.push('--resume', origen, '--fork-session', '--session-id', callId);
++    sessions.set(callId, true);
++    console.log(`[${timestamp}] SESION-VIVA: ${callId} sale de ${origen}`);
++  } else if (sessions.has(callId)) {
+     args.push('--resume', callId);
+     console.log(`[${timestamp}] SESION-VIVA: reabre ${callId}`);
+   } else {
+@@ -335,6 +353,72 @@ function obtenerViva(callId, timestamp) {
+   return s;
+ }
+ 
++// ── Parche 59: trabajar mientras hablan ─────────────────────────────────────────────
++//
++// Un turno que tarda ya no es música de espera. Si pasa de `fondoMs`, ese proceso sigue con
++// lo suyo y la conversación se muda a una copia de la sesión (`--fork-session`): medido en
++// caja el 2026-12-21, la copia contesta a los 1,3 s y recuerda lo hablado. Claude también
++// puede dejar algo aparte a propósito (`⏳ APARTE: …`, que la voice-app manda a /trabajo): lo
++// hace una copia y la conversación no se mueve. Lo que acaba con la llamada colgada se lo
++// cuenta el backend llamándole (POST /telefono/trabajo-hecho).
++const TRABAJO_TOPE_MS = parseInt(process.env.TRABAJO_TOPE_MS) || 5 * 60 * 1000;
++const TRABAJOS_POR_LLAMADA = parseInt(process.env.TRABAJOS_POR_LLAMADA) || 2;
++// callId de la llamada -> id de la sesión con la que se habla ahora (si se ha mudado).
++const conversa = new Map();
++// sesión recién copiada -> lo que hay que decirle delante de su primera pregunta.
++const alEstrenar = new Map();
++
++function sesionDe(callId) { return conversa.get(callId) || callId; }
++
++async function contarPorTelefono(texto) {
++  const t = contexto.token();
++  if (!t) throw new Error('sin token del backend');
++  const r = await fetch((process.env.CONTEXTO_URL || 'http://127.0.0.1:8080') + '/telefono/trabajo-hecho', {
++    method: 'POST', signal: AbortSignal.timeout(20000),
++    headers: { Authorization: 'Bearer ' + t, 'Content-Type': 'application/json' },
++    body: JSON.stringify({ texto }),
++  });
++  if (!r.ok) throw new Error('HTTP ' + r.status);
++}
++
++const trabajos = new Trabajos({
++  contar: contarPorTelefono, porLlamada: TRABAJOS_POR_LLAMADA,
++  log: (m) => console.log(`[${new Date().toISOString()}] ${m}`),
++});
++
++const entreCorchetes = (t) => String(t || '').replace(/[[\]«»]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300);
++
++/** Cierra la sesión que ha hecho un trabajo: ya no la necesita nadie. */
++function cerrarSesion(id) {
++  const v = vivas.get(id);
++  if (v) v.cerrar();
++  sessions.delete(id);
++  borrarMcpLlamada(id);
++}
++
++/**
++ * El turno en curso de `sid` sigue aparte y la conversación se muda a una copia. Devuelve
++ * el id del trabajo, o null si no se puede (y entonces se le espera, como siempre).
++ */
++function dejarAparte(callId, sid, turno, prompt, timestamp) {
++  if (!trabajos.cabe(callId)) return null;
++  const nueva = randomUUID();
++  try {
++    obtenerViva(nueva, timestamp, sid);
++  } catch (e) {
++    console.warn(`[${timestamp}] TRABAJO: no se puede dejar aparte (${e.message})`);
++    return null;
++  }
++  conversa.set(callId, nueva);
++  alEstrenar.set(nueva, '[Lo último que te ha pedido, «' + entreCorchetes(prompt) + '», se está haciendo aparte y ' +
++    'se le dirá cuando acabe: ni lo hagas tú ni uses herramientas para eso. Ya sabe que tarda.] ');
++  return trabajos.nuevo(callId, turno.then((r) => {
++    if (r.isError) throw new Error(r.response.slice(0, 200));
++    bitacora.apuntarTurno(callId, prompt, r.response);
++    return r.response;
++  }).finally(() => cerrarSesion(sid)));
++}
++
+ /**
+  * Voice Context - Prepended to all voice queries
+  *
+@@ -352,7 +436,7 @@ Te están oyendo por teléfono. CADA respuesta, sin excepción, lleva esta líne
+ dirías hablando. Contesta de verdad a lo que te ha dicho: no vale un «hecho» sin más.
+ 
+ Fuera de esa línea no escribas nada más que las líneas especiales que explica este
+-documento (📖 LEER, ✅ CONFIRMAR). Sin explicar lo que vas a hacer: haz y contesta.
++documento (📖 LEER, ✅ CONFIRMAR, 🎙️ GRABAR, 🔊 AUDIO, ⏳ APARTE, 🎭 TONO). Sin explicar lo que vas a hacer: haz y contesta.
+ Cuantos menos pasos, mejor: si ya lo sabes por el contexto, contesta sin herramientas.`;
+ 
+ const VOICE_CONTEXT = `[VOICE CALL CONTEXT]
+@@ -441,8 +525,11 @@ app.post('/ask', async (req, res) => {
+     });
+   }
+ 
++  // Parche 59: la sesión con la que se habla ahora, que puede ser una copia de la primera.
++  const sid = callId ? sesionDe(callId) : callId;
++  const fondoMs = parseInt(req.body.fondoMs) || 0;
+   // Check if we have an existing session for this call
+-  const existingSession = callId ? sessions.get(callId) : null;
++  const existingSession = sid ? sessions.get(sid) : null;
+ 
+   console.log(`[${timestamp}] QUERY: "${prompt.substring(0, 100)}..."`);
+   console.log(`[${timestamp}] MODEL: ${CLAUDE_MODEL}`);
+@@ -472,7 +559,7 @@ app.post('/ask', async (req, res) => {
+     }
+     // Memoria entre llamadas y lo ya mirado (parche 19): solo al abrir sesión, las
+     // siguientes ya lo llevan dentro.
+-    const nueva = Boolean(callId) && !sessions.has(callId);
++    const nueva = Boolean(callId) && !sessions.has(sid);
+     if (nueva || !callId) fullPrompt += cabecera(devicePrompt);
+     if (nueva) fullPrompt += bitacora.contexto(callId);
+ 
+@@ -480,15 +567,19 @@ app.post('/ask', async (req, res) => {
+     let viva = null;
+     if (SESION_VIVA && callId) {
+       try {
+-        viva = obtenerViva(callId, timestamp);
++        viva = obtenerViva(sid, timestamp);
+       } catch (e) {
+         console.warn(`[${timestamp}] SESION-VIVA: no (${e.message}); un proceso por turno`);
+       }
+     }
+     if (nueva) fullPrompt += await contexto.pedir();
++    if (alEstrenar.has(sid)) {
++      fullPrompt += alEstrenar.get(sid);
++      alEstrenar.delete(sid);
++    }
+     fullPrompt += horaAhora() + prompt;
+     // Parche 57: la frase, al backend, antes de que Claude pueda usar nada con ella.
+-    if (callId) await avisarTurno(callId, prompt);
++    if (callId) await avisarTurno(sid, prompt);
+     // Parche 34: «piénsalo bien» va con Sonnet solo ese turno.
+     const pesado = PIDE_PENSAR.test(prompt);
+     const esAvisoSaliente = bitacora.apuntarConsulta(callId, prompt);
+@@ -501,7 +592,15 @@ app.post('/ask', async (req, res) => {
+           console.log(`[${timestamp}] MODELO: este turno, ${CLAUDE_MODEL_PESADO}`);
+           viva.fijarModelo(CLAUDE_MODEL_PESADO);
+         }
+-        const r = await viva.preguntar(fullPrompt);
++        const turno = viva.preguntar(fullPrompt, fondoMs ? { topeMs: TRABAJO_TOPE_MS } : undefined);
++        // Parche 59: si tarda, sigue aparte y se contesta ya.
++        if (fondoMs && callId && !esAvisoSaliente && !await acabaAntes(turno, fondoMs)) {
++          const trabajo = dejarAparte(callId, sid, turno, req.body.frase || prompt, timestamp);
++          if (trabajo) {
++            return res.json({ success: true, enFondo: true, trabajo, duration_ms: Date.now() - startTime });
++          }
++        }
++        const r = await turno;
+         if (pesado) viva.fijarModelo(CLAUDE_MODEL);
+         duration_ms = r.duration_ms;
+         if (r.isError) {
+@@ -517,7 +616,7 @@ app.post('/ask', async (req, res) => {
+     }
+ 
+     if (!respondida) {
+-      const r = await runClaudeOnce({ fullPrompt, callId, timestamp, modelo: pesado ? CLAUDE_MODEL_PESADO : CLAUDE_MODEL, flaca: true });
++      const r = await runClaudeOnce({ fullPrompt, callId: sid, timestamp, modelo: pesado ? CLAUDE_MODEL_PESADO : CLAUDE_MODEL, flaca: true });
+       duration_ms = r.duration_ms;
+       if (r.code !== 0) {
+         console.error(`[${new Date().toISOString()}] ERROR: Claude CLI exited with code ${r.code}`);
+@@ -530,8 +629,8 @@ app.post('/ask', async (req, res) => {
+     }
+ 
+     if (sessionId && callId) {
+-      sessions.set(callId, sessionId);
+-      console.log(`[${new Date().toISOString()}] SESSION STORED: ${callId} -> ${sessionId}`);
++      sessions.set(sid, sessionId);
++      console.log(`[${new Date().toISOString()}] SESSION STORED: ${sid} -> ${sessionId}`);
+     }
+ 
+     console.log(`[${new Date().toISOString()}] RESPONSE (${duration_ms}ms): "${response.substring(0, 100)}..."`);
+@@ -701,6 +800,21 @@ app.post('/end-session', (req, res) => {
+   const { callId } = req.body;
+   const timestamp = new Date().toISOString();
+ 
++  // Parche 59: lo que siga en marcha acaba, y se lo cuenta el backend. La sesión original
++  // puede ser justo la que está trabajando: esa se cierra sola al terminar.
++  if (callId) {
++    const mudada = conversa.get(callId);
++    conversa.delete(callId);
++    if (mudada) {
++      alEstrenar.delete(mudada);
++      cerrarSesion(mudada);
++      trabajos.colgado(callId);
++      console.log(`[${timestamp}] SESSION ENDED: ${callId} (copia ${mudada})`);
++      return res.json({ success: true });
++    }
++    trabajos.colgado(callId);
++  }
++
+   if (callId && sessions.has(callId)) {
+     sessions.delete(callId);
+     console.log(`[${timestamp}] SESSION ENDED: ${callId}`);
+@@ -770,6 +884,51 @@ app.post('/precalentar', (req, res) => {
+   });
+ });
+ 
++/**
++ * Parche 59: los trabajos aparte.
++ *   POST /trabajo {callId, encargo, frase, devicePrompt} → {trabajo}
++ *   GET  /trabajo/:id?espera=ms → {listo, bien, response}, en cuanto acabe o pase la espera
++ *   POST /trabajo/:id/contado → ya se lo ha dicho la llamada
++ */
++app.post('/trabajo', async (req, res) => {
++  const { callId, encargo, frase } = req.body || {};
++  const timestamp = new Date().toISOString();
++  if (!callId || !encargo || !sessions.has(sesionDe(callId))) {
++    return res.json({ success: false, error: 'falta la llamada o el encargo' });
++  }
++  if (!SESION_VIVA || !trabajos.cabe(callId)) return res.json({ success: false, error: 'ya hay bastantes en marcha' });
++  const id = randomUUID();
++  let viva;
++  try {
++    viva = obtenerViva(id, timestamp, sesionDe(callId));
++  } catch (e) {
++    return res.json({ success: false, error: e.message });
++  }
++  // Los permisos del trabajo son los de la frase con la que él lo pidió, y nada más.
++  await avisarTurno(id, frase);
++  const texto = horaAhora() + '[TRABAJO APARTE: haz ahora esto que has dejado para después, entero y sin preguntar. ' +
++    'Él sigue hablando con otra copia de ti; cuando acabes se lo diremos de viva voz. Contesta con una sola línea ' +
++    'VOICE_RESPONSE con el resultado, en menos de 50 palabras y sin «señor, ya lo tengo» delante. No pongas ' +
++    '⏳ APARTE.] ' + String(encargo).slice(0, 1500);
++  const trabajo = trabajos.nuevo(callId, viva.preguntar(texto, { topeMs: TRABAJO_TOPE_MS }).then((r) => {
++    if (r.isError) throw new Error(r.response.slice(0, 200));
++    bitacora.apuntarTurno(callId, '(aparte) ' + encargo, r.response);
++    return r.response;
++  }).finally(() => cerrarSesion(id)));
++  res.json({ success: true, trabajo });
++});
++
++app.get('/trabajo/:id', async (req, res) => {
++  const espera = Math.min(Math.max(parseInt(req.query.espera) || 0, 0), 25000);
++  const t = await trabajos.mirar(req.params.id, espera);
++  if (!t) return res.json({ success: false, listo: true, bien: false, response: '' });
++  res.json({ success: true, listo: t.listo, bien: t.bien, response: t.listo ? t.response : '' });
++});
++
++app.post('/trabajo/:id/contado', (req, res) => {
++  res.json({ success: trabajos.contado(req.params.id) });
++});
++
+ /**
+  * POST /bitacora
+  * voice-app avisa al acabar cada llamada saliente, contestada o no. Las no cogidas y
+diff --git a/claude-api-server/sesion-viva.js b/claude-api-server/sesion-viva.js
+index fd24353..61f246f 100644
+--- a/claude-api-server/sesion-viva.js
++++ b/claude-api-server/sesion-viva.js
+@@ -106,16 +106,18 @@ function crear({ args, env, cwd, bin }) {
+   proc.on('close', function (code) { morir('claude se cerró (código ' + code + ')'); });
+   proc.stdin.on('error', function () { /* lo cuenta el close */ });
+ 
+-  function preguntar(texto) {
++  // Parche 59: `topeMs` para lo que puede seguir aparte, que tarda más que un turno.
++  function preguntar(texto, o) {
++    const tope = (o && o.topeMs) || TURNO_MS;
+     if (!viva) return Promise.reject(new Error('la sesión viva ya no está'));
+     reiniciarInactividad();
+     return new Promise(function (resolve, reject) {
+       const p = { resolve, reject, enviado: Date.now() };
+       p.reloj = setTimeout(function () {
+-        console.warn('[SESION-VIVA] Turno sin respuesta en ' + TURNO_MS + ' ms: se mata');
++        console.warn('[SESION-VIVA] Turno sin respuesta en ' + tope + ' ms: se mata');
+         try { proc.kill('SIGTERM'); } catch { /* ya muerto */ }
+-        morir('turno sin respuesta en ' + TURNO_MS + ' ms');
+-      }, TURNO_MS);
++        morir('turno sin respuesta en ' + tope + ' ms');
++      }, tope);
+       pendientes.push(p);
+       proc.stdin.write(JSON.stringify({
+         type: 'user', message: { role: 'user', content: String(texto) },
+diff --git a/claude-api-server/test/parche59.test.js b/claude-api-server/test/parche59.test.js
+new file mode 100644
+index 0000000..cf0b435
+--- /dev/null
++++ b/claude-api-server/test/parche59.test.js
+@@ -0,0 +1,160 @@
++/**
++ * Parche 59: trabajar mientras hablan, en el puente. El Claude falso tarda lo que diga la
++ * pregunta («tarda 900») y apunta con qué argumentos se le lanzó. `node --test
++ * test/parche59.test.js` desde claude-api-server/, en Linux y sin red.
++ */
++'use strict';
++
++const test = require('node:test');
++const assert = require('node:assert');
++const fs = require('node:fs');
++const http = require('node:http');
++const os = require('node:os');
++const path = require('node:path');
++const { spawn } = require('node:child_process');
++const { Trabajos, lineaDeVoz } = require('../trabajos');
++
++const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'parche59-'));
++const RECIBIDO = path.join(dir, 'recibido.jsonl');
++const FALSO = path.join(dir, 'claude-falso');
++fs.writeFileSync(FALSO, `#!${process.execPath}
++const fs = require('fs');
++const a = process.argv.slice(2);
++const de = (k) => a.includes(k) ? a[a.indexOf(k) + 1] : null;
++const yo = de('--session-id') || de('--resume');
++const apuntar = (x) => fs.appendFileSync(${JSON.stringify(RECIBIDO)}, JSON.stringify(Object.assign({ yo }, x)) + '\\n');
++apuntar({ arranca: true, resume: de('--resume'), fork: a.includes('--fork-session'), mcp: fs.readFileSync(de('--mcp-config'), 'utf8') });
++let buf = '', cola = Promise.resolve();
++process.stdin.on('data', (d) => {
++  buf += d; let i;
++  while ((i = buf.indexOf('\\n')) >= 0) {
++    const l = JSON.parse(buf.slice(0, i)); buf = buf.slice(i + 1);
++    if (l.type !== 'user') continue;
++    const t = l.message.content; apuntar({ texto: t });
++    const m = /tarda (\\d+)/.exec(t.replace(/«[^»]*»/g, ''));
++    cola = cola.then(() => new Promise((r) => setTimeout(r, m ? +m[1] : 10))).then(() => {
++      console.log(JSON.stringify({type:'system', subtype:'init'}));
++      console.log(JSON.stringify({type:'result', result: '🗣️ VOICE_RESPONSE: eco ' + t.slice(-14), session_id: yo, is_error: /falla/.test(t)}));
++    });
++  }
++});
++process.stdin.on('end', () => { apuntar({ cerrada: true }); process.exit(0); });
++`, { mode: 0o755 });
++fs.writeFileSync(path.join(dir, '.mcp.json'), JSON.stringify({ mcpServers: { j: { url: 'https://x/mcp/telefono', headers: { Authorization: 'Bearer t' } } } }));
++
++const recibido = () => fs.readFileSync(RECIBIDO, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
++const espera = (ms) => new Promise((r) => setTimeout(r, ms));
++
++let puerto = 34500;
++async function servidor() {
++  fs.writeFileSync(RECIBIDO, '');
++  const pedidas = [];
++  const backend = http.createServer((q, r) => {
++    let b = ''; q.on('data', (d) => { b += d; }); q.on('end', () => {
++      pedidas.push({ url: q.url, cuerpo: b ? JSON.parse(b) : null }); r.setHeader('Content-Type', 'application/json'); r.end('{"ok":true,"texto":""}');
++    });
++  });
++  await new Promise((r) => backend.listen(0, '127.0.0.1', r));
++  const p = ++puerto;
++  const proc = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
++    cwd: dir, stdio: ['ignore', 'pipe', 'pipe'],
++    env: Object.assign({}, process.env, { PORT: String(p), CLAUDE_BIN: FALSO, CONTEXTO_URL: 'http://127.0.0.1:' + backend.address().port }),
++  });
++  await new Promise((res, rej) => {
++    proc.stdout.on('data', (d) => { if (/Listening on/.test(d.toString())) res(); });
++    proc.on('exit', (c) => rej(new Error('salió con ' + c)));
++  });
++  const url = 'http://127.0.0.1:' + p;
++  return {
++    pedidas,
++    pedir: async (ruta, cuerpo) => (await fetch(url + ruta, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(cuerpo || {}) })).json(),
++    ver: async (ruta) => (await fetch(url + ruta)).json(),
++    parar: () => { proc.kill('SIGTERM'); backend.close(); },
++  };
++}
++
++test('59, puente: lo que tarda se suelta, se sigue hablando en una copia y luego se recoge', async function () {
++  const s = await servidor();
++  try {
++    await s.pedir('/ask', { prompt: 'hola', callId: 'c1', fondoMs: 300 });
++    const t0 = Date.now();
++    const r = await s.pedir('/ask', { prompt: '[aviso] busca tarda 1500', frase: 'busca', callId: 'c1', fondoMs: 300 });
++    assert.ok(Date.now() - t0 < 1000);
++    assert.deepStrictEqual([r.success, r.enFondo], [true, true]);
++    const r2 = await s.pedir('/ask', { prompt: '¿qué hora es?', callId: 'c1', fondoMs: 300 });
++    assert.ok(Date.now() - t0 < 1400, 'contesta sin esperar al otro');
++    assert.match(r2.response, /hora es\?$/);
++    const t = await s.ver('/trabajo/' + r.trabajo + '?espera=5000');
++    assert.deepStrictEqual([t.listo, t.bien], [true, true]);
++    assert.match(t.response, /tarda 1500$/);
++    const x = recibido();
++    const copia = x.find((e) => e.arranca && e.fork);
++    assert.strictEqual(copia.resume, 'c1');
++    assert.notStrictEqual(copia.yo, 'c1');
++    assert.match(copia.mcp, new RegExp('llamada=' + copia.yo), 'su propia frontera de lo ajeno');
++    const suya = x.filter((e) => e.yo === copia.yo && e.texto);
++    assert.match(suya[0].texto, /«busca», se está haciendo aparte/);
++    await s.pedir('/ask', { prompt: 'otra más', callId: 'c1', fondoMs: 300 });
++    assert.doesNotMatch(recibido().pop().texto, /haciendo aparte/, 'se le dice una vez');
++    // Cada frase le abre su turno en el backend a la sesión que la piensa.
++    const turnos = s.pedidas.filter((p) => p.url === '/telefono/turno').map((p) => p.cuerpo.llamada);
++    assert.deepStrictEqual(turnos, ['c1', 'c1', copia.yo, copia.yo]);
++    await espera(100);
++    assert.ok(recibido().some((e) => e.yo === 'c1' && e.cerrada), 'la que trabajó se cierra');
++  } finally { s.parar(); }
++});
++
++test('59, puente: colgado antes de acabar, se lo cuenta el backend; contado, no', async function () {
++  const s = await servidor();
++  const contadas = () => s.pedidas.filter((p) => p.url === '/telefono/trabajo-hecho').map((p) => p.cuerpo.texto);
++  try {
++    await s.pedir('/ask', { prompt: 'uno tarda 900', callId: 'c2', fondoMs: 200 });
++    await s.pedir('/end-session', { callId: 'c2' });
++    await espera(1300);
++    assert.strictEqual(contadas().length, 1);
++    assert.match(contadas()[0], /^eco +uno tarda 900$/);
++    const r = await s.pedir('/ask', { prompt: 'dos tarda 500', callId: 'c3', fondoMs: 200 });
++    await s.ver('/trabajo/' + r.trabajo + '?espera=3000');
++    await s.pedir('/trabajo/' + r.trabajo + '/contado');
++    await s.pedir('/end-session', { callId: 'c3' });
++    await espera(1700);
++    assert.strictEqual(contadas().length, 1);
++  } finally { s.parar(); }
++});
++
++test('59, puente: un encargo aparte lo hace una copia con los permisos de su frase', async function () {
++  const s = await servidor();
++  try {
++    await s.pedir('/ask', { prompt: 'hola', callId: 'c4' });
++    assert.strictEqual((await s.pedir('/trabajo', { callId: 'otra', encargo: 'x' })).success, false);
++    const r = await s.pedir('/trabajo', { callId: 'c4', encargo: 'mira los chats', frase: 'mira mis chats y ponme un aviso' });
++    const t = await s.ver('/trabajo/' + r.trabajo + '?espera=3000');
++    assert.strictEqual(t.bien, true);
++    const copia = recibido().find((e) => e.arranca && e.fork);
++    const turno = s.pedidas.find((p) => p.url === '/telefono/turno' && p.cuerpo.llamada === copia.yo);
++    assert.strictEqual(turno.cuerpo.texto, 'mira mis chats y ponme un aviso');
++    assert.match((await s.pedir('/ask', { prompt: 'y tú qué', callId: 'c4' })).response, /y tú qué$/);
++  } finally { s.parar(); }
++});
++
++test('59, puente: como mucho dos a la vez; el tercero se espera', async function () {
++  const s = await servidor();
++  try {
++    const rs = [];
++    for (let i = 0; i < 3; i++) rs.push(await s.pedir('/ask', { prompt: i + ' tarda 1200', callId: 'c5', fondoMs: 100 }));
++    assert.deepStrictEqual(rs.map((r) => Boolean(r.enFondo)), [true, true, false]);
++    assert.match(rs[2].response, /tarda 1200$/);
++  } finally { s.parar(); }
++});
++
++test('59, trabajos: uno que falla se dice, y una sola vez', async function () {
++  const dichos = [];
++  const t = new Trabajos({ contar: async (x) => { dichos.push(x); }, graciaMs: 5 });
++  t.nuevo('a', espera(20).then(() => { throw new Error('x'); }));
++  t.colgado('a');
++  await espera(60);
++  assert.strictEqual(dichos.length, 1);
++  assert.match(dichos[0], /no ha salido/);
++  assert.strictEqual(await t.mirar('nada', 0), null);
++  assert.strictEqual(lineaDeVoz('🗣️ VOICE_RESPONSE: **Tres** tazas.\n⏳'), 'Tres tazas.');
++});
+diff --git a/claude-api-server/trabajos.js b/claude-api-server/trabajos.js
+new file mode 100644
+index 0000000..0712d82
+--- /dev/null
++++ b/claude-api-server/trabajos.js
+@@ -0,0 +1,95 @@
++/**
++ * Parche 59: la lista de trabajos aparte. Quién los pidió, si han acabado y si ya se lo han
++ * contado. No sabe de Claude ni de procesos: recibe una promesa con la respuesta.
++ *
++ * Un trabajo se cuenta UNA vez: o lo dice la llamada (`contado`), o, si ha colgado, `contar`
++ * (el backend le llama). Los que ya no interesan se olvidan a los VIDA_MS.
++ */
++'use strict';
++
++const { randomUUID } = require('crypto');
++
++const VIDA_MS = 15 * 60 * 1000;
++
++function lineaDeVoz(respuesta) {
++  const m = /VOICE_RESPONSE:\s*([^\n]+)/i.exec(String(respuesta || ''));
++  return (m ? m[1] : '').replace(/\*+/g, '').trim();
++}
++
++class Trabajos {
++  constructor({ contar, porLlamada = 2, log = () => {}, graciaMs = 1500 }) {
++    this.contar = contar;
++    this.porLlamada = porLlamada;
++    this.log = log;
++    // Lo que se espera tras colgar por si la llamada estaba diciéndolo justo entonces.
++    this.graciaMs = graciaMs;
++    this.todos = new Map();
++    this.colgadas = new Set();
++  }
++
++  cabe(callId) {
++    let n = 0;
++    for (const t of this.todos.values()) if (t.callId === callId && !t.listo) n++;
++    return n < this.porLlamada;
++  }
++
++  nuevo(callId, promesa) {
++    const id = randomUUID();
++    const t = { id, callId, listo: false, bien: false, response: '', contado: false, desde: Date.now() };
++    this.todos.set(id, t);
++    this.log(`TRABAJO ${id}: aparte (llamada ${callId})`);
++    t.fin = promesa.then((r) => { t.bien = true; t.response = String(r || ''); },
++      (e) => { this.log(`TRABAJO ${id}: falló (${e.message})`); })
++      .then(() => {
++        t.listo = true;
++        this.log(`TRABAJO ${id}: ${t.bien ? 'hecho' : 'sin resultado'} en ${Date.now() - t.desde} ms`);
++        const olvidar = setTimeout(() => this.todos.delete(id), VIDA_MS);
++        if (olvidar.unref) olvidar.unref();
++        if (this.colgadas.has(callId)) return this._porTelefono(t);
++      });
++    return id;
++  }
++
++  async mirar(id, esperaMs) {
++    const t = this.todos.get(id);
++    if (!t) return null;
++    if (!t.listo && esperaMs > 0) {
++      let reloj;
++      await Promise.race([t.fin, new Promise((r) => { reloj = setTimeout(r, esperaMs); })]);
++      clearTimeout(reloj);
++    }
++    return t;
++  }
++
++  contado(id) {
++    const t = this.todos.get(id);
++    if (!t) return false;
++    t.contado = true;
++    return true;
++  }
++
++  /** Ha colgado: lo que acabe a partir de ahora, y lo acabado sin contar, va por teléfono. */
++  colgado(callId) {
++    const suyos = Array.from(this.todos.values()).filter((t) => t.callId === callId && !t.contado);
++    if (!suyos.length) return;
++    this.colgadas.add(callId);
++    const reloj = setTimeout(() => {
++      for (const t of suyos) if (t.listo) this._porTelefono(t);
++    }, this.graciaMs);
++    if (reloj.unref) reloj.unref();
++  }
++
++  async _porTelefono(t) {
++    if (t.contado) return;
++    t.contado = true;
++    const linea = t.bien ? lineaDeVoz(t.response) : '';
++    try {
++      await this.contar(linea || 'Lo que me pidió antes no ha salido. Pídamelo otra vez si quiere.');
++      this.log(`TRABAJO ${t.id}: contado por teléfono`);
++    } catch (e) {
++      this.log(`TRABAJO ${t.id}: no se le pudo contar (${e.message})`);
++    }
++  }
++}
++
++module.exports = { Trabajos, lineaDeVoz };
+diff --git a/voice-app/index.js b/voice-app/index.js
+index 6ef1dcd..f3444ab 100644
+--- a/voice-app/index.js
++++ b/voice-app/index.js
+@@ -275,6 +275,9 @@ function initializeServers() {
+   // Parche 31: el audio en directo (Fish, Azure) que FreeSWITCH pide por shout://
+   httpServer.app.get("/tts-stream/:id", ttsService.servirEnDirecto);
+ 
++  // Parche 59: los audios de WhatsApp que se ponen en la llamada (en memoria).
++  httpServer.app.get("/nota-voz/:id", require("./lib/nota-voz").servir);
++
+   // Finalize HTTP server
+   httpServer.finalize();
+ 
+diff --git a/voice-app/lib/audio-fork.js b/voice-app/lib/audio-fork.js
+index 6bda9ae..d0fff4e 100644
+--- a/voice-app/lib/audio-fork.js
++++ b/voice-app/lib/audio-fork.js
+@@ -122,6 +122,28 @@ class AudioForkSession extends EventEmitter {
+     this._respuestaCorta = true;
+   }
+ 
++  /**
++   * Parche 59: grabar una nota de voz. Una pausa para pensar no la acaba (`silencioMs`), no
++   * hay cierre rápido ni se transcribe en las pausas, y el tope es otro. Devuelve lo que lo
++   * deja todo como estaba.
++   */
++  modoLargo(o) {
++    const antes = [this.endSilenceMs, this.maxUtteranceMs, this._anticipoMs];
++    this.endSilenceMs = o.silencioMs;
++    this.maxUtteranceMs = o.maxMs;
++    this._anticipoMs = 0;
++    return () => { [this.endSilenceMs, this.maxUtteranceMs, this._anticipoMs] = antes; };
++  }
++
++  /**
++   * Parche 59: deja de esperar una frase porque hay algo que decirle. Si ya está hablando no
++   * hace nada: lo que tenga que decirle Jarvis espera a que acabe.
++   */
++  interrumpirEspera() {
++    if (this._inSpeech) return false;
++    return this.emit('interrumpir');
++  }
++
+   _vozMinimaMs() {
+     return this._respuestaCorta ? Math.min(this.minSpeechMs, 200) : this.minSpeechMs;
+   }
+@@ -439,6 +461,10 @@ class AudioForkSession extends EventEmitter {
+         cleanup();
+         reject(err);
+       };
++      const onInterrumpir = () => {
++        cleanup();
++        reject(new Error('espera interrumpida'));
++      };
+ 
+       const timer = setTimeout(() => {
+         cleanup();
+@@ -451,11 +477,13 @@ class AudioForkSession extends EventEmitter {
+         this.off('utterance', onUtterance);
+         this.off('close', onClose);
+         this.off('error', onError);
++        this.off('interrumpir', onInterrumpir);
+       };
+ 
+       this.on('utterance', onUtterance);
+       this.on('close', onClose);
+       this.on('error', onError);
++      this.on('interrumpir', onInterrumpir);
+     });
+   }
+ }
+diff --git a/voice-app/lib/claude-bridge.js b/voice-app/lib/claude-bridge.js
+index be96efc..db971f6 100644
+--- a/voice-app/lib/claude-bridge.js
++++ b/voice-app/lib/claude-bridge.js
+@@ -4,6 +4,8 @@
+  */
+ 
+ const axios = require('axios');
++// Parche 59: si Claude tarda más de `fondoMs`, el puente sigue con ello aparte.
++const { FRASE_FONDO } = require('./trabajos');
+ 
+ const CLAUDE_API_URL = process.env.CLAUDE_API_URL || 'http://localhost:3333';
+ 
+@@ -14,6 +16,9 @@ const CLAUDE_API_URL = process.env.CLAUDE_API_URL || 'http://localhost:3333';
+  * @param {string} options.callId - Call UUID for maintaining conversation context
+  * @param {string} options.devicePrompt - Device-specific personality prompt
+  * @param {number} options.timeout - Timeout in seconds (default: 30, AC27)
++ * @param {number} options.fondoMs - Parche 59: a partir de aquí el turno sigue aparte
++ * @param {Object} options.trabajos - Parche 59: quien espera lo que se deja aparte
++ * @param {string} options.frase - Parche 59: lo que ha dicho, sin avisos delante
+  * @returns {Promise<string>} Claude's response
+  */
+ async function query(prompt, options = {}) {
+@@ -31,7 +36,7 @@ async function query(prompt, options = {}) {
+ 
+     const response = await axios.post(
+       `${CLAUDE_API_URL}/ask`,
+-      { prompt, callId, devicePrompt },
++      { prompt, callId, devicePrompt, ...(options.trabajos && options.fondoMs ? { fondoMs: options.fondoMs, frase: options.frase } : {}) },
+       {
+         timeout: timeout * 1000,
+         headers: { 'Content-Type': 'application/json' }
+@@ -42,6 +47,12 @@ async function query(prompt, options = {}) {
+       throw new Error(response.data.error || 'Claude API returned failure');
+     }
+ 
++    if (response.data.enFondo && options.trabajos) {
++      console.log(`[${timestamp}] CLAUDE sigue aparte: ${response.data.trabajo}`);
++      options.trabajos.seguir(response.data.trabajo, options.frase || prompt);
++      return FRASE_FONDO;
++    }
++
+     console.log(`[${timestamp}] CLAUDE Response received (${response.data.duration_ms}ms)`);
+     if (response.data.sessionId) {
+       console.log(`[${timestamp}] CLAUDE Session ID: ${response.data.sessionId}`);
+diff --git a/voice-app/lib/confirmacion.js b/voice-app/lib/confirmacion.js
+index 66b5ff0..d6755d2 100644
+--- a/voice-app/lib/confirmacion.js
++++ b/voice-app/lib/confirmacion.js
+@@ -265,6 +265,12 @@ async function resolverConfirmacion(pendiente, transcript, c) {
+   const log = c.log || function () {};
+   const contexto = (pendiente.pregunta || '') + ' ' + (pendiente.frase || '');
+   let respuesta = siONo(transcript, contexto);
++  // Parche 59: lo que ofrece el saludo no lo ha pedido él. Si contesta con una frase, venía
++  // a otra cosa: ni segunda escucha (un segundo más) ni insistirle.
++  if (!respuesta && pendiente.deSaludo && normalizar(transcript).split(' ').length > 3) {
++    log('CONFIRMAR: ' + pendiente.id + ' era del saludo y pide otra cosa');
++    return { resuelta: false, interrumpio: false, pendiente: null, aviso: '' };
++  }
+   if (!respuesta) {
+     const otro = await segundaEscucha(c, log);
+     if (otro) {
+diff --git a/voice-app/lib/conversation-loop.js b/voice-app/lib/conversation-loop.js
+index 75f7fa4..58c9817 100644
+--- a/voice-app/lib/conversation-loop.js
++++ b/voice-app/lib/conversation-loop.js
+@@ -31,6 +31,13 @@ const cronometro = require('./cronometro');
+ const apunte = require('./apunte');
+ // Parche 53: «Jarvis, ponme con Erik»: la llamada a tres.
+ const aTres = require('./a-tres');
++// Parche 59: tono de la voz, dictado, audios de WhatsApp, trabajos aparte y el corpus.
++const tonos = require('./tonos');
++const dictado = require('./dictado');
++const notaVoz = require('./nota-voz');
++const corpus = require('./corpus');
++const entrenoOido = require('./entreno-oido');
++const { Trabajos, avisoDe, frasePara, fondoMs } = require('./trabajos');
+ 
+ // Audio cue URLs
+ const READY_BEEP_URL = `http://127.0.0.1:${process.env.HTTP_PORT || 3000}/static/ready-beep.wav`;
+@@ -149,8 +156,10 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+     deviceConfig = null,
+     maxTurns = 20,
+     escuchaPasiva = false,
+-    onUserTurn = null
++    onUserTurn = null,
++    confirmar = null
+   } = options;
++  const trabajos = new Trabajos(callUuid, { log: (m) => logger.info(m, { callUuid }) });
+   // Por qué acaba la conversación. Lo que importa distinguir es 'silence': una llamada
+   // contestada en la que nadie ha hablado es, casi siempre, el buzón (parche 12).
+   let fin = 'max_turns';
+@@ -284,7 +293,9 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+     // Lo que pasó con la última lectura (parche 18), para anteponerlo a la pregunta.
+     let avisoLectura = '';
+     // Lo que espera un sí o un no de viva voz (parche 20), o null.
+-    let pendienteConfirmar = null;
++    // Parche 59: la llamada puede empezar ya con la pregunta hecha (el saludo).
++    let pendienteConfirmar = confirmar ? { ...confirmar, gracia: true, deSaludo: true } : null;
++    trabajos.alAcabar = () => { if (!pendienteConfirmar) session.interrumpirEspera(); };
+     // Parche 24: por dónde va la lectura, para seguirla o saltar sin pasar por Claude.
+     const control = new ControlLectura();
+     // Parche 22: la escucha pasiva; la llamada del coche ya empieza en ella.
+@@ -313,6 +324,22 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+       }
+       if (tres && !pendienteConfirmar) pasiva.dormir();
+ 
++      // Parche 59: lo que se quedó haciendo aparte ya está: se le dice ahora, entre frases.
++      if (!tres && !pendienteConfirmar && !interrumpio && trabajos.hayListo()) {
++        const t = trabajos.siguiente();
++        const dicho = frasePara(t, extractVoiceLine);
++        interrumpio = await decirInterrumpible(endpoint, session, await ttsService.generateSpeech(dicho, voiceId), (m) => logger.info(m, { callUuid }));
++        avisoLectura = avisoDe(t, dicho) + avisoLectura;
++        pasiva.despertar();
++        if (!interrumpio && callActive) {
++          const pt = await preguntarSiLoPide(t.respuesta, {
++            endpoint, session, ttsService, voiceId, log: (m) => logger.info(m, { callUuid }), sigueActiva: () => callActive
++          });
++          pendienteConfirmar = pt.pendiente;
++          interrumpio = pt.interrumpio;
++        }
++      }
++
+       // Parche 22: dormido, el turno no empieza hasta que alguien le nombra.
+       let transcript = null;
+       let llamado = false;
+@@ -333,6 +360,7 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+         });
+         await musica.callar();
+         if (!oido) break;
++        if (oido.interrumpida) continue;
+         if (oido.tope) {
+           if (callActive) await endpoint.play(await ttsService.generateSpeech(FRASES_PASIVA.tope, voiceId));
+           fin = 'pasiva_tope';
+@@ -349,6 +377,7 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+           const uf = pasiva.ultimaFrase || {};
+           if (typeof uf.finHabla === 'number') crono.marca('finHabla', uf.finHabla);
+           crono.marca('cierre', uf.cierreEn).marca('texto', uf.textoEn);
++          if (!tres) corpus.guardar(uf.audio, uf.texto, { llamada: callUuid, tipo: 'nombrado' });
+         } else if (callActive) {
+           await endpoint.play(await ttsService.generateSpeech(FRASES_PASIVA.despierta, voiceId));
+         }
+@@ -393,6 +422,12 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+           break;
+         }
+ 
++        // Parche 59: no es silencio, es que hay algo que decirle.
++        if (!utterance && !pendienteConfirmar && trabajos.hayListo()) {
++          turnCount--;
++          continue;
++        }
++
+         // Parche 22: tras contestar, si no le dices nada más, vuelve a dormirse sin preguntar.
+         if (!utterance && pasiva.activa) {
+           pasiva.dormir();
+@@ -434,6 +469,7 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+         // Transcribe
+         transcript = await transcribiendo;
+         crono.marca('texto');
++        if (!tres) corpus.guardar(audioDeLaFrase, transcript, { llamada: callUuid, tipo: pendienteConfirmar ? 'respuesta' : 'turno' });
+ 
+         logger.info('Transcribed', { callUuid, transcript });
+ 
+@@ -502,6 +538,25 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+         pendienteConfirmar = rc.pendiente || null;
+       }
+ 
++      // Parche 59: «toma nota»: se calla hasta que acabe y lo piensa todo junto.
++      if (!(tres && tres.activa)) {
++        // «Entrena el oído»: le dicta frases y guarda cómo las dice.
++        if (await entrenoOido.atender(transcript, {
++          session, whisperClient, endpoint, ttsService, voiceId, callUuid, pitido: READY_BEEP_URL,
++          log: (m) => logger.info(m, { callUuid }), sigueActiva: () => callActive
++        })) continue;
++        const dic = await dictado.atender(transcript, {
++          session, whisperClient, endpoint, ttsService, voiceId, pitido: GOTIT_BEEP_URL,
++          log: (m) => logger.info(m, { callUuid }), sigueActiva: () => callActive,
++          alOir: (audio, texto) => corpus.guardar(audio, texto, { llamada: callUuid, tipo: 'dictado' })
++        });
++        if (dic && dic.hecho) continue;
++        if (dic) {
++          transcript = dic.texto;
++          avisoLectura += dic.aviso;
++        }
++      }
++
+       // Parche 24: «sigue», «siguiente», «ve a la de economía»… los cumple la llamada.
+       const ordenLectura = await control.atender(transcript, {
+         endpoint, session, ttsService, voiceId,
+@@ -552,7 +607,8 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+         consultar: () => claudeBridge.query(
+           (tres && tres.activa ? tres.aviso() : (llamado ? AVISO_PASIVA : '')) +
+           (avisoLectura || (fueInterrupcion ? AVISO_INTERRUPCION : '')) + transcript,
+-          { callId: callUuid, devicePrompt: devicePrompt }
++          { callId: callUuid, devicePrompt: devicePrompt,
++            trabajos: tres ? null : trabajos, fondoMs: fondoMs(), frase: transcript }
+         ),
+         endpoint,
+         ttsService,
+@@ -560,7 +616,7 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+         voiceId,
+         musicaUrl: HOLD_MUSIC_URL,
+         sigueActiva: () => callActive,
+-        extraer: extractVoiceLine,
++        extraer: tonos.conTono(extractVoiceLine),
+         alContestar: () => crono.marca('claudeListo')
+       });
+ 
+@@ -575,11 +631,12 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+       control.turnoDeClaude();
+ 
+       // 5. Extract and play voice line
+-      const voiceLine = extractVoiceLine(claudeResponse);
++      const conAnimo = tonos.conTono(extractVoiceLine)(claudeResponse);
++      const voiceLine = tonos.separar(conAnimo).texto;
+       logger.info('Voice line', { callUuid, voiceLine });
+       if (tres && tres.activa) tres.anotar('jarvis', voiceLine);
+ 
+-      const responseUrl = await ttsService.generateSpeech(voiceLine, voiceId);
++      const responseUrl = await ttsService.generateSpeech(conAnimo, voiceId);
+       crono.marca('suena').cerrar('claude', logCrono);
+       if (callActive) {
+         interrumpio = await decirInterrumpible(endpoint, session, responseUrl,
+@@ -607,6 +664,18 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+         pendienteConfirmar = pc.pendiente || pendienteConfirmar;
+         interrumpio = pc.interrumpio;
+       }
++      // Parche 59: grabarle o ponerle un audio de WhatsApp, y lo que Claude deja aparte.
++      if (callActive && !tres) {
++        await trabajos.encargarSiLoPide(claudeResponse, transcript, devicePrompt);
++        if (!interrumpio) {
++          const nv = await notaVoz.siLoPide(claudeResponse, {
++            session, whisperClient, endpoint, ttsService, voiceId, pitido: READY_BEEP_URL,
++            log: (m) => logger.info(m, { callUuid }), sigueActiva: () => callActive
++          });
++          interrumpio = nv.interrumpio;
++          avisoLectura += nv.aviso;
++        }
++      }
+       // Parche 53: «📞 A TRES: Erik» → marca y, si descuelga, los mete en conferencia.
+       if (callActive && !interrumpio && !tres) {
+         tres = await aTres.empezarSiLoPide(claudeResponse, transcript, {
+@@ -650,6 +719,7 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+     }
+   } finally {
+     logger.info('Conversation loop cleanup', { callUuid });
++    trabajos.cerrar();     // parche 59: lo que falte, lo cuenta el puente llamándole
+ 
+     // Parche 53: si había llamada a tres, se cuelga al otro y se suelta la línea.
+     if (tres) {
+diff --git a/voice-app/lib/corpus.js b/voice-app/lib/corpus.js
+new file mode 100644
+index 0000000..d9cb357
+--- /dev/null
++++ b/voice-app/lib/corpus.js
+@@ -0,0 +1,58 @@
++/**
++ * Parche 59: el audio de lo que dice Mikel, para entrenar un oído con su voz (2026-12-21,
++ * pedido por él). Ver «El oído con su voz» en docs/LLAMADAS_PLUS.md.
++ *
++ * - Solo sus turnos: lo que le dice a Jarvis. Nunca lo oído dormido sin nombrarle, ni lo
++ *   que dice otra persona en una llamada a terceros o a tres.
++ * - A `CORPUS_DIR` (/corpus, montada en caja), un WAV y un JSON con lo que se entendió. Un
++ *   temporizador de caja los lleva a jacobo cada noche y los borra de aquí.
++ * - Los ficheros van legibles porque el contenedor es root y quien los recoge no; lo que los
++ *   guarda es la carpeta, que en caja es 700 de su dueño.
++ * - Sin la carpeta montada, o con CORPUS=0, no guarda nada. Fuera del camino de la
++ *   respuesta: si falla, la llamada ni se entera.
++ */
++'use strict';
++
++const fs = require('fs');
++const path = require('path');
++const crypto = require('crypto');
++const { aWav } = require('./ogg-opus');
++
++const MAX_BYTES = 32000 * 60;      // un minuto por frase
++
++function dir() { return process.env.CORPUS_DIR || '/corpus'; }
++
++function activo() {
++  if (process.env.CORPUS === '0') return false;
++  try { return fs.statSync(dir()).isDirectory(); } catch (e) { return false; }
++}
++
++/** Guarda una frase. Devuelve una promesa con la ruta o null; no lanza nunca. */
++function guardar(audio, texto, p) {
++  const o = p || {};
++  if (!audio || audio.length < 3200 || !activo()) return Promise.resolve(null);
++  return new Promise(function (resolve) {
++    setImmediate(async function () {
++      try {
++        const ahora = new Date();
++        const nombre = ahora.toISOString().replace(/[:.]/g, '-') + '-' + crypto.randomBytes(3).toString('hex');
++        const ruta = path.join(dir(), nombre);
++        await fs.promises.writeFile(ruta + '.wav.tmp', aWav(audio.subarray(0, MAX_BYTES), 16000), { mode: 0o644 });
++        await fs.promises.writeFile(ruta + '.json', JSON.stringify({
++          texto: String(texto || ''), fecha: ahora.toISOString(), tipo: o.tipo || 'turno',
++          // En las leídas, `texto` es lo que tenía que decir y `oido`, lo que se le entendió.
++          ...(o.oido === undefined ? {} : { oido: String(o.oido) }),
++          llamada: String(o.llamada || '').slice(0, 64), segundos: Math.round(audio.length / 320) / 100
++        }), { mode: 0o644 });
++        // El WAV, el último y de golpe: quien los recoge solo mira los .wav acabados.
++        await fs.promises.rename(ruta + '.wav.tmp', ruta + '.wav');
++        resolve(ruta + '.wav');
++      } catch (e) {
++        console.warn('[CORPUS] No se pudo guardar (' + e.message + ')');
++        resolve(null);
++      }
++    });
++  });
++}
++
++module.exports = { guardar, activo };
+diff --git a/voice-app/lib/dictado.js b/voice-app/lib/dictado.js
+new file mode 100644
+index 0000000..98d7b02
+--- /dev/null
++++ b/voice-app/lib/dictado.js
+@@ -0,0 +1,168 @@
++/**
++ * Parche 59: «Tome nota». Mikel suelta varias cosas de un tirón, con pausas y
++ * rectificaciones, y Jarvis calla hasta que dice «ya está». Entonces va todo junto a Claude,
++ * que lo convierte en UN lote (`encargos_lote`) con un solo sí.
++ *
++ * Un turno normal se cierra a los 0,7-1,2 s de silencio y a los 25 s de hablar, y contesta a
++ * cada trozo. Aquí cada trozo se transcribe según cae (con el anticipo de siempre) y no se
++ * contesta a ninguno:
++ *   - acaba con «ya está», «eso es todo» o «he terminado» al final de una frase, o tras
++ *     DICTADO_SILENCIO_MS (12 s) sin hablar, o a los DICTADO_MAX_MIN (5);
++ *   - «cancela» u «olvídalo», como frase entera, lo tira;
++ *   - si se corta la llamada, lo dicho no se pierde: queda como una idea.
++ */
++'use strict';
++
++const { transcribirFrase } = require('./anticipo');
++
++const FRASES = {
++  empieza:   'Tomo nota, señor. Diga «ya está» cuando acabe.',
++  nada:      'No he oído nada que apuntar, señor.',
++  cancelado: 'Olvidado, señor.'
++};
++
++const AVISO =
++  '[DICTADO: lo que sigue lo ha dicho de un tirón, con pausas y rectificaciones, y puede haber palabras ' +
++  'mal oídas. Saca TODOS los encargos; si se corrige, vale lo último que diga. Con dos o más, UNA sola ' +
++  'llamada a `encargos_lote` con todos y ninguna herramienta suelta (salvo `whatsapp_chats` o `agenda` ' +
++  'para sacar ids); con uno, su herramienta. En VOICE_RESPONSE di solo «De acuerdo.» y pon la línea ' +
++  '✅ CONFIRMAR: la llamada le lee la lista. Si a algo le falta un dato imprescindible, deja eso fuera del ' +
++  'lote y pregúntaselo en VOICE_RESPONSE.] ';
++
++function plano(texto) {
++  return String(texto || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
++    .replace(/[¡!¿?.,;:«»"'…]/g, ' ').replace(/\s+/g, ' ').trim();
++}
++
++const DELANTE = '(?:(?:oye|vale|venga|eh|a ver|bueno|buenas|jarvis|mira|por favor)\\s)*';
++const DETRAS = '(?:\\s(?:por favor|porfa|jarvis|vale|anda))*';
++const ORDEN = new RegExp('^' + DELANTE + '(?:' + [
++  '(?:toma|tome|tomame|coge) notas?(?: de (?:todo|todo esto|varias cosas|unas cosas|lo que te (?:diga|voy a decir)))?',
++  '(?:ve|vete|vaya) (?:apuntando|tomando nota)',
++  '(?:apunta|anota|apuntame|anotame) (?:todo esto|varias cosas|unas cosas|unas cuantas cosas)',
++  '(?:te|le) voy a (?:dictar|soltar|decir) (?:todo|unas cosas|varias cosas|unas cuantas cosas)(?: de (?:golpe|un tiron|carrerilla))?',
++  'modo dictado'
++].join('|') + ')' + DETRAS + '$');
++// «Toma nota: mañana dentista a las diez…»: sin pausa, la orden y el principio van juntos. Con
++// «de que» detrás es una nota suelta, y esa ya la sabe tomar Claude.
++const ORDEN_Y_SIGUE = /^((?:(?:oye|vale|venga|eh|a ver|bueno|buenas|jarvis|mira)[\s,.]+)*(?:toma|tome) notas?)\s*[,.:;…]+\s*(\S[\s\S]{3,})$/i;
++
++/** null, o { resto } con lo que ya haya dictado en la misma frase. */
++function pideDictado(texto) {
++  if (process.env.DICTADO === '0') return null;
++  if (ORDEN.test(plano(texto))) return { resto: '' };
++  const m = ORDEN_Y_SIGUE.exec(String(texto || '').trim());
++  return m ? { resto: m[2].trim() } : null;
++}
++
++const FIN = /[\s,.;:…]*(?:\by\s+)?(?:\b(?:ya\s+est[aá]|eso\s+es\s+todo|nada\s+m[aá]s|he\s+(?:terminado|acabado)|fin\s+del\s+dictado))(?:[\s,]+(?:jarvis|señor|gracias|vale))*[\s.!…]*$/i;
++const CANCELA = /^(?:cancela(?:lo)?(?: todo)?|olvidalo(?: todo)?|olvida (?:eso|esto|todo)|dejalo|no apuntes nada)$/;
++
++/** { texto, fin, cancela } de un trozo. */
++function leerTrozo(trozo) {
++  const t = String(trozo || '').trim();
++  if (CANCELA.test(plano(t).replace(/^(?:no|espera|jarvis)\s/, ''))) return { texto: '', fin: true, cancela: true };
++  if (FIN.test(t)) return { texto: t.replace(FIN, '').trim(), fin: true, cancela: false };
++  return { texto: t, fin: false, cancela: false };
++}
++
++function entero(nombre, defecto) {
++  const n = parseInt(process.env[nombre], 10);
++  return Number.isFinite(n) && n > 0 ? n : defecto;
++}
++
++/**
++ * Escucha hasta que acabe. Devuelve { texto, como }, con `como`: fin, silencio, tope,
++ * cancelado o colgado. El oído queda cerrado.
++ */
++function escuchar(c, resto) {
++  const session = c.session;
++  const log = c.log || function () {};
++  const silencioMs = entero('DICTADO_SILENCIO_MS', 12000);
++  const topeMs = entero('DICTADO_MAX_MIN', 5) * 60000;
++  const trozos = resto ? [resto] : [];
++  const enCurso = new Set();
++  return new Promise(function (resolve) {
++    const empezo = Date.now();
++    let ultima = Date.now();
++    let como = null;
++    const alHablar = function (u) {
++      ultima = Date.now();
++      const i = trozos.length;
++      trozos.push('');
++      const p = transcribirFrase(c.whisperClient, u, log).then(function (texto) {
++        if (c.alOir) { try { c.alOir(u.audio, texto); } catch (e) { /* guardar no corta el dictado */ } }
++        const t = leerTrozo(texto);
++        trozos[i] = t.texto;
++        if (t.cancela) { trozos.length = 0; acabar('cancelado'); } else if (t.fin) acabar('fin');
++      }, function (e) { log('DICTADO: un trozo sin transcribir (' + e.message + ')'); })
++        .then(function () { enCurso.delete(p); });
++      enCurso.add(p);
++    };
++    const alCerrar = function () { acabar('colgado'); };
++    const reloj = setInterval(function () {
++      const ahora = Date.now();
++      if (session._inSpeech) ultima = ahora;
++      if (ahora - empezo > topeMs) acabar('tope');
++      else if (ahora - ultima > silencioMs && !enCurso.size) acabar('silencio');
++    }, Math.min(500, silencioMs / 4));
++    function acabar(motivo) {
++      if (como) return;
++      como = motivo;
++      clearInterval(reloj);
++      session.off('utterance', alHablar);
++      session.off('close', alCerrar);
++      // Lo que aún se esté transcribiendo cuenta: son frases dichas antes de acabar.
++      const tope = new Promise(function (r) { setTimeout(r, 6000).unref(); });
++      Promise.race([Promise.all(Array.from(enCurso)), tope]).then(function () {
++        if (motivo !== 'colgado') session.setCaptureEnabled(false);
++        const texto = como === 'cancelado' ? '' : trozos.filter(Boolean).join(' ').trim();
++        log('DICTADO: ' + motivo + ', ' + trozos.length + ' trozos, ' + texto.length + ' caracteres');
++        resolve({ texto: texto, como: motivo });
++      });
++    }
++    session.on('utterance', alHablar);
++    session.on('close', alCerrar);
++    session.setCaptureEnabled(true);
++  });
++}
++
++async function guardarCortado(texto, fetchImpl) {
++  const base = String(process.env.LECTURA_URL || 'http://127.0.0.1:8080').replace(/\/+$/, '');
++  await (fetchImpl || fetch)(base + '/telefono/apunte', {
++    method: 'POST',
++    headers: { Authorization: 'Bearer ' + (process.env.LECTURA_TOKEN || ''), 'Content-Type': 'application/json' },
++    body: JSON.stringify({ texto: ('Dictado que se cortó: ' + texto).slice(0, 2000) }),
++    signal: AbortSignal.timeout(8000)
++  });
++}
++
++/**
++ * Si pide tomar nota, escucha el dictado entero. Devuelve null si no lo pedía;
++ * { hecho: true } si no hay nada que pensar; o { texto, aviso } para Claude.
++ */
++async function atender(transcript, c) {
++  const pedido = pideDictado(transcript);
++  if (!pedido) return null;
++  const log = c.log || function () {};
++  const sigue = c.sigueActiva || function () { return true; };
++  const decir = async function (frase) {
++    if (sigue()) await c.endpoint.play(await c.ttsService.generateSpeech(frase, c.voiceId));
++  };
++  // Con el dictado ya empezado no se le corta para decirle cómo se hace.
++  if (!pedido.resto) await decir(FRASES.empieza);
++  else if (c.pitido && sigue()) await c.endpoint.play(c.pitido).catch(function () {});
++  const r = await escuchar(c, pedido.resto);
++  if (r.como === 'colgado' || !sigue()) {
++    if (r.texto) {
++      try { await guardarCortado(r.texto, c.fetch); log('DICTADO: cortado, guardado como idea'); }
++      catch (e) { log('DICTADO: cortado y sin guardar (' + e.message + ')'); }
++    }
++    return { hecho: true };
++  }
++  if (r.como === 'cancelado') { await decir(FRASES.cancelado); return { hecho: true }; }
++  if (!r.texto) { await decir(FRASES.nada); return { hecho: true }; }
++  return { texto: r.texto, aviso: AVISO };
++}
++
++module.exports = { atender, pideDictado, leerTrozo, escuchar, AVISO, FRASES };
+diff --git a/voice-app/lib/entreno-oido.js b/voice-app/lib/entreno-oido.js
+new file mode 100644
+index 0000000..dc6e68b
+--- /dev/null
++++ b/voice-app/lib/entreno-oido.js
+@@ -0,0 +1,88 @@
++/**
++ * Parche 59: «Jarvis, entrena el oído». Jarvis dice una frase y Mikel la repite: queda su voz
++ * con el texto exacto, que es lo que hace falta para afinar el oído (ver corpus.js). Con lo
++ * que habla normalmente salen ~10 minutos de audio al mes; así, eso son dos sesiones.
++ *
++ * Las frases las da el backend (`GET /telefono/frases-oido`): órdenes de las suyas con los
++ * nombres de su gente y sus sitios, que es donde el oído falla. «Para» o «ya está» lo acaba.
++ */
++'use strict';
++
++const { transcribirFrase } = require('./anticipo');
++const corpus = require('./corpus');
++
++const ORDEN = /^(?:(?:oye|vale|venga|jarvis|vamos a|quiero)\s)*(?:entren(?:a|ar|emos|ame|arte)(?:te)?(?: a)?(?: el| mi| tu)? oido|entrenamiento (?:del|de) oido)(?:\s(?:jarvis|por favor|porfa|un rato))*$/;
++const PARA = /^(?:para|parala|basta|ya esta|ya vale|dejalo|vale ya|cancela|eso es todo|para jarvis)$/;
++const SALTA = /^(?:siguiente|otra|pasa|salta|sal[tl]ala)$/;
++
++function plano(t) {
++  return String(t || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
++    .replace(/[^a-z0-9ñ ]/g, ' ').replace(/\s+/g, ' ').trim();
++}
++
++/** Qué parte de las palabras de la frase se han oído: para saber si ha dicho otra cosa. */
++function parecido(frase, oido) {
++  const a = plano(frase).split(' ').filter(Boolean);
++  const b = plano(oido).split(' ').filter(Boolean);
++  if (!a.length || !b.length) return 0;
++  return a.filter(function (p) { return b.includes(p); }).length / a.length;
++}
++
++function pide(texto) {
++  return process.env.CORPUS !== '0' && ORDEN.test(plano(texto));
++}
++
++async function traerFrases(c) {
++  const base = (process.env.LECTURA_URL || 'http://127.0.0.1:8080').replace(/\/+$/, '');
++  const r = await (c.fetch || fetch)(base + '/telefono/frases-oido?n=30', {
++    headers: { Authorization: 'Bearer ' + (process.env.LECTURA_TOKEN || '') }, signal: AbortSignal.timeout(10000)
++  });
++  if (!r.ok) throw new Error('HTTP ' + r.status);
++  return ((await r.json()).frases || []).filter(function (f) { return typeof f === 'string' && f; });
++}
++
++/** Devuelve true si era esto (y ya está hecho). */
++async function atender(transcript, c) {
++  if (!pide(transcript)) return false;
++  const log = c.log || function () {};
++  const sigue = c.sigueActiva || function () { return true; };
++  const decir = async function (t) {
++    if (sigue()) await c.endpoint.play(await c.ttsService.generateSpeech(t, c.voiceId));
++  };
++  if (!corpus.activo()) { await decir('No tengo dónde guardar su voz, señor. Falta la carpeta en caja.'); return true; }
++  let frases;
++  try { frases = await traerFrases(c); } catch (e) { log('ENTRENO: sin frases (' + e.message + ')'); frases = []; }
++  if (!frases.length) { await decir('No he podido preparar las frases, señor.'); return true; }
++  await decir('Repita lo que yo diga, señor. Diga «para» cuando se canse.');
++  let hechas = 0;
++  let callado = 0;
++  for (const frase of frases) {
++    let buena = false;
++    for (let intento = 0; intento < 2 && !buena && sigue(); intento++) {
++      await decir(frase);
++      if (c.pitido && sigue()) await c.endpoint.play(c.pitido).catch(function () {});
++      c.session.setCaptureEnabled(true);
++      let u = null;
++      try { u = await c.session.waitForUtterance({ timeoutMs: 9000 }); } catch (e) { /* no ha dicho nada */ }
++      c.session.setCaptureEnabled(false);
++      if (!u) { if (++callado >= 2) break; continue; }
++      callado = 0;
++      const oido = await transcribirFrase(c.whisperClient, u, log).catch(function () { return ''; });
++      if (PARA.test(plano(oido))) { frases.length = 0; break; }
++      if (SALTA.test(plano(oido))) break;
++      // El umbral es bajo a propósito: lo que el oído entiende mal es justo lo que interesa.
++      if (parecido(frase, oido) >= 0.3 || intento === 1) {
++        await corpus.guardar(u.audio, frase, { llamada: c.callUuid, tipo: 'leida', oido: oido });
++        buena = true;
++        hechas++;
++      }
++    }
++    if (!sigue() || callado >= 2 || !frases.length) break;
++    if (hechas && hechas % 10 === 0 && buena) await decir('Van ' + hechas + '.');
++  }
++  log('ENTRENO: ' + hechas + ' frases');
++  await decir(hechas ? 'Guardadas ' + hechas + ', señor. Gracias.' : 'Lo dejamos para otro rato, señor.');
++  return true;
++}
++
++module.exports = { atender, pide, parecido };
+diff --git a/voice-app/lib/escucha-pasiva.js b/voice-app/lib/escucha-pasiva.js
+index d528b3d..0eaa948 100644
+--- a/voice-app/lib/escucha-pasiva.js
++++ b/voice-app/lib/escucha-pasiva.js
+@@ -229,6 +229,11 @@ class EscuchaPasiva {
+     return null;
+   }
+ 
++  /** Parche 59: Jarvis acaba de hablarle sin que le llamara: puede contestarle sin nombrarle. */
++  despertar() {
++    if (this.activa) this.despierta = true;
++  }
++
+   /** El tiempo que espera el turno siguiente: corto si es seguir hablando tras despertar. */
+   esperaTurnoMs(normal) {
+     return this.activa ? this.seguimientoMs : normal;
+@@ -286,6 +291,10 @@ class EscuchaPasiva {
+           u = await p.session.waitForUtterance({ timeoutMs: 60000 });
+         } catch (err) {
+           if (/closed/i.test(err.message || '')) return null;
++          if (/interrumpida/.test(err.message || '')) {     // parche 59: hay algo que decirle
++            p.session.setCaptureEnabled(false);
++            return { interrumpida: true };
++          }
+           continue;                                 // un minuto en silencio: a seguir
+         }
+         const cierreEn = Date.now();
+@@ -338,7 +347,7 @@ class EscuchaPasiva {
+         if (!hallada) continue;
+         p.session.setCaptureEnabled(false);
+         this.despierta = true;
+-        this.ultimaFrase = { finHabla: u.finHabla, cierreEn: cierreEn, textoEn: Date.now(), tono: nombrada };
++        this.ultimaFrase = { finHabla: u.finHabla, cierreEn: cierreEn, textoEn: Date.now(), tono: nombrada, audio: u.audio, texto: texto };
+         this.log('ESCUCHA-PASIVA: me llaman (tras ' + oidas + ' frases sin mí' + (nombrada ? ', tono dado' : '') + ')');
+         return hallada;
+       }
+diff --git a/voice-app/lib/nota-voz.js b/voice-app/lib/nota-voz.js
+new file mode 100644
+index 0000000..9a86e9c
+--- /dev/null
++++ b/voice-app/lib/nota-voz.js
+@@ -0,0 +1,207 @@
++/**
++ * Parche 59: audios de WhatsApp de verdad, en los dos sentidos.
++ *
++ *   🎙️ GRABAR: <id>   → la llamada le graba y, con su sí, manda SU voz (no una transcripción:
++ *                        da igual que el oído no le entienda).
++ *   🔊 AUDIO: <id>    → le pone el audio original que le mandaron.
++ *
++ * Claude solo elige a quién o cuál; el audio va y viene entre esto y el backend con
++ * CONFIRMAR_TOKEN, que Claude no tiene. El sí lo decide la lista cerrada de siempre
++ * (`siONo`). Nada se guarda: vive en memoria mientras dura (el que se escucha pasa por la
++ * caché de FreeSWITCH, en la misma máquina).
++ */
++'use strict';
++
++const crypto = require('crypto');
++const { decirInterrumpible } = require('./turno-rapido');
++const { siONo } = require('./confirmacion');
++const { transcribirFrase, OPCIONES } = require('./anticipo');
++const opus = require('./ogg-opus');
++
++const UUID = '([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})';
++const MARCA_GRABAR = new RegExp('GRABAR:\\s*' + UUID, 'i');
++const MARCA_OIR = new RegExp('AUDIO:\\s*' + UUID, 'i');
++const SILENCIO_MS = 2500;            // una pausa para pensar no acaba el audio
++const EMPEZAR_MS = 12000;
++const VIDA_MS = 10 * 60000;
++const PREGUNTAS_MAX = 5;
++
++const REPITE = /\b(repit\w*|repet\w*|otra vez|de nuevo|graba\w*|desde el principio|me he liado|me he equivocado)\b/;
++const OIRLO = /\b(ponlo|ponmelo|escuchar\w*|escucho|oirlo|oigo|reproduc\w*|como ha quedado)\b/;
++
++function plano(t) {
++  return String(t || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
++    .replace(/[^a-z0-9ñ ]/g, ' ').replace(/\s+/g, ' ').trim();
++}
++
++/** 'si', 'no', 'repite', 'oir' o null. */
++function decision(texto) {
++  const t = plano(texto);
++  if (REPITE.test(t)) return 'repite';
++  if (OIRLO.test(t)) return 'oir';
++  return siONo(texto, 'lo mando el audio');
++}
++
++// ── Lo que FreeSWITCH pide por http, en memoria ──────────────────────────────
++const servidos = new Map();
++
++function publicar(wav) {
++  const ahora = Date.now();
++  for (const [k, v] of servidos) if (v.caduca < ahora) servidos.delete(k);
++  const id = crypto.randomBytes(12).toString('hex');
++  servidos.set(id, { wav: wav, caduca: ahora + VIDA_MS });
++  return 'http://127.0.0.1:' + (process.env.HTTP_PORT || 3000) + '/nota-voz/' + id + '.wav';
++}
++
++/** GET /nota-voz/:id — lo monta index.js antes del 404. */
++function servir(req, res) {
++  const v = servidos.get(String(req.params.id || '').replace(/\.wav$/, ''));
++  if (!v) return res.status(404).end();
++  res.setHeader('Content-Type', 'audio/wav');
++  res.setHeader('Cache-Control', 'no-store');
++  res.end(v.wav);
++}
++
++function base() {
++  return (process.env.LECTURA_URL || 'http://127.0.0.1:8080').replace(/\/+$/, '');
++}
++function cabeceras(mas) {
++  return Object.assign({ Authorization: 'Bearer ' + (process.env.CONFIRMAR_TOKEN || '') }, mas || {});
++}
++
++/** El silencio del final fuera, menos un poco: es lo que se esperó para darlo por acabado. */
++function recortar(audio, sobraMs) {
++  const quitar = Math.max(0, sobraMs - 300) * 32;
++  return audio.subarray(0, Math.max(6400, audio.length - quitar));
++}
++
++async function grabar(c, maxSeg) {
++  const s = c.session;
++  const soltar = s.modoLargo({ silencioMs: SILENCIO_MS, maxMs: maxSeg * 1000 });
++  try {
++    if (c.pitido) await c.endpoint.play(c.pitido).catch(function () {});
++    s.setCaptureEnabled(true);
++    const u = await s.waitForUtterance({ timeoutMs: EMPEZAR_MS + maxSeg * 1000 });
++    return recortar(u.audio, u.reason === 'end_silence' ? SILENCIO_MS : 0);
++  } catch (e) {
++    return null;
++  } finally {
++    soltar();
++    s.setCaptureEnabled(false);
++  }
++}
++
++async function oirRespuesta(c) {
++  const s = c.session;
++  if (s.esperarRespuestaCorta) s.esperarRespuestaCorta();
++  s.setCaptureEnabled(true);
++  let u;
++  try { u = await s.waitForUtterance({ timeoutMs: 15000 }); } catch (e) { return { como: null, callado: true }; }
++  finally { s.setCaptureEnabled(false); }
++  const texto = await transcribirFrase(c.whisperClient, u, c.log).catch(function () { return ''; });
++  let como = decision(texto);
++  if (!como && typeof c.whisperClient.reoir === 'function') {
++    como = decision(await c.whisperClient.reoir(u.audio, OPCIONES).catch(function () { return ''; }));
++  }
++  return { como: como, callado: false };
++}
++
++async function mandar(id, audio, c) {
++  const ogg = opus.codificar(audio);
++  const segundos = Math.max(1, Math.round(audio.length / 32000));
++  const r = await (c.fetch || fetch)(base() + '/telefono/nota-voz?id=' + id + '&segundos=' + segundos, {
++    method: 'POST', body: ogg, signal: AbortSignal.timeout(30000),
++    headers: cabeceras({ 'Content-Type': 'audio/ogg', 'X-Onda': opus.onda(audio).toString('base64') })
++  });
++  if (!r.ok) throw new Error('HTTP ' + r.status);
++  return r.json();
++}
++
++const NADA = { interrumpio: false, aviso: '' };
++
++async function hacerGrabacion(id, c) {
++  const log = c.log || function () {};
++  const sigue = c.sigueActiva || function () { return true; };
++  const decir = async function (t) {
++    if (sigue()) await c.endpoint.play(await c.ttsService.generateSpeech(t, c.voiceId));
++  };
++  let d = null;
++  try {
++    const r = await (c.fetch || fetch)(base() + '/telefono/nota-voz?id=' + id,
++      { headers: cabeceras(), signal: AbortSignal.timeout(6000) });
++    d = r.ok ? await r.json() : null;
++  } catch (e) { log('NOTA-VOZ: el backend no contesta (' + e.message + ')'); }
++  if (!d || !d.ok) {
++    await decir('No he podido preparar el audio, señor.');
++    return { interrumpio: false, aviso: '[El audio de WhatsApp no se ha podido preparar; ya se lo has dicho.] ' };
++  }
++  let audio = null;
++  let como = 'repite';
++  for (let i = 0; i < PREGUNTAS_MAX && sigue(); i++) {
++    if (como === 'repite') {
++      await decir(i ? 'Otra vez, tras la señal.' : 'Audio ' + d.a + ', tras la señal.');
++      audio = await grabar(c, d.max_seg || 180);
++      if (!sigue()) break;
++      if (!audio) {
++        await decir('No he oído nada, señor. Lo dejo.');
++        return { interrumpio: false, aviso: '[Ibas a grabarle un audio ' + d.a + ' y no ha dicho nada: no se ha mandado.] ' };
++      }
++      log('NOTA-VOZ: grabados ' + (audio.length / 32000).toFixed(1) + ' s');
++      await decir('¿Lo mando?');
++    } else if (como === 'oir') {
++      if (sigue()) await c.endpoint.play(publicar(opus.aWav(audio)));
++      await decir('¿Lo mando?');
++    } else {
++      await decir('¿Lo mando, señor? Sí, no, o repetir.');
++    }
++    const r = await oirRespuesta(c);
++    como = r.como;
++    if (como === 'si') {
++      let frase = 'No ha salido, señor.';
++      let bien = false;
++      try { const m = await mandar(id, audio, c); frase = m.frase || frase; bien = Boolean(m.ok); }
++      catch (e) { log('NOTA-VOZ: no salió (' + e.message + ')'); }
++      log('NOTA-VOZ: ' + (bien ? 'enviada' : 'sin enviar'));
++      await decir(frase);
++      return { interrumpio: false, aviso: '[Le has grabado un audio ' + d.a + ' y ' +
++        (bien ? 'se ha mandado' : 'NO se ha podido mandar') + '; ya se lo has dicho.] ' };
++    }
++    if (como === 'no') {
++      await decir('De acuerdo, no lo mando.');
++      return { interrumpio: false, aviso: '[Le has grabado un audio ' + d.a + ' y ha dicho que no se mande.] ' };
++    }
++  }
++  if (sigue()) await decir('No lo mando, señor. Si lo quiere, pídamelo otra vez.');
++  return { interrumpio: false, aviso: '[Le has grabado un audio ' + d.a + ' y no ha quedado claro si mandarlo: NO se ha mandado.] ' };
++}
++
++async function ponerAudio(id, c) {
++  const log = c.log || function () {};
++  let wav;
++  try {
++    const r = await (c.fetch || fetch)(base() + '/telefono/nota-voz/oir?id=' + id,
++      { headers: cabeceras(), signal: AbortSignal.timeout(30000) });
++    if (!r.ok) throw new Error('HTTP ' + r.status);
++    wav = opus.aWav(opus.descodificar(Buffer.from(await r.arrayBuffer())));
++  } catch (e) {
++    log('NOTA-VOZ: no se pudo poner (' + e.message + ')');
++    await c.endpoint.play(await c.ttsService.generateSpeech('No he podido traer ese audio, señor.', c.voiceId));
++    return { interrumpio: false, aviso: '[El audio no se ha podido poner; ya se lo has dicho.] ' };
++  }
++  log('NOTA-VOZ: pongo uno de ' + ((wav.length - 44) / 32000).toFixed(0) + ' s');
++  const interrumpio = await decirInterrumpible(c.endpoint, c.session, publicar(wav), log);
++  return { interrumpio: interrumpio, aviso: '[Le has puesto el audio' + (interrumpio ? ' y te ha cortado antes del final' : ' entero') +
++    '. Tú no sabes qué decía: si te pregunta, whatsapp_leer.] ' };
++}
++
++/** Si la respuesta de Claude pide grabar o poner un audio, lo hace. */
++async function siLoPide(respuesta, c) {
++  const t = String(respuesta || '');
++  const g = MARCA_GRABAR.exec(t);
++  const o = g ? null : MARCA_OIR.exec(t);
++  if ((!g && !o) || (c.sigueActiva && !c.sigueActiva())) return NADA;
++  if (!process.env.CONFIRMAR_TOKEN || typeof c.session.modoLargo !== 'function') return NADA;
++  return g ? hacerGrabacion(g[1].toLowerCase(), c) : ponerAudio(o[1].toLowerCase(), c);
++}
++
++module.exports = { siLoPide, decision, servir, publicar, recortar };
+diff --git a/voice-app/lib/ogg-opus.js b/voice-app/lib/ogg-opus.js
+new file mode 100644
+index 0000000..f991e44
+--- /dev/null
++++ b/voice-app/lib/ogg-opus.js
+@@ -0,0 +1,164 @@
++/**
++ * Parche 59: Ogg/Opus, el formato de los audios de WhatsApp, de ida y de vuelta.
++ *
++ * La imagen de la voice-app no lleva ffmpeg, y no hace falta: `opusscript` es libopus
++ * compilado a WebAssembly (sin nada nativo que construir) y el contenedor Ogg son cuatro
++ * cabeceras. Todo en memoria. PCM siempre de 16 bits LE, mono, a 16 kHz, que es lo que da
++ * el audio de la llamada.
++ */
++'use strict';
++
++const HZ = 16000;
++const TRAMA = 320;                 // 20 ms a 16 kHz
++const GRANO = 960;                 // esos 20 ms, en las muestras a 48 kHz que cuenta Ogg
++const PRESKIP = 312;               // lo que tarda libopus en arrancar, a 48 kHz
++const BITRATE = 24000;
++
++let Opus = null;
++function codificador() {
++  if (!Opus) Opus = require('opusscript');
++  return new Opus(HZ, 1, Opus.Application.VOIP);
++}
++
++const TABLA = (function () {
++  const t = new Uint32Array(256);
++  for (let i = 0; i < 256; i++) {
++    let r = i << 24;
++    for (let j = 0; j < 8; j++) r = (r & 0x80000000) ? ((r << 1) ^ 0x04c11db7) : (r << 1);
++    t[i] = r >>> 0;
++  }
++  return t;
++})();
++
++function crc(buf) {
++  let c = 0;
++  for (let i = 0; i < buf.length; i++) c = ((c << 8) ^ TABLA[((c >>> 24) ^ buf[i]) & 0xff]) >>> 0;
++  return c >>> 0;
++}
++
++/** Una página con paquetes enteros. `tipo`: 2 la primera, 4 la última, 0 las demás. */
++function pagina(paquetes, grano, serie, numero, tipo) {
++  const lazos = [];
++  for (const p of paquetes) {
++    let n = p.length;
++    while (n >= 255) { lazos.push(255); n -= 255; }
++    lazos.push(n);
++  }
++  const cab = Buffer.alloc(27 + lazos.length);
++  cab.write('OggS', 0, 'latin1');
++  cab[5] = tipo;
++  cab.writeBigUInt64LE(BigInt(grano), 6);
++  cab.writeUInt32LE(serie, 14);
++  cab.writeUInt32LE(numero, 18);
++  cab[26] = lazos.length;
++  Buffer.from(lazos).copy(cab, 27);
++  const todo = Buffer.concat([cab].concat(paquetes));
++  todo.writeUInt32LE(crc(todo), 22);
++  return todo;
++}
++
++/** PCM → Ogg/Opus. Lanza si no hay audio. */
++function codificar(pcm) {
++  const muestras = Math.floor(pcm.length / 2);
++  if (muestras < TRAMA) throw new Error('sin audio que codificar');
++  const enc = codificador();
++  try {
++    if (typeof enc.setBitrate === 'function') enc.setBitrate(BITRATE);
++    const paquetes = [];
++    for (let i = 0; i < muestras; i += TRAMA) {
++      let trama = pcm.subarray(i * 2, (i + TRAMA) * 2);
++      if (trama.length < TRAMA * 2) trama = Buffer.concat([trama, Buffer.alloc(TRAMA * 2 - trama.length)]);
++      paquetes.push(Buffer.from(enc.encode(trama, TRAMA)));
++    }
++    const serie = (Date.now() ^ Math.floor(Math.random() * 0x7fffffff)) >>> 0;
++    const cabeza = Buffer.alloc(19);
++    cabeza.write('OpusHead', 0, 'latin1');
++    cabeza[8] = 1; cabeza[9] = 1;
++    cabeza.writeUInt16LE(PRESKIP, 10);
++    cabeza.writeUInt32LE(HZ, 12);
++    const marca = Buffer.from('jarvis');
++    const etiquetas = Buffer.concat([Buffer.from('OpusTags', 'latin1'),
++      Buffer.from([marca.length, 0, 0, 0]), marca, Buffer.from([0, 0, 0, 0])]);
++    const paginas = [pagina([cabeza], 0, serie, 0, 2), pagina([etiquetas], 0, serie, 1, 0)];
++    const POR_PAGINA = 50;           // un segundo
++    for (let i = 0; i < paquetes.length; i += POR_PAGINA) {
++      const grupo = paquetes.slice(i, i + POR_PAGINA);
++      const ultima = i + POR_PAGINA >= paquetes.length;
++      const grano = ultima ? PRESKIP + muestras * 3 : (i + grupo.length) * GRANO;
++      paginas.push(pagina(grupo, grano, serie, paginas.length, ultima ? 4 : 0));
++    }
++    return Buffer.concat(paginas);
++  } finally {
++    enc.delete();
++  }
++}
++
++/** Los paquetes de un Ogg, en orden (uno puede seguir en la página siguiente). */
++function paquetesDe(ogg) {
++  const fuera = [];
++  let trozos = [];
++  let i = 0;
++  while (i + 27 <= ogg.length) {
++    if (ogg.toString('latin1', i, i + 4) !== 'OggS') throw new Error('no es un Ogg');
++    const n = ogg[i + 26];
++    let datos = i + 27 + n;
++    for (let k = 0; k < n; k++) {
++      const largo = ogg[i + 27 + k];
++      if (datos + largo > ogg.length) return fuera;      // cortado: vale lo que haya
++      trozos.push(ogg.subarray(datos, datos + largo));
++      datos += largo;
++      if (largo < 255) { fuera.push(Buffer.concat(trozos)); trozos = []; }
++    }
++    i = datos;
++  }
++  return fuera;
++}
++
++/** Ogg/Opus → PCM a 16 kHz mono. */
++function descodificar(ogg) {
++  const paquetes = paquetesDe(ogg);
++  if (!paquetes.length || paquetes[0].toString('latin1', 0, 8) !== 'OpusHead') throw new Error('no es Opus');
++  const salto = Math.round(paquetes[0].readUInt16LE(10) / 3) * 2;
++  const dec = codificador();
++  try {
++    const trozos = [];
++    for (const p of paquetes.slice(2)) {
++      if (!p.length) continue;
++      try { trozos.push(Buffer.from(dec.decode(p))); } catch (e) { /* un paquete roto es un chasquido */ }
++    }
++    const pcm = Buffer.concat(trozos);
++    if (!pcm.length) throw new Error('sin audio dentro');
++    return pcm.subarray(Math.min(salto, pcm.length));
++  } finally {
++    dec.delete();
++  }
++}
++
++/** PCM → WAV, para que lo reproduzca FreeSWITCH. */
++function aWav(pcm, hz) {
++  const cab = Buffer.alloc(44);
++  const frecuencia = hz || HZ;
++  cab.write('RIFF', 0, 'latin1'); cab.writeUInt32LE(36 + pcm.length, 4); cab.write('WAVEfmt ', 8, 'latin1');
++  cab.writeUInt32LE(16, 16); cab.writeUInt16LE(1, 20); cab.writeUInt16LE(1, 22);
++  cab.writeUInt32LE(frecuencia, 24); cab.writeUInt32LE(frecuencia * 2, 28);
++  cab.writeUInt16LE(2, 32); cab.writeUInt16LE(16, 34);
++  cab.write('data', 36, 'latin1'); cab.writeUInt32LE(pcm.length, 40);
++  return Buffer.concat([cab, pcm]);
++}
++
++/** El dibujo de la onda que enseña WhatsApp: 64 alturas de 0 a 100. */
++function onda(pcm) {
++  const n = Math.floor(pcm.length / 2);
++  const alturas = new Array(64).fill(0);
++  for (let b = 0; b < 64; b++) {
++    const desde = Math.floor(b * n / 64);
++    const hasta = Math.max(desde + 1, Math.floor((b + 1) * n / 64));
++    let suma = 0;
++    for (let i = desde; i < hasta && i < n; i++) suma += Math.abs(pcm.readInt16LE(i * 2));
++    alturas[b] = suma / (hasta - desde);
++  }
++  const pico = Math.max.apply(null, alturas) || 1;
++  return Buffer.from(alturas.map(function (a) { return Math.round(100 * a / pico); }));
++}
++
++module.exports = { codificar, descodificar, aWav, onda, paquetesDe, crc, HZ };
+diff --git a/voice-app/lib/outbound-routes.js b/voice-app/lib/outbound-routes.js
+index 91c6048..d0a2200 100644
+--- a/voice-app/lib/outbound-routes.js
++++ b/voice-app/lib/outbound-routes.js
+@@ -6,6 +6,7 @@
+  */
+ 
+ const express = require('express');
++var tonos = require('./tonos');
+ const router = express.Router();
+ const logger = require('./logger');
+ const { OutboundSession, getSession, getAllSessions } = require('./outbound-session');
+@@ -387,7 +388,11 @@ router.post('/outbound-call', async function(req, res) {
+         if (delaySeconds) await new Promise(function(r) { setTimeout(r, delaySeconds * 1000); });
+ 
+         // Play the initial message with device voice
+-        await playMessage(endpoint, message, { voiceId: voiceId });
++        // Parche 59: con su tono si lo trae, y con la pregunta del saludo detrás.
++        var tono = tonos.valido(req.body.tono);
++        var pregunta = (mode === 'conversation' && saludoTrae(req.body.confirmar)) || null;
++        await playMessage(endpoint, tonos.marcar(message + (pregunta ? ' ' + pregunta.pregunta : ''), tono),
++          { voiceId: voiceId });
+ 
+         if (mode === 'announce') {
+           await hangupCall(dialog, endpoint, callId);
+@@ -414,6 +419,7 @@ router.post('/outbound-call', async function(req, res) {
+               skipGreeting: true,
+               maxTurns: 20,
+               escuchaPasiva: escuchaPasiva,
++              confirmar: pregunta,
+               onUserTurn: function() { session.userTurns++; }
+             });
+ 
+@@ -481,6 +487,12 @@ router.post('/outbound-call', async function(req, res) {
+   }
+ });
+ 
++/** Parche 59: la pregunta con la que el backend abre la llamada, si viene entera. */
++function saludoTrae(c) {
++  return c && typeof c.id === 'string' && /^[0-9a-f-]{36}$/.test(c.id) && typeof c.pregunta === 'string'
++    ? { id: c.id, frase: String(c.frase || ''), pregunta: c.pregunta.slice(0, 300) } : null;
++}
++
+ /**
+  * GET /api/call/:callId
+  */
+diff --git a/voice-app/lib/saludo.js b/voice-app/lib/saludo.js
+new file mode 100644
+index 0000000..213c404
+--- /dev/null
++++ b/voice-app/lib/saludo.js
+@@ -0,0 +1,71 @@
++/**
++ * Parche 59: descolgar sabiendo a qué llama. El backend (`GET /telefono/saludo`) mira dónde
++ * está, la hora y sus costumbres; si lo tiene claro, el saludo es ya la respuesta («Señor,
++ * quedan 12 plazas en el parking general de Deusto») o la pregunta («¿Abro la puerta del
++ * garaje?», que espera su sí como cualquier otra).
++ *
++ * No retrasa nada: se espera SALUDO_ESPERA_MS (700); si no ha llegado, suena el saludo de
++ * siempre y, si llega mientras suena, va detrás. Sin respuesta, la llamada es la de siempre.
++ */
++'use strict';
++
++const ESPERA_MS = parseInt(process.env.SALUDO_ESPERA_MS || '700', 10);
++const TOPE_MS = 4000;
++
++function esperar(promesa, ms) {
++  let reloj;
++  return Promise.race([promesa, new Promise(function (r) { reloj = setTimeout(function () { r(null); }, ms); })])
++    .then(function (x) { clearTimeout(reloj); return x; });
++}
++
++/** Nunca lanza: null si no hay nada que decir. */
++async function pedir(callUuid, fetchImpl) {
++  if (process.env.SALUDO === '0' || !process.env.CONFIRMAR_TOKEN) return null;
++  const base = (process.env.LECTURA_URL || 'http://127.0.0.1:8080').replace(/\/+$/, '');
++  try {
++    const r = await (fetchImpl || fetch)(base + '/telefono/saludo?llamada=' + encodeURIComponent(callUuid), {
++      headers: { Authorization: 'Bearer ' + process.env.CONFIRMAR_TOKEN }, signal: AbortSignal.timeout(TOPE_MS)
++    });
++    const d = r.ok ? await r.json() : null;
++    return d && d.ok ? d : null;
++  } catch (e) {
++    return null;
++  }
++}
++
++function tienePregunta(s) {
++  return Boolean(s && s.confirmar && s.confirmar.id && s.confirmar.pregunta);
++}
++
++/**
++ * Saluda. Devuelve { pendiente, aviso }: la pregunta que espera respuesta, o null, y lo que
++ * Claude tiene que saber de lo que ya se ha dicho.
++ *
++ * @param {Object}   p
++ * @param {Promise}  p.pedido    - lo de `pedir`
++ * @param {string}   p.deSiempre - el saludo normal
++ * @param {Function} p.decir     - async (texto) => void
++ * @param {Function} [p.log]
++ */
++async function saludar(p) {
++  let s = await esperar(p.pedido, p.esperaMs === undefined ? ESPERA_MS : p.esperaMs);
++  if (!s || !s.frase) {
++    await p.decir(p.deSiempre);
++    if (s) return { pendiente: null, aviso: '' };      // contestó, y no había nada
++    s = await esperar(p.pedido, 0);
++    if (!s || !s.frase) return { pendiente: null, aviso: '' };
++  }
++  if (p.log) p.log('SALUDO: ' + s.motivo);
++  const pregunta = tienePregunta(s) ? s.confirmar.pregunta : '';
++  const dicho = s.frase + (pregunta ? ' ' + pregunta : '');
++  await p.decir(dicho);
++  return {
++    // `deSaludo`: si contesta otra cosa no hay que insistirle, venía a otra cosa.
++    pendiente: pregunta ? { id: s.confirmar.id, frase: s.confirmar.frase, pregunta: pregunta,
++                            gracia: true, deSaludo: true } : null,
++    aviso: '[Al descolgar, antes de que hablara, ya le has dicho: «' + dicho + '». No lo repitas; si pide ' +
++           'otra cosa, atiende a eso.] '
++  };
++}
++
++module.exports = { pedir, saludar, esperar };
+diff --git a/voice-app/lib/sip-handler.js b/voice-app/lib/sip-handler.js
+index 349decd..ed318c3 100644
+--- a/voice-app/lib/sip-handler.js
++++ b/voice-app/lib/sip-handler.js
+@@ -22,6 +22,14 @@ const cronometro = require('./cronometro');
+ const apunte = require('./apunte');
+ // Parche 53: «Jarvis, ponme con Erik»: la llamada a tres.
+ const aTres = require('./a-tres');
++// Parche 59: tono de la voz, dictado, audios de WhatsApp, trabajos aparte y el corpus.
++const tonos = require('./tonos');
++const dictado = require('./dictado');
++const notaVoz = require('./nota-voz');
++const corpus = require('./corpus');
++const entrenoOido = require('./entreno-oido');
++const { Trabajos, avisoDe, frasePara, fondoMs } = require('./trabajos');
++const saludo = require('./saludo');
+ 
+ // Audio cue URLs
+ const READY_BEEP_URL = `http://127.0.0.1:${process.env.HTTP_PORT || 3000}/static/ready-beep.wav`;
+@@ -118,7 +126,11 @@ function extractVoiceLine(response) {
+  * @param {Object} deviceConfig - Device configuration (name, prompt, voiceId, etc.) or null for default
+  */
+ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfig) {
+-  const { ttsService, whisperClient, claudeBridge, wsPort, audioForkServer } = options;
++  const { whisperClient, claudeBridge, wsPort, audioForkServer } = options;
++  // Parche 59: de madrugada y en casa, la llamada entera va en voz baja (lo dice el saludo).
++  let tonoLlamada = null;
++  const ttsService = tonos.ttsConTono(options.ttsService, function () { return tonoLlamada; });
++  const trabajos = new Trabajos(callUuid, { log: function (m) { console.log('[' + new Date().toISOString() + '] ' + m); } });
+ 
+   let session = null;
+   let forkRunning = false;
+@@ -146,8 +158,14 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
+     }
+ 
+     // Play device-specific greeting with device voice
+-    const greetingUrl = await ttsService.generateSpeech(greeting, voiceId);
+-    await endpoint.play(greetingUrl);
++    // Parche 59: si se adivina a qué llama, el saludo ya es la respuesta.
++    const pedidoSaludo = saludo.pedir(callUuid);
++    pedidoSaludo.then(function (s) { if (s && s.tono) tonoLlamada = tonos.valido(s.tono); });
++    const saludado = await saludo.saludar({
++      pedido: pedidoSaludo, deSiempre: greeting,
++      decir: async function (t) { await endpoint.play(await ttsService.generateSpeech(t, voiceId)); },
++      log: function (m) { console.log('[' + new Date().toISOString() + '] ' + m); }
++    });
+ 
+     // Start fork for entire call
+     const wsUrl = 'ws://127.0.0.1:' + wsPort + '/' + encodeURIComponent(callUuid);
+@@ -170,9 +188,9 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
+     // ni oído nuevo, se espera la frase que ya está entrando.
+     let interrumpio = false;
+     // Lo que pasó con la última lectura (parche 18), para anteponerlo a la pregunta.
+-    let avisoLectura = '';
++    let avisoLectura = saludado.aviso;
+     // Lo que espera un sí o un no de viva voz (parche 20), o null.
+-    let pendienteConfirmar = null;
++    let pendienteConfirmar = saludado.pendiente;
+     // Parche 24: por dónde va la lectura, para seguirla o saltar sin pasar por Claude.
+     const control = new ControlLectura();
+     const logTurno = function (m) { console.log('[' + new Date().toISOString() + '] ' + m); };
+@@ -181,6 +199,7 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
+     const musica = new MusicaPasiva(endpoint, logTurno);
+     armarAnticipo(session, whisperClient, { activo: function (pausa) { return pasiva.anticipar(pausa, whisperClient); } });
+     let viva = true;
++    trabajos.alAcabar = function () { if (!pendienteConfirmar) session.interrumpirEspera(); };
+     // Parche 53: para no quedarse esperando a la llamada a tres si cuelga Mikel.
+     let alColgar = function () {};
+     const colgado = new Promise(function (r) { alColgar = r; });
+@@ -199,6 +218,22 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
+       }
+       if (tres && !pendienteConfirmar) pasiva.dormir();
+ 
++      // Parche 59: lo que se quedó haciendo aparte ya está: se le dice ahora, entre frases.
++      if (!tres && !pendienteConfirmar && !interrumpio && trabajos.hayListo()) {
++        const t = trabajos.siguiente();
++        const dicho = frasePara(t, extractVoiceLine);
++        interrumpio = await decirInterrumpible(endpoint, session, await ttsService.generateSpeech(dicho, voiceId), logTurno);
++        avisoLectura = avisoDe(t, dicho) + avisoLectura;
++        pasiva.despertar();
++        if (!interrumpio && viva) {
++          const pt = await preguntarSiLoPide(t.respuesta, {
++            endpoint, session, ttsService, voiceId, log: logTurno, sigueActiva: () => viva
++          });
++          pendienteConfirmar = pt.pendiente;
++          interrumpio = pt.interrumpio;
++        }
++      }
++
+       // Parche 22: dormido, el turno no empieza hasta que alguien le nombra.
+       let transcript = null;
+       let llamado = false;
+@@ -218,6 +253,7 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
+         });
+         await musica.callar();
+         if (!oido) break;
++        if (oido.interrumpida) continue;
+         if (oido.tope) {
+           await endpoint.play(await ttsService.generateSpeech(FRASES_PASIVA.tope, voiceId));
+           break;
+@@ -230,6 +266,7 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
+           const uf = pasiva.ultimaFrase || {};
+           if (typeof uf.finHabla === 'number') crono.marca('finHabla', uf.finHabla);
+           crono.marca('cierre', uf.cierreEn).marca('texto', uf.textoEn);
++          if (!tres) corpus.guardar(uf.audio, uf.texto, { llamada: callUuid, tipo: 'nombrado' });
+         } else {
+           await endpoint.play(await ttsService.generateSpeech(FRASES_PASIVA.despierta, voiceId));
+         }
+@@ -263,6 +300,12 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
+ 
+         session.setCaptureEnabled(false);
+ 
++        // Parche 59: no es silencio, es que hay algo que decirle.
++        if (!utterance && !pendienteConfirmar && trabajos.hayListo()) {
++          turnCount--;
++          continue;
++        }
++
+         // Parche 22: tras contestar, si no le dices nada más, vuelve a dormirse sin preguntar.
+         if (!utterance && pasiva.activa) {
+           pasiva.dormir();
+@@ -290,6 +333,7 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
+         // Transcribe
+         transcript = await transcribiendo;
+         crono.marca('texto');
++        if (!tres) corpus.guardar(audioDeLaFrase, transcript, { llamada: callUuid, tipo: pendienteConfirmar ? 'respuesta' : 'turno' });
+ 
+         console.log('[' + new Date().toISOString() + '] WHISPER: "' + transcript + '"');
+ 
+@@ -347,6 +391,25 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
+         pendienteConfirmar = rc.pendiente || null;
+       }
+ 
++      // Parche 59: «toma nota»: se calla hasta que acabe y lo piensa todo junto.
++      if (!(tres && tres.activa)) {
++        // «Entrena el oído»: le dicta frases y guarda cómo las dice.
++        if (await entrenoOido.atender(transcript, {
++          session, whisperClient, endpoint, ttsService, voiceId, callUuid, pitido: READY_BEEP_URL,
++          log: logTurno, sigueActiva: () => viva
++        })) continue;
++        const dic = await dictado.atender(transcript, {
++          session, whisperClient, endpoint, ttsService, voiceId, pitido: GOTIT_BEEP_URL,
++          log: logTurno, sigueActiva: () => viva,
++          alOir: (audio, texto) => corpus.guardar(audio, texto, { llamada: callUuid, tipo: 'dictado' })
++        });
++        if (dic && dic.hecho) continue;
++        if (dic) {
++          transcript = dic.texto;
++          avisoLectura += dic.aviso;
++        }
++      }
++
+       // Parche 24: «sigue», «siguiente», «ve a la de economía»… los cumple la llamada.
+       const ordenLectura = await control.atender(transcript, {
+         endpoint: endpoint, session: session, ttsService: ttsService, voiceId: voiceId,
+@@ -390,7 +453,8 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
+           return claudeBridge.query(
+             (tres && tres.activa ? tres.aviso() : (llamado ? AVISO_PASIVA : '')) +
+             (avisoLectura || (fueInterrupcion ? AVISO_INTERRUPCION : '')) + transcript,
+-            { callId: callUuid, devicePrompt: devicePrompt }
++            { callId: callUuid, devicePrompt: devicePrompt,
++              trabajos: tres ? null : trabajos, fondoMs: fondoMs(), frase: transcript }
+           );
+         },
+         endpoint: endpoint,
+@@ -398,7 +462,7 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
+         frase: thinkingPhrase,
+         voiceId: voiceId,
+         musicaUrl: HOLD_MUSIC_URL,
+-        extraer: extractVoiceLine,
++        extraer: tonos.conTono(extractVoiceLine),
+         alContestar: function () { crono.marca('claudeListo'); }
+       });
+ 
+@@ -407,11 +471,12 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
+       control.turnoDeClaude();
+ 
+       // Extract and play voice line with device voice
+-      const voiceLine = extractVoiceLine(claudeResponse);
++      const conAnimo = tonos.conTono(extractVoiceLine)(claudeResponse);
++      const voiceLine = tonos.separar(conAnimo).texto;
+       console.log('[' + new Date().toISOString() + '] VOICE: "' + voiceLine + '"');
+       if (tres && tres.activa) tres.anotar('jarvis', voiceLine);
+ 
+-      const responseUrl = await ttsService.generateSpeech(voiceLine, voiceId);
++      const responseUrl = await ttsService.generateSpeech(conAnimo, voiceId);
+       crono.marca('suena').cerrar('claude', logTurno);
+       interrumpio = await decirInterrumpible(endpoint, session, responseUrl, function (m) {
+         console.log('[' + new Date().toISOString() + '] ' + m);
+@@ -436,6 +501,18 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
+         pendienteConfirmar = pc.pendiente || pendienteConfirmar;
+         interrumpio = pc.interrumpio;
+       }
++      // Parche 59: grabarle o ponerle un audio de WhatsApp, y lo que Claude deja aparte.
++      if (viva && !tres) {
++        await trabajos.encargarSiLoPide(claudeResponse, transcript, devicePrompt);
++        if (!interrumpio) {
++          const nv = await notaVoz.siLoPide(claudeResponse, {
++            session, whisperClient, endpoint, ttsService, voiceId, pitido: READY_BEEP_URL,
++            log: logTurno, sigueActiva: () => viva
++          });
++          interrumpio = nv.interrumpio;
++          avisoLectura += nv.aviso;
++        }
++      }
+       // Parche 53: «📞 A TRES: Erik» → marca y, si descuelga, los mete en conferencia.
+       if (viva && !interrumpio && !tres) {
+         tres = await aTres.empezarSiLoPide(claudeResponse, transcript, {
+@@ -462,6 +539,7 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
+     } catch (e) {}
+   } finally {
+     console.log('[' + new Date().toISOString() + '] CONVERSATION Cleanup...');
++    trabajos.cerrar();     // parche 59: lo que falte, lo cuenta el puente llamándole
+ 
+     // Parche 53: si había llamada a tres, se cuelga al otro y se suelta la línea.
+     if (tres) {
+diff --git a/voice-app/lib/tonos.js b/voice-app/lib/tonos.js
+new file mode 100644
+index 0000000..a52c371
+--- /dev/null
++++ b/voice-app/lib/tonos.js
+@@ -0,0 +1,69 @@
++/**
++ * Parche 59: la voz con estados de ánimo.
++ *
++ * Claude pone, si viene a cuento, una línea `🎭 TONO: susurro` (o urgente, ironico), y la
++ * frase viaja con el tono pegado delante («⟦susurro⟧Buenas noches»): así no hay que tocar a
++ * los que ya llaman a `generateSpeech(texto, voz)`. Quien sintetiza lo separa (tts-service.js):
++ *   - con VOZ_ANIMOS (una voz de Piper entrenada para cada tono), la dice jacobo;
++ *   - mientras no exista, la dice Fish, que entiende el tono escrito entre corchetes;
++ *   - si ninguna de las dos puede, sale con la voz de siempre: un tono nunca deja muda la
++ *     llamada.
++ * Además, una llamada entera puede tener su tono (`ttsConTono`): de madrugada y en casa,
++ * susurra. En el coche no: por eso lo decide quien sabe dónde está (el saludo).
++ */
++'use strict';
++
++const ETIQUETAS = {
++  susurro: '[whispering softly] ',
++  urgente: '[urgent, tense, speaking quickly] ',
++  ironico: '[dry, sarcastic, deadpan] '
++};
++const MARCA = /^⟦([a-z]+)⟧/;
++const LINEA = /🎭\s*TONO:\s*([a-záéíóú]+)/i;
++
++function valido(tono) {
++  const t = String(tono || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
++  return Object.prototype.hasOwnProperty.call(ETIQUETAS, t) ? t : null;
++}
++
++function activos() { return process.env.TONOS !== '0'; }
++
++/** {tono, texto} de una frase que puede traerlo pegado. */
++function separar(frase) {
++  const t = String(frase || '');
++  const m = MARCA.exec(t);
++  return m ? { tono: valido(m[1]), texto: t.slice(m[0].length) } : { tono: null, texto: t };
++}
++
++function marcar(texto, tono) {
++  const v = valido(tono);
++  const s = separar(texto);
++  return v && activos() && s.texto ? '⟦' + v + '⟧' + s.texto : s.texto;
++}
++
++/** El tono que pide la respuesta de Claude, o null. */
++function deRespuesta(respuesta) {
++  const m = LINEA.exec(String(respuesta || ''));
++  return m ? valido(m[1]) : null;
++}
++
++/** Un `extractVoiceLine` que además le pega el tono a la frase. */
++function conTono(extraer) {
++  return function (respuesta) { return marcar(extraer(respuesta), deRespuesta(respuesta)); };
++}
++
++/**
++ * El mismo tts-service, con un tono por defecto para toda la llamada. `tono` es una
++ * función: se puede saber a mitad (el saludo llega un poco después de descolgar).
++ */
++function ttsConTono(tts, tono) {
++  const propio = Object.create(tts);
++  const poner = function (texto) {
++    return separar(texto).tono ? texto : marcar(texto, tono());
++  };
++  propio.generateSpeech = function (texto, voz) { return tts.generateSpeech(poner(texto), voz); };
++  if (tts.anticipar) propio.anticipar = function (texto, voz) { return tts.anticipar(poner(texto), voz); };
++  return propio;
++}
++
++module.exports = { ETIQUETAS, valido, separar, marcar, deRespuesta, conTono, ttsConTono, activos };
+diff --git a/voice-app/lib/trabajos.js b/voice-app/lib/trabajos.js
+new file mode 100644
+index 0000000..288e518
+--- /dev/null
++++ b/voice-app/lib/trabajos.js
+@@ -0,0 +1,114 @@
++/**
++ * Parche 59: Jarvis trabaja mientras hablan. Ver docs/LLAMADAS_PLUS.md.
++ *
++ * Hasta aquí una pregunta larga era música de espera hasta que Claude contestara (y a los
++ * 30 s, «eso ha tardado demasiado»). Ahora hay dos formas de dejarla corriendo:
++ *   - **sola**: si Claude no ha contestado en FONDO_MS (9 s), el puente suelta el turno, la
++ *     conversación sigue en una copia de la sesión y Jarvis lo dice;
++ *   - **a propósito**: Claude pone `⏳ APARTE: <encargo>` y sigue contestando.
++ * Cuando el trabajo acaba, se le dice entre frase y frase, nunca encima de lo que esté
++ * diciendo. Si ya ha colgado, el puente se lo cuenta llamándole.
++ */
++'use strict';
++
++const axios = require('axios');
++
++const URL_PUENTE = process.env.CLAUDE_API_URL || 'http://localhost:3333';
++const MARCA = /⏳\s*APARTE:\s*([^\n]{4,600})/i;
++const FRASE_FONDO = '🗣️ VOICE_RESPONSE: Esto me lleva un rato, señor. Sigo con ello; usted dígame, si necesita otra cosa.';
++const VIDA_MS = 6 * 60000;
++
++function fondoMs() {
++  const n = parseInt(process.env.FONDO_MS || '9000', 10);
++  return Number.isFinite(n) && n >= 0 ? n : 9000;
++}
++
++class Trabajos {
++  /**
++   * @param {string} callUuid
++   * @param {Object} [o]
++   * @param {Function} [o.log]
++   * @param {Object}   [o.http] - axios, o un doble en los tests
++   */
++  constructor(callUuid, o) {
++    const op = o || {};
++    this.callUuid = callUuid;
++    this.log = op.log || function () {};
++    this.http = op.http || axios;
++    this.listos = [];
++    this.enCurso = 0;
++    this.cerrado = false;
++    /** Lo pone el bucle: despierta al oído si está esperando a que hable. */
++    this.alAcabar = null;
++  }
++
++  /** Espera a que acabe `id` en segundo plano. `pedido`: lo que él pidió, para el aviso. */
++  seguir(id, pedido) {
++    this.enCurso++;
++    const limite = Date.now() + VIDA_MS;
++    const mirar = async () => {
++      while (!this.cerrado && Date.now() < limite) {
++        const r = await this.http.get(URL_PUENTE + '/trabajo/' + encodeURIComponent(id),
++          { params: { espera: 20000 }, timeout: 25000 });
++        if (r.data && r.data.listo) return r.data;
++      }
++      return null;
++    };
++    return mirar().catch((e) => { this.log('TRABAJO: se perdió (' + e.message + ')'); return null; })
++      .then((d) => {
++        this.enCurso--;
++        if (this.cerrado) return;
++        this.listos.push({ id: id, pedido: String(pedido || '').slice(0, 200),
++                           respuesta: d && d.bien ? String(d.response || '') : '' });
++        this.log('TRABAJO: ' + (d && d.bien ? 'acabado' : 'sin resultado'));
++        if (this.alAcabar) { try { this.alAcabar(); } catch (e) { /* avisar no tumba nada */ } }
++      });
++  }
++
++  /** Si Claude ha dejado un encargo aparte, lo lanza. */
++  async encargarSiLoPide(respuesta, frase, devicePrompt) {
++    const m = MARCA.exec(String(respuesta || ''));
++    if (!m) return false;
++    try {
++      const r = await this.http.post(URL_PUENTE + '/trabajo',
++        { callId: this.callUuid, encargo: m[1].trim(), frase: String(frase || ''), devicePrompt: devicePrompt },
++        { timeout: 5000 });
++      if (!r.data || !r.data.trabajo) throw new Error((r.data && r.data.error) || 'sin id');
++      this.log('TRABAJO: aparte, ' + r.data.trabajo);
++      this.seguir(r.data.trabajo, m[1]);
++      return true;
++    } catch (e) {
++      this.log('TRABAJO: no se pudo dejar aparte (' + e.message + ')');
++      this.listos.push({ id: '', pedido: m[1].slice(0, 200), respuesta: '' });
++      return false;
++    }
++  }
++
++  hayListo() { return this.listos.length > 0; }
++
++  siguiente() {
++    const t = this.listos.shift() || null;
++    if (t && t.id) {
++      // Contado: si cuelga ahora, el puente no le llama para repetírselo.
++      this.http.post(URL_PUENTE + '/trabajo/' + encodeURIComponent(t.id) + '/contado', {}, { timeout: 5000 })
++        .catch(function () {});
++    }
++    return t;
++  }
++
++  /** Al colgar: lo que falte lo cuenta el puente. */
++  cerrar() { this.cerrado = true; this.alAcabar = null; }
++}
++
++/** Lo que Claude tiene que saber del trabajo que se acaba de contar. */
++function avisoDe(t, dicho) {
++  return '[Ha acabado lo que tenías aparte («' + t.pedido.replace(/[[\]«»]/g, ' ').trim() + '») y ya se lo has dicho: «' +
++    dicho.replace(/[[\]]/g, ' ') + '». No lo repitas.] ';
++}
++
++function frasePara(t, extraer) {
++  const linea = t.respuesta ? extraer(t.respuesta) : '';
++  return linea ? 'Por cierto, señor, ya lo tengo. ' + linea : 'Señor, lo que tenía a medias no ha salido. Pídamelo otra vez si quiere.';
++}
++
++module.exports = { Trabajos, avisoDe, frasePara, fondoMs, FRASE_FONDO, MARCA };
+diff --git a/voice-app/lib/tts-service.js b/voice-app/lib/tts-service.js
+index 9aa64a3..e5491fd 100644
+--- a/voice-app/lib/tts-service.js
++++ b/voice-app/lib/tts-service.js
+@@ -32,6 +32,8 @@ const path = require('path');
+ const crypto = require('crypto');
+ const { EventEmitter } = require('events');
+ const logger = require('./logger');
++// Parche 59: la frase puede traer su tono pegado («⟦susurro⟧…»).
++const tonos = require('./tonos');
+ 
+ const ELEVENLABS_API_KEY = process.env.ELEVENLABS_API_KEY;
+ const ELEVENLABS_API_URL = 'https://api.elevenlabs.io/v1';
+@@ -62,6 +64,9 @@ const FISH_AUDIO_LATENCIA = process.env.FISH_AUDIO_LATENCIA || 'balanced';
+ const VOZ_URL       = (process.env.VOZ_URL || '').replace(/\/+$/, '');
+ const VOZ_TOKEN     = process.env.VOZ_TOKEN || '';
+ const VOZ_VOZ       = process.env.VOZ_VOZ || '';
++// Parche 59: las voces de Piper entrenadas para cada tono, con {tono} en el nombre
++// (piper:es_ES-jarvis-{tono}-medium). Vacía = los dice Fish.
++const VOZ_ANIMOS    = process.env.VOZ_ANIMOS || '';
+ const VOZ_VELOCIDAD = parseFloat(process.env.VOZ_VELOCIDAD || '1') || 1;
+ // Más corto que el de las de fuera: Piper tarda ~0,1-0,3 s por frase, así que pasar de
+ // esto es que jacobo o su red no están, y hay otra voz esperando.
+@@ -171,9 +176,10 @@ async function sintetizarElevenLabs(text, voiceId) {
+   return Buffer.from(response.data);
+ }
+ 
+-async function sintetizarJacobo(text) {
++async function sintetizarJacobo(text, voiceId, tono) {
+   const datos = { texto: text, velocidad: VOZ_VELOCIDAD };
+-  if (VOZ_VOZ) datos.voz = VOZ_VOZ;
++  if (tono && VOZ_ANIMOS) datos.voz = VOZ_ANIMOS.replace('{tono}', tono);
++  else if (VOZ_VOZ) datos.voz = VOZ_VOZ;
+   const response = await axios({
+     method: 'POST',
+     url: `${VOZ_URL}/decir`,
+@@ -229,8 +235,8 @@ function peticionAzure(text, voz) {
+ }
+ 
+ // Aquí no hay marcado: el texto va como campo de un JSON.
+-function peticionFish(text) {
+-  const datos = { text: text, format: 'mp3', latency: FISH_AUDIO_LATENCIA };
++function peticionFish(text, tono) {
++  const datos = { text: (tonos.ETIQUETAS[tono] || '') + text, format: 'mp3', latency: FISH_AUDIO_LATENCIA };
+   if (FISH_AUDIO_VOICE) datos.reference_id = FISH_AUDIO_VOICE;
+   return {
+     method: 'POST',
+@@ -244,8 +250,8 @@ function peticionFish(text) {
+ // Una voz con `peticion` y sin `sintetizar` se sintetiza entera igual, si no va en directo
+ for (const v of Object.keys(VOCES)) {
+   if (!VOCES[v].sintetizar && VOCES[v].peticion) {
+-    VOCES[v].sintetizar = async function (text, voiceId) {
+-      const cfg = VOCES[v].peticion(text, v === 'azure' ? vozPedida(voiceId) : null);
++    VOCES[v].sintetizar = async function (text, voiceId, tono) {
++      const cfg = VOCES[v].peticion(text, v === 'azure' ? vozPedida(voiceId) : tono);
+       cfg.responseType = 'arraybuffer';
+       cfg.timeout = TTS_TIMEOUT_MS;
+       const response = await axios(cfg);
+@@ -262,9 +268,9 @@ const directos = new Map();
+  * Pide el audio en streaming y vuelve en cuanto llega el primer trozo. Lanza si no llega
+  * a tiempo o si la voz contesta con error, para que generateSpeech pruebe la siguiente.
+  */
+-function abrirEnDirecto(voz, text, voiceId) {
++function abrirEnDirecto(voz, text, voiceId, tono) {
+   return new Promise(function (resolve, reject) {
+-    const cfg = VOCES[voz].peticion(text, voz === 'azure' ? vozPedida(voiceId) : null);
++    const cfg = VOCES[voz].peticion(text, voz === 'azure' ? vozPedida(voiceId) : tono);
+     cfg.responseType = 'stream';
+     cfg.timeout = TTS_PRIMER_BYTE_MS;
+     let resuelto = false;
+@@ -431,9 +437,15 @@ async function generateSpeech(text, voiceId = DEFAULT_VOICE_ID) {
+   return generar(text, voiceId);
+ }
+ 
+-async function generar(text, voiceId = DEFAULT_VOICE_ID) {
++async function generar(frase, voiceId = DEFAULT_VOICE_ID) {
+   const startTime = Date.now();
++  const { tono, texto: text } = tonos.separar(frase);
+   let orden = ordenDeVoces().filter(function (v) { return VOCES[v].configurada(); });
++  // Parche 59: con tono va delante quien sabe ponerlo. Si falla, las de siempre sin él.
++  const conAnimo = tono && !vozPedida(voiceId) ? (VOZ_ANIMOS ? 'jacobo' : 'fish') : null;
++  if (conAnimo && VOCES[conAnimo].configurada()) {
++    orden = [conAnimo].concat(orden.filter(function (v) { return v !== conAnimo; }));
++  }
+   // Parche 45: con una voz pedida, Azure va delante. Si falla, las de siempre detrás:
+   // cambiar de voz a media llamada es mejor que quedarse mudo.
+   if (vozPedida(voiceId) && VOCES.azure.configurada()) {
+@@ -455,14 +467,14 @@ async function generar(text, voiceId = DEFAULT_VOICE_ID) {
+     try {
+       logger.info('Generating speech', { proveedor: voz, textLength: text.length, voiceId });
+       if (enDirecto(voz)) {
+-        const id = await abrirEnDirecto(voz, text, voiceId);
++        const id = await abrirEnDirecto(voz, text, voiceId, tono);
+         delete apartadaHasta[voz];
+         logger.info('Speech generation successful', {
+           proveedor: voz, enDirecto: true, id, latency: Date.now() - startTime, textLength: text.length
+         });
+         return `shout://127.0.0.1:${process.env.HTTP_PORT || 3000}/tts-stream/${id}.mp3`;
+       }
+-      const audio = await VOCES[voz].sintetizar(text, voiceId);
++      const audio = await VOCES[voz].sintetizar(text, voiceId, tono);
+       if (!audio || !audio.length) throw new Error('respuesta sin audio');
+ 
+       const filename = generateFilename(text, VOCES[voz].ext);
+diff --git a/voice-app/package.json b/voice-app/package.json
+index 848887a..23e4999 100644
+--- a/voice-app/package.json
++++ b/voice-app/package.json
+@@ -17,6 +17,7 @@
+     "drachtio-srf": "^4.5.0",
+     "express": "^4.18.2",
+     "openai": "^4.20.0",
++    "opusscript": "^0.1.1",
+     "uuid": "^9.0.0",
+     "wavefile": "^11.0.0",
+     "ws": "^8.14.0"
+diff --git a/voice-app/test/parche59.test.js b/voice-app/test/parche59.test.js
+new file mode 100644
+index 0000000..2eae0f3
+--- /dev/null
++++ b/voice-app/test/parche59.test.js
+@@ -0,0 +1,520 @@
++/**
++ * Parche 59 (2026-12-21): la llamada, a más. Dictado con un solo sí, audios de WhatsApp de
++ * verdad, el saludo que adivina, los trabajos aparte, los tonos y el corpus.
++ *
++ * Lo de los bucles va de punta a punta con la sesión de audio de verdad (audio-fork.js) y PCM
++ * sintético, en los DOS bucles (el entrante y el saliente): son dos copias, y lo que se
++ * engancha en uno se olvida en el otro. `node --test test/parche59.test.js`, sin red.
++ */
++'use strict';
++
++const test = require('node:test');
++const assert = require('node:assert');
++const fs = require('node:fs');
++const os = require('node:os');
++const path = require('node:path');
++const { EventEmitter } = require('node:events');
++const Module = require('node:module');
++
++const requireDeVerdad = Module.prototype.require;
++Module.prototype.require = function (id) {
++  if (id === 'ws') return { Server: function () {} };
++  return requireDeVerdad.apply(this, arguments);
++};
++for (const nivel of ['log', 'warn', 'error']) console[nivel] = function () {};
++process.env.CONFIRMAR_TOKEN = 'confirmar';
++process.env.LECTURA_TOKEN = 'lectura';
++process.env.PROSODIA = '0';
++process.env.ESPERA_FRASE_MS = '60000';
++process.env.DICTADO_SILENCIO_MS = '400';
++process.env.CORPUS_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'corpus-'));
++
++const opus = require('../lib/ogg-opus');
++const tonos = require('../lib/tonos');
++const dictado = require('../lib/dictado');
++const notaVoz = require('../lib/nota-voz');
++const saludo = require('../lib/saludo');
++const corpus = require('../lib/corpus');
++const entrenoOido = require('../lib/entreno-oido');
++const { Trabajos, FRASE_FONDO } = require('../lib/trabajos');
++const { AudioForkSession } = require('../lib/audio-fork');
++const { resolverConfirmacion } = require('../lib/confirmacion');
++const { handleInvite } = require('../lib/sip-handler');
++const { runConversationLoop } = require('../lib/conversation-loop');
++
++const espera = (ms) => new Promise((r) => setTimeout(r, ms || 0));
++const ID = '0b6f7a52-2f5c-4b7e-9a51-6c2d1e0f9a11';
++
++function pcm(ms, amplitud) {
++  const n = ms * 16;
++  const b = Buffer.alloc(n * 2);
++  for (let i = 0; i < n; i++) b.writeInt16LE(Math.round(amplitud * Math.sin(2 * Math.PI * 220 * i / 16000)), i * 2);
++  return b;
++}
++
++/** Una sesión de audio real con un micro de mentira: `hablar` mete voz y su silencio. */
++function microfono() {
++  const ws = new EventEmitter();
++  const s = new AudioForkSession({ ws, callUuid: 'll-1' });
++  const meter = (b) => { for (let i = 0; i < b.length; i += 640) ws.emit('message', b.subarray(i, i + 640)); };
++  meter(pcm(400, 20));
++  return { s, ws, hablar: (ms, silencio) => { meter(pcm(ms || 700, 9000)); meter(pcm(silencio === undefined ? 1300 : silencio, 20)); } };
++}
++
++// ── Opus ─────────────────────────────────────────────────────────────────────
++
++test('59, opus: ida y vuelta, con su duración y su onda', function () {
++  const voz = pcm(1530, 8000);
++  const ogg = opus.codificar(voz);
++  assert.strictEqual(ogg.toString('latin1', 0, 4), 'OggS');
++  assert.ok(ogg.length < voz.length / 5);
++  const vuelta = opus.descodificar(ogg);
++  assert.ok(Math.abs(vuelta.length - voz.length) < 1600, 'dura lo mismo (±50 ms)');
++  let e = 0;
++  for (let i = 8000; i < 24000; i += 2) e += Math.abs(vuelta.readInt16LE(i));
++  assert.ok(e / 8000 > 3000, 'y suena');
++  const o = opus.onda(voz);
++  assert.strictEqual(o.length, 64);
++  assert.ok(Math.max(...o) === 100);
++});
++
++test('59, opus: el CRC de cada página cuadra y un paquete largo cabe', function () {
++  const ogg = opus.codificar(pcm(2500, 8000));
++  let i = 0;
++  let paginas = 0;
++  while (i < ogg.length) {
++    const n = ogg[i + 26];
++    let largo = 27 + n;
++    for (let k = 0; k < n; k++) largo += ogg[i + 27 + k];
++    const p = Buffer.from(ogg.subarray(i, i + largo));
++    const crc = p.readUInt32LE(22);
++    p.writeUInt32LE(0, 22);
++    assert.strictEqual(opus.crc(p), crc);
++    i += largo; paginas++;
++  }
++  assert.strictEqual(paginas, 5);
++  assert.throws(() => opus.descodificar(Buffer.from('no soy un ogg, de verdad que no lo soy')));
++  assert.throws(() => opus.codificar(Buffer.alloc(10)));
++});
++
++// ── Tonos ────────────────────────────────────────────────────────────────────
++
++test('59, tonos: se pegan, se separan y uno inventado no existe', function () {
++  const r = '🗣️ VOICE_RESPONSE: Buenas noches.\n🎭 TONO: Irónico';
++  assert.strictEqual(tonos.conTono(() => 'Buenas noches.')(r), '⟦ironico⟧Buenas noches.');
++  assert.deepStrictEqual(tonos.separar('⟦susurro⟧Hola'), { tono: 'susurro', texto: 'Hola' });
++  assert.deepStrictEqual(tonos.separar('Hola'), { tono: null, texto: 'Hola' });
++  assert.strictEqual(tonos.marcar('Hola', 'furioso'), 'Hola');
++  assert.strictEqual(tonos.marcar('', 'susurro'), '');
++});
++
++test('59, tonos: una llamada en voz baja, salvo lo que ya trae el suyo', async function () {
++  const dicho = [];
++  let tono = null;
++  const t = tonos.ttsConTono({ generateSpeech: async (x) => { dicho.push(x); return x; }, otra: 1 }, () => tono);
++  await t.generateSpeech('uno');
++  tono = 'susurro';
++  await t.generateSpeech('dos');
++  await t.generateSpeech('⟦urgente⟧tres');
++  assert.deepStrictEqual(dicho, ['uno', '⟦susurro⟧dos', '⟦urgente⟧tres']);
++  assert.strictEqual(t.otra, 1);
++});
++
++// ── Dictado: qué lo empieza y qué lo acaba ───────────────────────────────────
++
++test('59, dictado: lo que lo empieza', function () {
++  for (const f of ['Toma nota.', 'Tome nota, por favor.', 'Jarvis, toma nota de todo', 'Oye, ve apuntando',
++    'Te voy a dictar unas cosas', 'Apunta varias cosas', 'modo dictado']) {
++    assert.deepStrictEqual(dictado.pideDictado(f), { resto: '' }, f);
++  }
++  assert.deepStrictEqual(dictado.pideDictado('Toma nota: mañana dentista a las diez.'),
++    { resto: 'mañana dentista a las diez.' });
++  for (const f of ['Toma nota de que mañana tengo dentista', 'Apunta que mañana voy al médico', 'Apunta eso',
++    'Mándale una nota a Ane', '¿Qué notas tengo?', '']) {
++    assert.strictEqual(dictado.pideDictado(f), null, f);
++  }
++});
++
++test('59, dictado: lo que lo acaba', function () {
++  assert.deepStrictEqual(dictado.leerTrozo('Y ponme una alarma a las siete, y ya está.'),
++    { texto: 'Y ponme una alarma a las siete', fin: true, cancela: false });
++  assert.deepStrictEqual(dictado.leerTrozo('Eso es todo, Jarvis.'), { texto: '', fin: true, cancela: false });
++  assert.strictEqual(dictado.leerTrozo('Lo de Ane ya está hecho, así que quítalo').fin, false);
++  assert.strictEqual(dictado.leerTrozo('Cancela.').cancela, true);
++  assert.strictEqual(dictado.leerTrozo('Cancela el pádel del jueves').fin, false);
++});
++
++// ── Trabajos ─────────────────────────────────────────────────────────────────
++
++test('59, trabajos: espera, avisa y al contarlo lo dice', async function () {
++  const pedidas = [];
++  let vueltas = 0;
++  const http = {
++    get: async (u) => { pedidas.push(u); return { data: ++vueltas < 3 ? { listo: false } : { listo: true, bien: true, response: '🗣️ VOICE_RESPONSE: Tres.' } }; },
++    post: async (u) => { pedidas.push(u); return { data: {} }; }
++  };
++  const t = new Trabajos('ll-1', { http });
++  let avisado = 0;
++  t.alAcabar = () => { avisado++; };
++  await t.seguir('t-1', 'busca tazas');
++  assert.strictEqual(avisado, 1);
++  assert.strictEqual(t.siguiente().respuesta, '🗣️ VOICE_RESPONSE: Tres.');
++  assert.match(pedidas[pedidas.length - 1], /\/trabajo\/t-1\/contado$/);
++  assert.strictEqual(t.siguiente(), null);
++});
++
++test('59, trabajos: colgado, no se cuenta aquí', async function () {
++  let soltar;
++  const http = { get: () => new Promise((r) => { soltar = () => r({ data: { listo: true, bien: true, response: 'x' } }); }) };
++  const t = new Trabajos('ll-1', { http });
++  t.alAcabar = () => { throw new Error('no debía'); };
++  const p = t.seguir('t-1', 'x');
++  await espera(5);
++  t.cerrar();
++  soltar();
++  await p;
++  assert.strictEqual(t.hayListo(), false);
++});
++
++// ── Saludo ───────────────────────────────────────────────────────────────────
++
++test('59, saludo: a tiempo sustituye al de siempre; tarde va detrás; nada, el de siempre', async function () {
++  const con = async (pedido) => {
++    const dicho = [];
++    const r = await saludo.saludar({ pedido, deSiempre: 'A su servicio, señor.', esperaMs: 20,
++      decir: async (t) => { dicho.push(t); await espera(60); } });
++    return { dicho, r };
++  };
++  const s = { ok: true, motivo: 'parking', frase: 'Señor, quedan 12 plazas.' };
++  assert.deepStrictEqual((await con(Promise.resolve(s))).dicho, ['Señor, quedan 12 plazas.']);
++  assert.deepStrictEqual((await con(espera(40).then(() => s))).dicho, ['A su servicio, señor.', 'Señor, quedan 12 plazas.']);
++  for (const nada of [null, { ok: true, motivo: '', frase: '' }]) {
++    const { dicho, r } = await con(Promise.resolve(nada));
++    assert.deepStrictEqual(dicho, ['A su servicio, señor.']);
++    assert.deepStrictEqual(r, { pendiente: null, aviso: '' });
++  }
++  assert.deepStrictEqual((await con(new Promise(() => {}))).dicho, ['A su servicio, señor.']);
++});
++
++test('59, saludo: si pide otra cosa, ni segunda escucha ni insistencia', async function () {
++  let reoidas = 0;
++  const c = { reoir: async () => { reoidas++; return 'sí'; }, ttsService: {}, endpoint: {}, session: {} };
++  const pendiente = { id: ID, frase: 'Abrir', pregunta: '¿Abro la puerta del garaje?', gracia: true, deSaludo: true };
++  const r = await resolverConfirmacion(pendiente, 'qué tengo mañana por la mañana', c);
++  assert.deepStrictEqual(r, { resuelta: false, interrumpio: false, pendiente: null, aviso: '' });
++  assert.strictEqual(reoidas, 0);
++});
++
++// ── La sesión de audio ───────────────────────────────────────────────────────
++
++test('59, oído: se le interrumpe la espera solo si nadie habla', async function () {
++  const { s, ws } = microfono();
++  s.setCaptureEnabled(true);
++  const p = s.waitForUtterance({ timeoutMs: 1000 });
++  s.interrumpirEspera();
++  await assert.rejects(p, /interrumpida/);
++  const q = s.waitForUtterance({ timeoutMs: 60 });
++  for (let i = 0; i < 20; i++) ws.emit('message', pcm(20, 9000));
++  assert.strictEqual(s.interrumpirEspera(), false);
++  await assert.rejects(q, /Timed out/);
++});
++
++test('59, oído: una nota de voz aguanta las pausas y lo deja todo como estaba', async function () {
++  const { s, hablar } = microfono();
++  const antes = [s.endSilenceMs, s.maxUtteranceMs, s._anticipoMs];
++  const soltar = s.modoLargo({ silencioMs: 2500, maxMs: 180000 });
++  s.setCaptureEnabled(true);
++  const p = s.waitForUtterance({ timeoutMs: 1000 });
++  // Como se habla: tramos con sus pausas, y más de los 25 s de un turno normal.
++  for (let i = 0; i < 14; i++) hablar(1500, 700 + (i % 3) * 700);
++  hablar(700, 2600);
++  const u = await p;
++  assert.ok(u.durationMs > 36000, 'duró ' + u.durationMs);
++  soltar();
++  assert.deepStrictEqual([s.endSilenceMs, s.maxUtteranceMs, s._anticipoMs], antes);
++});
++
++// ── Las notas de voz ─────────────────────────────────────────────────────────
++
++test('59, nota: qué contesta a «¿lo mando?»', function () {
++  const casos = { 'Sí, mándalo': 'si', 'vale': 'si', 'No, déjalo': 'no', 'No, repítelo': 'repite',
++    'Otra vez, me he liado': 'repite', 'Ponlo a ver': 'oir', '¿Puedo escucharlo?': 'oir', 'Mañana es martes': null };
++  for (const f of Object.keys(casos)) assert.strictEqual(notaVoz.decision(f), casos[f], f);
++});
++
++function paraNota(respuestas) {
++  const m = microfono();
++  const dicho = [];
++  const pedidas = [];
++  const c = {
++    session: m.s, voiceId: 'v', pitido: 'pitido', whisperClient: { transcribe: async () => respuestas.shift() || '' },
++    ttsService: { generateSpeech: async (t) => 'tts:' + t },
++    endpoint: { uuid: 'u', api: async () => {}, play: async (u) => {
++      dicho.push(u);
++      // Tras el pitido y tras cada pregunta, habla.
++      if (u === 'pitido') setTimeout(() => m.hablar(2000, 2600), 5);
++      if (/¿Lo mando/.test(u)) setTimeout(() => m.hablar(500), 5);
++    } },
++    fetch: async (url, op) => {
++      pedidas.push({ url, op: op || {} });
++      const cuerpo = op && op.method === 'POST' ? { ok: true, frase: 'Enviado.' } : { ok: true, a: 'a Aimar', max_seg: 180 };
++      return { ok: true, json: async () => cuerpo };
++    }
++  };
++  return { c, dicho, pedidas };
++}
++
++test('59, nota: graba, pregunta, y con el sí manda SU audio', async function () {
++  const { c, dicho, pedidas } = paraNota(['Sí.']);
++  const r = await notaVoz.siLoPide('🗣️ VOICE_RESPONSE: Cuando quiera, señor.\n🎙️ GRABAR: ' + ID, c);
++  assert.deepStrictEqual(dicho, ['tts:Audio a Aimar, tras la señal.', 'pitido', 'tts:¿Lo mando?', 'tts:Enviado.']);
++  const envio = pedidas[1];
++  assert.match(envio.url, new RegExp('/telefono/nota-voz\\?id=' + ID + '&segundos=[23]$'));
++  assert.strictEqual(envio.op.headers.Authorization, 'Bearer confirmar');
++  const sonido = opus.descodificar(envio.op.body);
++  assert.ok(sonido.length > 60000 && sonido.length < 90000, 'sin los 2,5 s de silencio del final');
++  assert.match(r.aviso, /se ha mandado/);
++});
++
++test('59, nota: repetir, oírla y decir que no', async function () {
++  const { c, dicho, pedidas } = paraNota(['otra vez', 'ponlo', 'no']);
++  const r = await notaVoz.siLoPide('🎙️ GRABAR: ' + ID, c);
++  assert.strictEqual(dicho.filter((d) => d === 'pitido').length, 2);
++  assert.strictEqual(dicho.filter((d) => /\/nota-voz\/[0-9a-f]+\.wav$/.test(d)).length, 1);
++  assert.strictEqual(pedidas.length, 1, 'no se manda nada');
++  assert.match(r.aviso, /no se mande/);
++});
++
++test('59, nota: sin un sí claro no sale', async function () {
++  const { c, pedidas } = paraNota(['mañana es martes', 'el tiempo', 'qué frío', 'pues eso', 'no sé yo']);
++  const r = await notaVoz.siLoPide('🎙️ GRABAR: ' + ID, c);
++  assert.strictEqual(pedidas.length, 1);
++  assert.match(r.aviso, /NO se ha mandado/);
++});
++
++test('59, nota: poner un audio recibido', async function () {
++  const { c, dicho } = paraNota([]);
++  c.fetch = async (url, op) => {
++    assert.match(url, /\/telefono\/nota-voz\/oir\?id=/);
++    assert.strictEqual(op.headers.Authorization, 'Bearer confirmar');
++    const b = opus.codificar(pcm(800, 8000));
++    return { ok: true, arrayBuffer: async () => b.buffer.slice(b.byteOffset, b.byteOffset + b.length) };
++  };
++  await notaVoz.siLoPide('🔊 AUDIO: ' + ID, c);
++  const url = dicho[0];
++  let cuerpo = null;
++  const res = { setHeader() {}, status() { return this; }, end(b) { cuerpo = b; } };
++  notaVoz.servir({ params: { id: url.split('/').pop() } }, res);
++  assert.strictEqual(cuerpo.toString('latin1', 0, 4), 'RIFF');
++  cuerpo = null;
++  notaVoz.servir({ params: { id: 'noexiste.wav' } }, res);
++  assert.ok(!cuerpo);
++});
++
++// ── De punta a punta, en los dos bucles ──────────────────────────────────────
++
++/**
++ * Una llamada entera. `guion`: lo que dice Mikel, por turnos: una frase, o una lista de
++ * trozos (un dictado). `claude(prompt, opciones)`: lo que contesta.
++ */
++async function llamada(bucle, guion, claude, o) {
++  const op = o || {};
++  const m = microfono();
++  const dicho = [];
++  const consultas = [];
++  const cola = [];
++  const dialog = new EventEmitter();
++  dialog.destroy = () => {};
++  const ep = new EventEmitter();
++  Object.assign(ep, {
++    uuid: 'll-1', api: async () => {}, forkAudioStart: async () => {}, forkAudioStop: async () => {}, destroy: async () => {},
++    play: async (u) => {
++      dicho.push(u.replace(/^tts:/, ''));
++      if (op.alSonar) op.alSonar(u, m);
++      if (/ready-beep/.test(u) || /Tomo nota/.test(u)) {
++        const turno = guion.shift();
++        if (turno === undefined) return;
++        const trozos = [].concat(turno);
++        setTimeout(async () => {
++          for (const t of trozos) { cola.push(t); m.hablar(); await espera(5); }
++        }, 5);
++      }
++    }
++  });
++  const opciones = {
++    ttsService: { generateSpeech: async (t) => 'tts:' + t },
++    whisperClient: { transcribe: async () => cola.shift() || '' },
++    claudeBridge: { query: async (p, q) => { if (q.isSystemPrime) return ''; consultas.push(p); return claude(p, q, m); }, endSession: async () => {} },
++    audioForkServer: { expectSession: async () => m.s, cancelExpectation() {} }, wsPort: 1
++  };
++  const red = global.fetch;
++  global.fetch = async (url, x) => (op.fetch || (async () => ({ ok: false, json: async () => ({}) })))(String(url), x);
++  try {
++    const tope = new Promise((_, mal) => setTimeout(() => mal(new Error('la llamada no acaba: ' + dicho.slice(-4).join(' | '))), 8000).unref());
++    const hecha = bucle === 'entrante'
++      ? handleInvite({ get: () => '<sip:11411@x>', body: '' }, { send() {} }, Object.assign({
++        mediaServer: { connectCaller: async () => ({ endpoint: ep, dialog }) },
++        deviceRegistry: { get: () => ({ name: 'Jarvis', voiceId: 'v' }), getDefault: () => null } }, opciones))
++      : runConversationLoop(ep, dialog, 'll-1', Object.assign({ skipGreeting: true, confirmar: op.confirmar }, opciones));
++    await Promise.race([hecha, tope]);
++  } finally {
++    global.fetch = red;
++  }
++  return { dicho: dicho.filter((d) => !/beep|hold-music/.test(d)), consultas, sesion: m.s };
++}
++
++for (const bucle of ['entrante', 'saliente']) {
++  test('59, ' + bucle + ': un dictado llega junto, y no se contesta a cada trozo', async function () {
++    const r = await llamada(bucle, ['Toma nota.', ['Mañana dentista a las diez.', 'No, a las once.', 'Y una alarma a las siete, ya está.'], 'adiós'],
++      () => '🗣️ VOICE_RESPONSE: De acuerdo.');
++    assert.strictEqual(r.consultas.length, 1);
++    assert.match(r.consultas[0], /encargos_lote/);
++    assert.match(r.consultas[0], /\] Mañana dentista a las diez\. No, a las once\. Y una alarma a las siete$/);
++    assert.deepStrictEqual(r.dicho.slice(-3), ['Tomo nota, señor. Diga «ya está» cuando acabe.', 'De acuerdo.', 'Hasta luego. Llámame cuando quieras.']);
++  });
++
++  test('59, ' + bucle + ': cancelado no llega a Claude, y el silencio también lo acaba', async function () {
++    const r = await llamada(bucle, ['toma nota', ['compra pan', 'olvídalo'], 'toma nota', ['compra leche'], 'adiós'],
++      () => '🗣️ VOICE_RESPONSE: De acuerdo.');
++    assert.ok(r.dicho.includes('Olvidado, señor.'));
++    assert.strictEqual(r.consultas.length, 1);
++    assert.match(r.consultas[0], /compra leche$/);
++  });
++
++  test('59, ' + bucle + ': lo que tarda sigue aparte y se cuenta entre frases', async function () {
++    let vuelta = 0;
++    let trabajos = null;
++    const r = await llamada(bucle, ['busca tazas graciosas', '¿qué hora es?', undefined, 'adiós'].filter((x) => x !== undefined),
++      (p, q) => {
++        vuelta++;
++        if (vuelta === 1) {
++          assert.strictEqual(q.frase, 'busca tazas graciosas');
++          assert.ok(q.fondoMs > 0);
++          trabajos = q.trabajos;
++          return FRASE_FONDO;
++        }
++        if (vuelta === 2) {
++          trabajos.listos.push({ id: '', pedido: 'tazas', respuesta: '🗣️ VOICE_RESPONSE: Hay tres.' });
++          return '🗣️ VOICE_RESPONSE: Las cinco.';
++        }
++        return '🗣️ VOICE_RESPONSE: x';
++      });
++    assert.deepStrictEqual(r.dicho.slice(-4), ['Esto me lleva un rato, señor. Sigo con ello; usted dígame, si necesita otra cosa.',
++      'Las cinco.', 'Por cierto, señor, ya lo tengo. Hay tres.', 'Hasta luego. Llámame cuando quieras.']);
++  });
++
++  test('59, ' + bucle + ': si acaba mientras espera a que hable, se lo dice sin esperar', async function () {
++    let puesto = false;
++    const r = await llamada(bucle, ['busca tazas', undefined, 'gracias, adiós'], (p, q, m) => {
++      setTimeout(() => {
++        puesto = true;
++        q.trabajos.listos.push({ id: '', pedido: 'tazas', respuesta: '🗣️ VOICE_RESPONSE: Hay tres.' });
++        q.trabajos.alAcabar();
++      }, 60);
++      return FRASE_FONDO;
++    });
++    assert.ok(puesto);
++    assert.ok(r.dicho.includes('Por cierto, señor, ya lo tengo. Hay tres.'));
++    assert.ok(!r.dicho.some((d) => /Sigues ahí/.test(d)), 'no lo toma por silencio');
++  });
++
++  test('59, ' + bucle + ': el tono llega a la voz y no se oye la marca', async function () {
++    const r = await llamada(bucle, ['cuéntame algo', 'adiós'], () => '🗣️ VOICE_RESPONSE: Brillante idea, señor.\n🎭 TONO: ironico');
++    assert.ok(r.dicho.includes('⟦ironico⟧Brillante idea, señor.'));
++  });
++
++  test('59, ' + bucle + ': lo que dice queda en el corpus', async function () {
++    await llamada(bucle, ['frase para ' + bucle, 'adiós'], () => '🗣️ VOICE_RESPONSE: Sí.');
++    await espera(80);
++    const textos = fs.readdirSync(process.env.CORPUS_DIR).filter((f) => /\.json$/.test(f))
++      .map((f) => JSON.parse(fs.readFileSync(path.join(process.env.CORPUS_DIR, f))).texto);
++    assert.ok(textos.includes('frase para ' + bucle));
++  });
++}
++
++test('59, entrante: el saludo pregunta por el garaje y vale su sí, sin Claude', async function () {
++  const pedidas = [];
++  const r = await llamada('entrante', ['Sí', 'adiós'], () => { throw new Error('no debía llegar a Claude'); }, {
++    fetch: async (url, x) => {
++      pedidas.push(url.replace(/^https?:\/\/[^/]+/, '') + (x && x.body ? ' ' + x.body : ''));
++      const cuerpo = /saludo/.test(url)
++        ? { ok: true, motivo: 'garaje', frase: 'Bienvenido, señor.', tono: 'susurro', confirmar: { id: ID, frase: 'Abrir la puerta.', pregunta: '¿Abro la puerta del garaje?' } }
++        : { ok: true, frase: 'Hecho. Abriendo la puerta del garaje.' };
++      return { ok: true, json: async () => cuerpo };
++    }
++  });
++  assert.deepStrictEqual(r.dicho, ['⟦susurro⟧Bienvenido, señor. ¿Abro la puerta del garaje?',
++    '⟦susurro⟧Hecho. Abriendo la puerta del garaje.', '⟦susurro⟧Hasta luego. Llámame cuando quieras.']);
++  assert.deepStrictEqual(pedidas.filter((p) => /confirmar/.test(p)), ['/telefono/confirmar/' + ID + ' {"respuesta":"si"}']);
++});
++
++test('59, saliente: la pregunta que trae la llamada espera su sí', async function () {
++  const r = await llamada('saliente', ['vale', 'adiós'], () => { throw new Error('no'); }, {
++    confirmar: { id: ID, frase: 'Abrir la puerta.', pregunta: '¿Abro la puerta del garaje?' },
++    fetch: async () => ({ ok: true, json: async () => ({ ok: true, frase: 'Hecho.' }) })
++  });
++  assert.strictEqual(r.dicho[0], 'Hecho.');
++});
++
++test('59, corpus: sin carpeta no guarda ni se queja', async function () {
++  const antes = process.env.CORPUS_DIR;
++  process.env.CORPUS_DIR = path.join(antes, 'no-existe');
++  assert.strictEqual(await corpus.guardar(pcm(500, 5000), 'x'), null);
++  process.env.CORPUS_DIR = antes;
++  const ruta = await corpus.guardar(pcm(500, 5000), 'Hola', { tipo: 'respuesta', llamada: 'll-9' });
++  assert.strictEqual(JSON.parse(fs.readFileSync(ruta.replace(/wav$/, 'json'))).tipo, 'respuesta');
++  assert.strictEqual(fs.readFileSync(ruta).toString('latin1', 0, 4), 'RIFF');
++});
++
++test('59, entreno: qué lo pide, y qué cuenta como repetida', function () {
++  for (const f of ['Entrena el oído.', 'Jarvis, vamos a entrenar el oído', 'Entrenemos tu oído un rato']) assert.ok(entrenoOido.pide(f), f);
++  for (const f of ['¿Entreno hoy?', 'Apunta el entrenamiento', 'entrena a Teresa']) assert.ok(!entrenoOido.pide(f), f);
++  assert.ok(entrenoOido.parecido('Llama a Arantzazu', 'Llama a Arantxa') > 0.5);
++  assert.strictEqual(entrenoOido.parecido('Llama a Arantzazu', 'qué hora es'), 0);
++});
++
++test('59, entreno: guarda la frase que tocaba, no la que se entendió, y para cuando se lo dice', async function () {
++  const m = microfono();
++  const dicho = [];
++  const oidas = ['Llama al Arantxa', 'nada que ver aquí', 'Pon la alarma', 'para'];
++  const antes = fs.readdirSync(process.env.CORPUS_DIR).length;
++  const c = {
++    session: m.s, voiceId: 'v', pitido: 'pitido', callUuid: 'll-e', whisperClient: { transcribe: async () => oidas.shift() },
++    ttsService: { generateSpeech: async (t) => t },
++    endpoint: { play: async (u) => { dicho.push(u); if (u === 'pitido') setTimeout(() => m.hablar(), 5); } },
++    fetch: async (url) => { assert.match(url, /\/telefono\/frases-oido\?n=30$/);
++      return { ok: true, json: async () => ({ frases: ['Llama a Arantzazu', 'Pon una alarma a las siete', 'Otra', 'Y otra'] }) }; }
++  };
++  assert.strictEqual(await entrenoOido.atender('entrena el oído', c), true);
++  assert.strictEqual(dicho[dicho.length - 1], 'Guardadas 2, señor. Gracias.');
++  const nuevos = fs.readdirSync(process.env.CORPUS_DIR).filter((f) => /json$/.test(f))
++    .map((f) => JSON.parse(fs.readFileSync(path.join(process.env.CORPUS_DIR, f)))).filter((x) => x.tipo === 'leida');
++  assert.strictEqual(fs.readdirSync(process.env.CORPUS_DIR).length, antes + 4);
++  assert.deepStrictEqual(nuevos.map((x) => [x.texto, x.oido]).sort(), [['Llama a Arantzazu', 'Llama al Arantxa'], ['Pon una alarma a las siete', 'Pon la alarma']]);
++});
++
++test('59, voz: con tono habla Fish con su indicación; con voces entrenadas, jacobo', async function () {
++  const axios = require('axios');
++  const Mod = require('node:module');
++  const pedidas = [];
++  const cargar = function (entorno) {
++    Object.assign(process.env, { VOZ_URL: 'http://j:1', VOZ_TOKEN: 't', FISH_AUDIO_API_KEY: 'f', TTS_ORDEN: 'jacobo,fish', TTS_EN_DIRECTO: '', VOZ_ANIMOS: '' }, entorno);
++    const ruta = require.resolve('../lib/tts-service');
++    delete Mod._cache[ruta];
++    const falso = async (cfg) => { pedidas.push(cfg); return { data: Buffer.from('RIFFxxxx') }; };
++    falso.defaults = {};
++    const real = Mod._cache[require.resolve('axios')].exports;
++    Mod._cache[require.resolve('axios')].exports = falso;
++    try { const t = require('../lib/tts-service'); t.setAudioDir(fs.mkdtempSync(path.join(os.tmpdir(), 'tts-'))); return t; }
++    finally { Mod._cache[require.resolve('axios')].exports = real; }
++  };
++  let t = cargar({});
++  await t.generateSpeech('⟦susurro⟧Descanse, señor.');
++  assert.match(pedidas[0].url, /fish/);
++  assert.strictEqual(pedidas[0].data.text, '[whispering softly] Descanse, señor.');
++  await t.generateSpeech('Sin tono.');
++  assert.strictEqual(pedidas[1].data.texto, 'Sin tono.');
++  t = cargar({ VOZ_ANIMOS: 'piper:es_ES-jarvis-{tono}-medium' });
++  await t.generateSpeech('⟦urgente⟧Salga ya.');
++  assert.deepStrictEqual([pedidas[2].url, pedidas[2].data.voz, pedidas[2].data.texto], ['http://j:1/decir', 'piper:es_ES-jarvis-urgente-medium', 'Salga ya.']);
++});

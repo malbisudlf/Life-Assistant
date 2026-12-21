@@ -2569,6 +2569,42 @@ del backend: sin él, `GET /telefono/reflejos` falla y no hay aprendidos (la lla
 igual), y los rasgos se pierden. El repaso: `repaso-llamadas.service` con `--aprender`
 (`systemctl --user daemon-reload`).
 
+## El parche 59: la llamada, a más (2026-12-21)
+
+`telefono/parche-59.diff`, sobre la voice-app **y** el `claude-api-server`. Qué hace y por qué,
+en `docs/LLAMADAS_PLUS.md`. Nuevos en la voice-app: `dictado.js`, `nota-voz.js`, `ogg-opus.js`,
+`saludo.js`, `trabajos.js`, `tonos.js`, `corpus.js`, `entreno-oido.js`; en el puente,
+`trabajos.js`. Tocados: los dos bucles, `audio-fork.js` (`modoLargo`, `interrumpirEspera`),
+`tts-service.js`, `confirmacion.js`, `escucha-pasiva.js`, `outbound-routes.js`, `index.js`,
+`claude-bridge.js`, `server.js` y `sesion-viva.js`. **Dependencia nueva: `opusscript`** (WebAssembly,
+nada que compilar), así que la imagen se reconstruye con red.
+
+**Trampas:**
+
+- La conversación puede mudarse de sesión a mitad de llamada. En `server.js`, `callId` es la
+  llamada y `sesionDe(callId)`, con quién se habla: lo que toque `sessions`, `vivas` o
+  `avisarTurno` va con lo segundo; la bitácora, con lo primero.
+- El tono viaja pegado a la frase (`⟦susurro⟧…`). Quien enseñe o guarde una frase la pasa antes
+  por `tonos.separar`.
+- `/corpus` es una carpeta de caja con permiso 700; los ficheros van 644 porque el contenedor es
+  root y quien los recoge, no.
+
+**Tests:** `voice-app/test/parche59.test.js` (35, los dos bucles de punta a punta con la sesión de
+audio de verdad) y `claude-api-server/test/parche59.test.js` (5, en Linux). Con el Claude real y
+herramientas de mentira, ocho casos de ocho.
+
+**Orden:** puente de WhatsApp → backend → esto → RUNBOOK. En `~/.claude-phone`:
+
+```bash
+mkdir -p -m 700 ~/telefono-oido              # y en el compose de la voice-app: - ~/telefono-oido:/corpus
+docker tag claude-phone-voice-app:latest claude-phone-voice-app:antes-p59
+cd ~/.claude-phone-cli && patch -p1 --dry-run < parche-59.diff && patch -p1 -b -z .bak-p59 < parche-59.diff
+cd ~/.claude-phone && docker compose up -d --build voice-app      # sin llamadas en curso
+pkill -f claude-api-server/server.js                              # Restart=always lo levanta
+```
+
+Vuelta atrás: la imagen `antes-p59` y los `.bak-p59` del puente.
+
 ## Avería del 2026-11-18: FreeSWITCH sin perfil SIP, y nadie se enteró
 
 De las 15:19 a las 16:13 (hora de Madrid) **todas las llamadas fallaron con 503**, las de Mikel

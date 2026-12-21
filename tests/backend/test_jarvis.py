@@ -492,7 +492,10 @@ class TestJarvisDespachador:
         # Todas menos las internas, que solo ejecuta un botón y no se anuncian a ningún modelo.
         internas = {n for n, h in main._JARVIS_HERRAMIENTAS.items() if h.get("interna")}
         assert internas == {"recado_seguir"}
-        assert nombres == set(main._JARVIS_HERRAMIENTAS) - internas
+        # Y las que solo tienen sentido con la llamada delante (graban, ponen un audio…).
+        de_llamada = {n for n, h in main._JARVIS_HERRAMIENTAS.items() if h.get("solo_telefono")}
+        assert de_llamada == {"encargos_lote", "whatsapp_audio_grabar", "whatsapp_audios"}
+        assert nombres == set(main._JARVIS_HERRAMIENTAS) - internas - de_llamada
         # Toda herramienta necesita descripción: es lo único que el modelo usa para elegir.
         assert all(h["function"]["description"] for h in esquema)
 
