@@ -67,8 +67,9 @@ RANURA      = int(os.getenv("CEREBRO_RANURA", "2"))
 RANURA_CHAT = int(os.getenv("JACOBO_RANURA_CHAT", "0"))
 CADA_MIN    = int(os.getenv("CEREBRO_CADA_MIN", "30"))
 REHACER_H   = float(os.getenv("CEREBRO_REHACER_H", "6"))
-# El dueño: no es una persona que enlazar (lo enlazaría todo con todo).
-DUENO       = [plano(x) for x in os.getenv("CEREBRO_DUENO", "Mikel Albisu|Mikel").split("|") if x.strip()]
+# El dueño: no es una persona que enlazar (lo enlazaría todo con todo). Sus formas, separadas
+# por «|» y con apellidos, van en `cerebro.env` de jacobo: el repositorio es público.
+DUENO       = [plano(x) for x in os.getenv("CEREBRO_DUENO", "Mikel").split("|") if x.strip()]
 
 TIPOS = {  # clave del JSON de Qwen → (tipo, carpeta del vault)
     "personas": ("persona", "Personas"),
@@ -115,7 +116,7 @@ create index if not exists entidades_clave on entidades (clave);
 """
 
 EXTRAER = (
-    "Sacas las entidades de un documento de Mikel Albisu para enlazarlo con otros documentos, "
+    "Sacas las entidades de un documento de Mikel para enlazarlo con otros documentos, "
     "como en Obsidian. Devuelve SOLO un objeto JSON, sin texto alrededor, con estas claves: "
     '{"personas": [], "organizaciones": [], "proyectos": [], "lugares": [], "temas": []}. '
     "personas: con nombre propio (nunca Mikel, que es el dueño). organizaciones: empresas, "
@@ -518,7 +519,7 @@ def fusionar(por_doc: dict) -> dict:
                 largas_de[corta].add(larga)
     alias = {}
     for corta, largas in largas_de.items():
-        # «Asier Albisu» → «Asier Albisu Ceberio» sí; si hay dos largas distintas que no se
+        # «Ane Arrieta» → «Ane Arrieta Garmendia» sí; si hay dos largas distintas que no se
         # contienen entre sí («Ana López García» y «Ana López Ruiz»), no se sabe cuál es.
         raices = {l for l in largas if not any(o != l and l.startswith(o + " ") for o in largas)}
         if len(raices) == 1:

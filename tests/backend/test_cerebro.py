@@ -12,13 +12,16 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "vida"))
 
+# Las formas del nombre del dueño salen del entorno (en jacobo, de `cerebro.env`).
+os.environ["CEREBRO_DUENO"] = "Mikel Arrieta|Mikel"
+
 import cerebro  # noqa: E402
 from indice import Indice  # noqa: E402
 
 MSG = "AAkMSG1"
 
 
-def _doc(id_, titulo, fuente="archivo", donde="OneDrive/Documents/Universidad/ML", quien="Mikel Albisu de la Fuente",
+def _doc(id_, titulo, fuente="archivo", donde="OneDrive/Documents/Universidad/ML", quien="Mikel Arrieta de la Torre",
          fecha="2026-03-02T10:00:00Z", **extra):
     e = {"donde": donde, "legible": True, "version": "v1", "url": "https://ejemplo/" + id_}
     e.update(extra)
@@ -30,17 +33,17 @@ def _indice(mas=None):
     i = Indice()
     i.guardar([
         _doc("od:1", "Prácticas Microsoft.pdf", donde="OneDrive/Mikel"),
-        _doc("aj:1", "Prácticas Microsoft.pdf", fuente="adjunto", quien="Iñaki Albisu",
-             donde="adjunto del correo «Lo de las prácticas» de Iñaki Albisu", msg=MSG, att="a1"),
-        _doc("aj:2", "CV Mikel.docx", fuente="adjunto", quien="Iñaki Albisu",
-             donde="adjunto del correo «Lo de las prácticas» de Iñaki Albisu", msg=MSG, att="a2"),
+        _doc("aj:1", "Prácticas Microsoft.pdf", fuente="adjunto", quien="Koldo Arrieta",
+             donde="adjunto del correo «Lo de las prácticas» de Koldo Arrieta", msg=MSG, att="a1"),
+        _doc("aj:2", "CV Mikel.docx", fuente="adjunto", quien="Koldo Arrieta",
+             donde="adjunto del correo «Lo de las prácticas» de Koldo Arrieta", msg=MSG, att="a2"),
         _doc("od:2", "Examen ML.pdf"),
         _doc("od:3", "Apuntes ML.pdf"),
         _doc("od:4", "foto.jpg", legible=False),
         {"id": "wa:1", "fuente": "whatsapp", "fecha": "2026-03-03T10:00:00Z", "titulo": "Aita",
          "texto": "[documento: Prácticas Microsoft.pdf]", "quien": "[otro: Aita]"},
         {"id": cerebro._vida_id("co:", MSG), "fuente": "correo", "fecha": "2026-03-01T10:00:00Z",
-         "titulo": "Lo de las prácticas", "texto": "Te mando lo de Microsoft", "quien": "Iñaki Albisu"},
+         "titulo": "Lo de las prácticas", "texto": "Te mando lo de Microsoft", "quien": "Koldo Arrieta"},
     ])
     for id_, r in [("od:1", "Roadmap para las prácticas en Microsoft. Temas: prácticas, Microsoft."),
                    ("aj:1", "Roadmap para las prácticas en Microsoft."),
@@ -54,7 +57,7 @@ def _indice(mas=None):
 
 
 RESPUESTAS = {
-    "Prácticas Microsoft.pdf": {"personas": ["Mikel Albisu"], "organizaciones": ["Microsoft"],
+    "Prácticas Microsoft.pdf": {"personas": ["Mikel Arrieta"], "organizaciones": ["Microsoft"],
                                 "proyectos": ["prácticas en Microsoft"], "temas": ["prácticas"]},
     "CV Mikel.docx": {"personas": ["Mikel"], "temas": ["currículum", "prácticas"]},
     "Examen ML.pdf": {"organizaciones": ["Universidad de Deusto"], "temas": ["machine learning"]},
@@ -97,7 +100,7 @@ class TestPuro:
         assert cerebro.leer_json("{roto") == {}
 
     def test_entidades_limpias_sin_dueno_ni_repetidas(self):
-        r = cerebro.limpiar_entidades({"personas": ["Mikel Albisu", "Ane", "ane", 7],
+        r = cerebro.limpiar_entidades({"personas": ["Mikel Arrieta", "Ane", "ane", 7],
                                        "temas": ["x"] * 3 + [f"t{k}" for k in range(10)],
                                        "inventado": ["nada"]})
         assert ("persona", "Ane") in r and not any(n.startswith("Mikel") for _, n in r)
@@ -146,9 +149,9 @@ class TestVault:
         aj1 = next(t for r, t in notas.items() if r.startswith("Documentos/") and "id: \"aj:1\"" in t)
         assert "el mismo fichero" in od1 and "el mismo correo" in aj1
         correo = next(t for r, t in notas.items() if r.startswith("Correos/"))
-        assert "[[Iñaki Albisu]]" in correo and "Te mando lo de Microsoft" in correo
+        assert "[[Koldo Arrieta]]" in correo and "Te mando lo de Microsoft" in correo
         assert "CV Mikel (DOCX)" in correo
-        assert "Personas/Iñaki Albisu.md" in notas                # mandó dos adjuntos
+        assert "Personas/Koldo Arrieta.md" in notas                # mandó dos adjuntos
         assert "## En WhatsApp" in od1 and "Aita" in od1
 
     def test_entidades_que_se_repiten_son_notas_y_las_sueltas_texto(self):
@@ -181,9 +184,9 @@ class TestVault:
 
 class TestFusionar:
     def test_nombre_largo_y_corto_son_la_misma_persona(self):
-        r = cerebro.fusionar({"1": [("persona", "Saioa de la Fuente", "saioa de la fuente")],
-                              "2": [("persona", "Saioa de la Fuente Zugazaga", "saioa de la fuente zugazaga")]})
-        assert r["2"][0][2] == "saioa de la fuente"
+        r = cerebro.fusionar({"1": [("persona", "Nerea de la Torre", "nerea de la torre")],
+                              "2": [("persona", "Nerea de la Torre Garmendia", "nerea de la torre garmendia")]})
+        assert r["2"][0][2] == "nerea de la torre"
 
     def test_si_hay_dos_largas_distintas_no_se_junta(self):
         r = cerebro.fusionar({"1": [("persona", "Ana López", "ana lopez")],
@@ -204,7 +207,7 @@ class TestFusionar:
         assert "David" in notas["Documentos/Examen ML (PDF).md"]
 
     def test_remitentes_que_no_son_personas(self):
-        for n in ("Saioa de la Fuente", "Iñaki Albisu", "Gregorio Montero González"):
+        for n in ("Nerea de la Torre", "Koldo Arrieta", "Gregorio Montero González"):
             assert cerebro.parece_persona(n), n
         for n in ("ALSA Web", "ADMISION USJ", "BVRNS ACADEMY", "CECP Email", "ES-Exams Bilbao (Spain)",
                   "Revolut", "info@empresa.com"):
@@ -223,8 +226,8 @@ def _con_archivados():
     def rellenar(i):
         i.guardar([
           correo(cerebro._vida_id("co:", MSG2), "Billetes a Bangkok", "Thai Airways", "Viajes/Tailandia"),
-          correo("co:x2", "Hotel en Chiang Mai", "Saioa de la Fuente", "Viajes/Tailandia"),
-          correo("co:x3", "Itinerario", "TÚ, a Saioa de la Fuente, Ane Etxeberria", "Viajes",
+          correo("co:x2", "Hotel en Chiang Mai", "Nerea de la Torre", "Viajes/Tailandia"),
+          correo("co:x3", "Itinerario", "TÚ, a Nerea de la Torre, Ane Etxeberria", "Viajes",
                  fuente="correo_enviado"),
           correo("co:x4", "Ofertas de la semana", "Amazon", "Newsletters"),
           correo("co:x5", "Ofertas tech", "Amazon", "Newsletters/Tecnología"),
@@ -260,13 +263,13 @@ class TestCorreosArchivados:
 
     def test_personas_del_correo(self):
         notas = self._notas()
-        assert "Personas/Saioa de la Fuente.md" in notas             # le escribió y él le escribió
+        assert "Personas/Nerea de la Torre.md" in notas             # le escribió y él le escribió
         itinerario = next(t for r, t in notas.items() if "Itinerario" in r)
-        assert "Para: Saioa de la Fuente, Ane Etxeberria" in itinerario
+        assert "Para: Nerea de la Torre, Ane Etxeberria" in itinerario
         enviado = {"fuente": "correo_enviado", "quien": "TÚ, a Ane Etxeberria, ALSA Web"}
         assert cerebro.personas_del_correo(enviado) == [("persona", "Ane Etxeberria"),
                                                         ("organizacion", "ALSA Web")]
-        assert cerebro.personas_del_correo({"fuente": "correo", "quien": "Mikel Albisu"}) == []
+        assert cerebro.personas_del_correo({"fuente": "correo", "quien": "Mikel Arrieta"}) == []
 
     def test_todos_los_enlaces_existen(self):
         notas = self._notas()
