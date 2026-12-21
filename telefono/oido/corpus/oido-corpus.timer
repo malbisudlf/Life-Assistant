@@ -1,0 +1,10 @@
+[Unit]
+Description=Jarvis: el audio del oído, cada noche antes de que jacobo se apague
+
+[Timer]
+# jacobo se apaga desde las 00:30 (jacobo-noche/).
+OnCalendar=*-*-* 23:45:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

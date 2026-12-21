@@ -1,0 +1,11 @@
+# La voz de Mikel, de caja a jacobo (docs/LLAMADAS_PLUS.md). Servicio de USUARIO en caja:
+#   cp telefono/oido/corpus/oido-corpus.{service,timer} ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now oido-corpus.timer
+[Unit]
+Description=Jarvis: el audio para entrenar el oído, a jacobo
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash %h/stack/Life-Assistant/telefono/oido/corpus/recoger.sh
+TimeoutStartSec=600
+Nice=10

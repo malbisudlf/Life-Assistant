@@ -67,6 +67,7 @@ import premortem
 # Los reflejos que se aprenden y cómo le suena el día (docs/REFLEJOS.md): puros, sin red.
 import reflejos_aprendidos
 import animo
+import llamada as llamada_plus
 # Lo puro de los recordatorios por sitio o por persona (docs/JARVIS.md).
 import recordar
 
@@ -1475,6 +1476,10 @@ def _check_rate(recurso: str, ip: str, maximo: int, ventana: int):
         _rate_buckets[clave] = recientes
 
 
+# Un audio de WhatsApp grabado en la llamada: tres minutos de Opus a 24 kbit/s son ~550 KB.
+NOTA_VOZ_MAX_BYTES = 1024 * 1024
+
+
 def _tope_de_cuerpo(ruta: str) -> int:
     """Cuántos bytes de cuerpo admite `ruta` antes de leerlo (ver `_TopeDeCuerpo`).
 
@@ -1501,6 +1506,8 @@ def _tope_de_cuerpo(ruta: str) -> int:
         # más el historial que viaja con él.
         "/jarvis":               CAMARA_MAX_B64 + 128 * 1024,
         "/jarvis/voz":           CAMARA_MAX_B64 + 128 * 1024,
+        # Un audio para WhatsApp grabado en la llamada (Opus, unos 3 KB por segundo).
+        "/telefono/nota-voz":    NOTA_VOZ_MAX_BYTES + 1024,
         # La sección Jacobo: historial largo con archivos adjuntos ya convertidos a texto,
         # y las imágenes del turno. Y el archivo tal cual, para sacarle el texto.
         "/jacobo/chat":          JACOBO_MAX_CUERPO,
@@ -19842,7 +19849,7 @@ def _vigilar_servicios() -> dict:
                        id=str(uuid.uuid5(uuid.NAMESPACE_URL,
                                          f"life-assistant:servicio-cae:{clave}:{fila.get('primera_vez')}")))
     if _llamar(texto[:900], rid="servicios:" + ",".join(c for c, _ in pendientes),
-               contexto=contexto, solo_centralita=True):
+               contexto=contexto, solo_centralita=True, tono="urgente"):
         for clave, _ in pendientes:
             http.patch(f"{VIGILANTE_ESTADO_URL}?clave=eq.{quote('servicio:' + clave, safe='')}",
                        headers={**supabase_headers(), "Prefer": "return=minimal"},
@@ -23668,7 +23675,7 @@ def _lanzar_llamada(cuerpo: dict) -> Optional[str]:
 
 
 def _llamar_telefono(texto: str, *, rid: str = "", contexto: str = "",
-                     modo: str = "conversation") -> bool:
+                     modo: str = "conversation", tono: str = "") -> bool:
     """Hace sonar el móvil por la centralita. True si la llamada llegó a lanzarse.
 
     `contexto` es lo que Jarvis SABE al descolgar y no dice en voz alta: qué está caído,
@@ -23688,6 +23695,8 @@ def _llamar_telefono(texto: str, *, rid: str = "", contexto: str = "",
               "timeoutSeconds": TELEFONO_TIMBRE_SEG}
     if contexto:
         cuerpo["context"] = _recortar_por_el_medio(contexto, TELEFONO_CONTEXTO_MAX)
+    if tono:
+        cuerpo["tono"] = tono          # «urgente»: cómo suena, no qué dice (parche 59)
     if TELEFONO_DETECTAR_BUZON:
         # Contestar no es coger (ver «Si no lo coges»): si quien descuelga es el buzón,
         # claude-phone con el parche 12 no se pone a conversar con él y deja el recado en
@@ -23700,6 +23709,7 @@ def _llamar_telefono(texto: str, *, rid: str = "", contexto: str = "",
     if call_id is None:
         return False
     logger.info("Llamada lanzada por la centralita (%s)", rid or "sin decisión asociada")
+    _llamada_ultima.update(ts=time.time(), texto=texto[:1000], cogida=False)
     if call_id:
         _insistir_en_segundo_plano(call_id, cuerpo, rid)
     return True
@@ -23883,9 +23893,15 @@ def _recado(texto: str) -> str:
             f"aquí. {_sin_saludo(texto)} Llámame cuando puedas.")[:1000]
 
 
+# Lo último que Jarvis quiso decirle por teléfono y si llegó a oírlo: es lo que contesta el
+# saludo cuando devuelve la llamada («¿qué querías?»). Ver «LA LLAMADA, A MÁS».
+_llamada_ultima: dict = {"ts": 0.0, "texto": "", "cogida": True}
+
+
 def _fin_de_la_serie(resultado: str, quien: str, intento: int) -> None:
     """Deja escrito por qué se deja de llamar. El 27/09 la serie se cortó sin una línea."""
     if resultado == "cogida":
+        _llamada_ultima["cogida"] = True
         logger.info("Llamada (%s): cogida en el intento %d", quien, intento)
     elif resultado == "buzon":
         logger.info("Llamada (%s): en el intento %d contestó el buzón y el recado quedó "
@@ -23973,7 +23989,8 @@ def _insistir_en_segundo_plano(call_id: str, cuerpo: dict, rid: str) -> None:
 
 
 def _llamar(texto: str, *, rid: str = "", contexto: str = "",
-            aunque_duermas: bool = False, solo_centralita: bool = False) -> bool:
+            aunque_duermas: bool = False, solo_centralita: bool = False,
+            tono: str = "") -> bool:
     """Única puerta de salida del teléfono. True si alguna vía llegó a lanzar la llamada.
 
     **Aquí, y solo aquí, se mira si estás despierto** (`_telefono_puede_sonar`), igual que
@@ -23996,7 +24013,7 @@ def _llamar(texto: str, *, rid: str = "", contexto: str = "",
         if not puede:
             logger.info("Llamada (%s) no sale: %s", rid or "sin decisión asociada", motivo)
             return False
-    if _llamar_telefono(texto, rid=rid, contexto=contexto):
+    if _llamar_telefono(texto, rid=rid, contexto=contexto, **({"tono": tono} if tono else {})):
         return True
     if solo_centralita:
         return False
@@ -27576,6 +27593,17 @@ MODO_COCHE_CON_CAMINO = ("Modo coche, señor. {camino} Me quedo a la escucha; "
                          "diga «Jarvis» cuando me necesite.")
 MODO_COCHE_A_DEMANDA = "¿Señor?"
 _modo_coche_ultima: dict = {"ts": 0.0}
+# Lo que se espera a adivinar a qué llama antes de lanzar la llamada con «¿Señor?».
+SALUDO_TOPE_S = 1.5
+
+
+def _saludo_con_tope(segundos: float) -> dict:
+    """El saludo, si llega a tiempo. El hilo sigue solo: no se le espera."""
+    caja: dict = {}
+    hilo = threading.Thread(target=lambda: caja.update(_saludo("")), daemon=True, name="saludo")
+    hilo.start()
+    hilo.join(segundos)
+    return dict(caja) if not hilo.is_alive() else {}
 
 
 @app.post("/telefono/modo-coche")
@@ -27597,13 +27625,17 @@ def telefono_modo_coche(request: Request, token: str = "", escucha: str = "pasiv
                           f"{MODO_COCHE_PAUSA_MIN}"}
     # El copiloto: si vas a una cita con sitio, el camino va delante del aviso de siempre.
     camino = _copiloto_apertura() if pasiva else ""
+    saludo = {} if pasiva else _saludo_con_tope(SALUDO_TOPE_S)
     cuerpo = {"to": TELEFONO_EXTENSION, "device": TELEFONO_DISPOSITIVO,
               "mode": "conversation",
               "message": ((MODO_COCHE_CON_CAMINO.format(camino=camino) if camino
-                           else MODO_COCHE_MENSAJE) if pasiva else MODO_COCHE_A_DEMANDA),
+                           else MODO_COCHE_MENSAJE) if pasiva
+                          else saludo.get("frase") or MODO_COCHE_A_DEMANDA),
               "timeoutSeconds": TELEFONO_TIMBRE_SEG, "detectVoicemail": True}
     if pasiva:
         cuerpo["escuchaPasiva"] = True
+    if saludo.get("confirmar"):
+        cuerpo["confirmar"] = saludo["confirmar"]     # la pregunta la hace la llamada
     call_id = _lanzar_llamada(cuerpo)
     if call_id is None:
         raise HTTPException(status_code=502, detail="La centralita no ha podido lanzar la llamada")
@@ -29032,7 +29064,10 @@ PREGUNTAS_ACCIONES           = {"crear_evento", "editar_evento", "borrar_evento"
                                 "garaje", "recado_seguir", "llamar_a_alguien", "caja_reiniciar",
                                 # 2026-12-18: «¿aprendo este reflejo?». Solo cambia a quién
                                 # escucha la llamada, y se deshace con olvidar_reflejo.
-                                "reflejo_activar"}
+                                "reflejo_activar",
+                                # 2026-12-21: «tome nota». Un lote de encargos dictados de un
+                                # tirón, con UN sí. Cada pieza es de `LOTE_HERRAMIENTAS`.
+                                "encargos_lote"}
 # Lo que no es del calendario lleva su propio dibujo en el móvil: «📅 ¿Lo hago?» encima
 # de «Borrar El padrino» despista.
 PREGUNTAS_EMOJI              = {"poner_alarma": "⏰", "pelis_pedir": "🎬", "pelis_borrar": "🎬",
@@ -29041,7 +29076,7 @@ PREGUNTAS_EMOJI              = {"poner_alarma": "⏰", "pelis_pedir": "🎬", "p
                                 "jellyfin_reproducir": "🎬", "whatsapp_enviar": "💬",
                                 "whatsapp_programar": "💬", "garaje": "🚗", "recado_seguir": "🗂",
                                 "llamar_a_alguien": "📞", "caja_reiniciar": "🛠",
-                                "reflejo_activar": "⚡"}
+                                "reflejo_activar": "⚡", "encargos_lote": "📋"}
 PREGUNTA_SI                  = "Sí, hazlo"
 PREGUNTA_NO                  = "No"
 # Cuánto vale un «sí» desde que se propuso. Pulsar a las tres horas «Crear Dentista» no
@@ -29332,6 +29367,8 @@ def _args_de(herramienta: str, args: dict) -> dict:
             # Una lista de ids (`idea_ids`): cada uno como texto corto, con su tope.
             tope = int(declarados[k].get("maxItems") or 20)
             limpios[k] = [str(x)[:64] for x in v[:tope + 1]] if isinstance(v, list) else []
+        elif herramienta == "encargos_lote":
+            limpios[k] = _lote_limpio(v)
         elif declarados[k].get("type") == "array":
             # Los bloques de `reservar_bloques`: una lista de objetos con sus campos
             # declarados, cada uno como texto. Pasarla por str() la guardaba como una
@@ -29371,7 +29408,7 @@ def _guardar_pregunta_con_accion(pid: str, texto: str, opciones: list, herramien
 
 
 def _proponer_en_movil(herramienta: str, argumentos: dict, *, caduca_min: int = 0,
-                       titulo: str = "") -> dict:
+                       titulo: str = "", movil: bool = True) -> dict:
     """Deja una acción propuesta en la llamada, que te la pregunta de viva voz, y además en
     el móvil con un botón si está recogiendo avisos. NO la hace.
 
@@ -29390,6 +29427,8 @@ def _proponer_en_movil(herramienta: str, argumentos: dict, *, caduca_min: int = 
                                        "notificaciones en la última hora; no mando más."}
     pid   = str(uuid.uuid4())
     texto = desc["texto"]
+    if herramienta == "encargos_lote":
+        _lote_relevar(pid)
     # El garaje vale minutos, no media hora: su «sí» es para la puerta de ahora mismo.
     caduca = (datetime.now(timezone.utc) + timedelta(minutes=GARAJE_VIGENCIA_MIN)
               if herramienta == "garaje" else
@@ -29402,8 +29441,9 @@ def _proponer_en_movil(herramienta: str, argumentos: dict, *, caduca_min: int = 
     # El móvil es un extra: lo que confirma es la llamada. Que esté sin cobertura o que el
     # aviso falle no puede impedir preguntárselo a quien está al teléfono. Sin móvil vivo no
     # se manda nada, porque por correo no habría botón.
+    # `movil=False`: lo pregunta la llamada nada más descolgar y no hace falta el botón.
     canal = "ninguno"
-    if _movil_vivo():
+    if movil and _movil_vivo():
         try:
             canal = _notificar(titulo or f"{PREGUNTAS_EMOJI.get(herramienta, '📅')} ¿Lo hago?", texto,
                                aviso_id=pid, acciones=acciones)
@@ -29461,6 +29501,8 @@ def _lo_hecho(herramienta: str, args: dict, resultado: Optional[dict] = None) ->
     if herramienta == "whatsapp_programar":
         return f"Programado para {r.get('cuando') or 'su hora'}."
     if herramienta in ("garaje", "recado_seguir", "reflejo_activar"):
+        return str(r.get("frase") or "Hecho.")
+    if herramienta == "encargos_lote":
         return str(r.get("frase") or "Hecho.")
     if herramienta == "llamar_a_alguien":
         return f"Llamando a {r.get('llamando_a') or args.get('nombre') or 'quien pidió'}."
@@ -29599,6 +29641,9 @@ def _pregunta_hablada(herramienta: str, texto: str) -> str:
         if quien.startswith("usted"):
             return "¿Le llamo para probar la línea?"
         return f"¿Llamo a {quien}?" if quien else "¿Llamo?"
+    if herramienta == "encargos_lote":
+        # Lo leído ya es la lista entera: detrás, una sola palabra.
+        return f"{texto} ¿Todo?"
     if herramienta == "borrar_idea" and texto.startswith("Borrar "):
         # Los títulos, sin el texto de cada nota (que va en el botón): «¿Borro «Pádel» y
         # «Regalo de Saioa»?».
@@ -29663,6 +29708,8 @@ def telefono_confirmar(request: Request, body: ConfirmarHabladoIn,
         _boca_actual.reset(marca)
     # Contestada de viva voz: el botón que sigue en el móvil ya no pregunta nada.
     _retirar_del_movil(pid)
+    if pid in _saludos_pids:
+        _saludo_confirmado(pid, body.respuesta == "si")
     if not r.get("hecho"):
         return {"ok": True, "hecho": False,
                 "frase": f"Ya lo habías contestado en el móvil: «{r.get('respuesta')}»."}
@@ -29674,6 +29721,9 @@ def telefono_confirmar(request: Request, body: ConfirmarHabladoIn,
     logger.info("Teléfono: propuesta %s confirmada de viva voz → %s", pid,
                 "hecha" if resultado.get("ok") else resultado.get("motivo"))
     if resultado.get("ok"):
+        if str(accion.get("herramienta")) == "encargos_lote":
+            return {"ok": True, "hecho": True, "resultado": resultado,
+                    "frase": _lo_hecho("encargos_lote", {}, resultado)}
         return {"ok": True, "hecho": True, "resultado": resultado,
                 "frase": "Hecho. " + _lo_hecho(str(accion.get("herramienta") or ""),
                                                accion.get("argumentos") or {}, resultado)}
@@ -30931,7 +30981,7 @@ def vigilancia_estado(request: Request, body: VigilanciaIn, token: str = ""):
     llamado = _llamar(dicho, rid=f"vigilancia:{sujeto}",
                       contexto=_contexto_averia(sujeto, detalle, estado["fallos"],
                                                 estado["desde"]),
-                      aunque_duermas=body.critico)
+                      aunque_duermas=body.critico, tono="urgente")
     estado["llamado"] = llamado
     logger.warning("Vigilancia: %s caído (%d sondeos), llamada %s", sujeto,
                    estado["fallos"], "lanzada" if llamado else "no disponible")
@@ -35033,6 +35083,533 @@ def _j_como_me_notas() -> dict:
     est["nota"] = ("Dilo con los números que traen las señales. Si la voz no opina, di por "
                    "qué (motivo) y quédate con lo del cuerpo. No es un diagnóstico.")
     return est
+
+
+# ── LA LLAMADA, A MÁS (2026-12-21) ────────────────────────────────────────────
+#
+# Seis mejoras de la llamada elegidas por Mikel; aquí va lo que pone el backend. La lógica
+# pura, en `llamada.py`; la otra mitad, en la voice-app y el puente de Claude (parche 59).
+# Ver docs/LLAMADAS_PLUS.md.
+#
+# - **El lote** (`encargos_lote`): «tome nota», lo suelta todo y se confirma con UN sí. La
+#   pregunta lee la lista entera —los WhatsApp, con su texto y a quién—, y cada pieza es de
+#   una lista cerrada (`llamada_plus.LOTE_HERRAMIENTAS`): ni puertas, ni llamadas, ni código.
+# - **El saludo** (`GET /telefono/saludo`): al descolgar, si se adivina a qué llama, se le
+#   dice antes de que pregunte. Lo que abre algo (el garaje) sigue pidiendo su sí.
+# - **Los audios de WhatsApp**: Jarvis no los escribe ni los lee; los GRABA y los PONE la
+#   llamada. Claude solo prepara a quién (`whatsapp_audio_grabar`) o cuál
+#   (`whatsapp_audios`), y el sonido va por rutas con el token de confirmar, que Claude no
+#   tiene. Ningún audio toca el disco del backend.
+# - **Los trabajos aparte**: lo que Jarvis acaba cuando Mikel ya ha colgado se le cuenta
+#   llamándole (`POST /telefono/trabajo-hecho`).
+SALUDO               = _flag("SALUDO", "1")
+SALUDOS_FICHERO      = os.getenv("SALUDOS_FICHERO", "/datos-wa/saludos.json").strip()
+SALUDOS_GUARDADOS    = 400
+# El campus, que es público: solo sirve para saber si va hacia allí.
+PARKING_DEUSTO_COORDS = (43.2713, -2.9390)
+NOTA_VOZ_VIGENCIA_S  = 600
+NOTA_VOZ_MAX_SEG     = 180
+TRABAJOS_HORA_MAX    = 6
+
+
+def _lote_limpio(encargos) -> list:
+    """Las piezas del lote con sus argumentos ya acotados (`_args_de`). Una herramienta que
+    no es de la lista se deja con su nombre y sin argumentos: la rechaza `_lote_piezas`."""
+    if isinstance(encargos, str):
+        try:
+            encargos = json.loads(encargos)
+        except ValueError:
+            return []
+    limpias = []
+    for e in (encargos if isinstance(encargos, list) else [])[:llamada_plus.LOTE_MAX + 1]:
+        if not isinstance(e, dict):
+            continue
+        nombre, args = str(e.get("herramienta") or "")[:40], e.get("argumentos")
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except ValueError:
+                args = {}
+        dentro = nombre in llamada_plus.LOTE_HERRAMIENTAS
+        limpias.append({"herramienta": nombre,
+                        "argumentos": _args_de(nombre, args if isinstance(args, dict) else {})
+                        if dentro else {}})
+    return limpias
+
+
+_LOTE_VERBOS = re.compile(r"^(Crear|Borrar|Poner una alarma de respaldo|Apuntar en To Do|"
+                          r"Mandar por WhatsApp)\s+")
+
+
+def _lote_detalle(nombre: str, args: dict) -> tuple:
+    """(lo que se lee de una pieza, por qué no vale). Con las mismas comprobaciones que
+    cuando va sola: un «todo» que luego falla por una fecha mal puesta es un sí que miente."""
+    if nombre == "recordarme":
+        texto = " ".join(str(args.get("texto") or "").split())
+        fecha, hora = str(args.get("fecha") or ""), str(args.get("hora") or "")
+        if not texto:
+            return "", "falta qué recordarle"
+        try:
+            cuando = datetime.strptime(f"{fecha} {hora}", "%Y-%m-%d %H:%M").replace(tzinfo=LOCAL_TZ)
+        except ValueError:
+            return "", "hacen falta fecha (YYYY-MM-DD) y hora (HH:MM)"
+        if cuando < datetime.now(LOCAL_TZ) - timedelta(minutes=1):
+            return "", "esa hora ya ha pasado"
+        return f"{texto}, {_dia_txt(fecha)} a las {hora}", ""
+    if nombre in ("guardar_idea", "recordar"):
+        texto = " ".join(str(args.get("texto") or args.get("contenido") or "").split())
+        if not texto:
+            return "", "falta el texto"
+        return (texto if len(texto) <= 90 else texto[:90].rsplit(" ", 1)[0] + "…"), ""
+    d = _describir_accion(nombre, args)
+    if "error" in d:
+        return "", d["error"].rstrip(".")
+    return _LOTE_VERBOS.sub("", d["texto"]).rstrip("."), ""
+
+
+def _lote_piezas(encargos) -> tuple:
+    """([(herramienta, detalle)], motivo). El motivo dice CUÁL falla, para que se corrija."""
+    piezas = _lote_limpio(encargos)
+    if not piezas:
+        return [], "No hay encargos que apuntar."
+    if len(piezas) > llamada_plus.LOTE_MAX:
+        return [], f"Como mucho {llamada_plus.LOTE_MAX} encargos de una vez."
+    fuera = []
+    for i, p in enumerate(piezas, 1):
+        if p["herramienta"] not in llamada_plus.LOTE_HERRAMIENTAS:
+            return [], (f"El encargo {i} ({p['herramienta'] or 'sin herramienta'}) no va en un lote: "
+                        "hazlo aparte.")
+        detalle, motivo = _lote_detalle(p["herramienta"], p["argumentos"])
+        if motivo:
+            return [], f"El encargo {i} ({p['herramienta']}) no vale: {motivo}."
+        fuera.append((p["herramienta"], detalle))
+    return fuera, ""
+
+
+def _describir_encargos_lote(args: dict) -> dict:
+    piezas, motivo = _lote_piezas((args or {}).get("encargos"))
+    return {"error": motivo} if motivo else {"texto": llamada_plus.resumen_lote(piezas)}
+
+
+def _j_encargos_lote(encargos=None) -> dict:
+    """Cada pieza por su herramienta de siempre. Que una falle no se lleva a las demás."""
+    resultados = []
+    for p in _lote_limpio(encargos):
+        nombre = p["herramienta"]
+        if nombre not in llamada_plus.LOTE_HERRAMIENTAS:
+            resultados.append(("guardar_idea", False, "eso no va en un lote"))
+            continue
+        try:
+            r = _jarvis_despachar(nombre, p["argumentos"]) or {}
+            bien = not (r.get("error") or r.get("ok") is False)
+            motivo = "" if bien else str(r.get("motivo") or r.get("error") or "sin motivo")
+        except Exception as e:   # noqa: BLE001 — la siguiente pieza no tiene la culpa
+            logger.exception("Lote: falló %s", nombre)
+            bien, motivo = False, f"falló ({type(e).__name__})"
+        resultados.append((nombre, bien, motivo))
+    hechas = sum(1 for r in resultados if r[1])
+    logger.info("Lote: %d de %d encargos hechos", hechas, len(resultados))
+    return {"ok": hechas > 0, "hechos": hechas, "total": len(resultados),
+            "frase": llamada_plus.balance_lote(resultados),
+            **({} if hechas else {"motivo": llamada_plus.balance_lote(resultados)})}
+
+
+_lote_ultimo: dict = {"pid": "", "ts": 0.0}
+
+
+def _lote_relevar(pid: str) -> None:
+    """Un lote corregido («quita el WhatsApp») deja sin valor al anterior: si no, su botón
+    seguiría en el móvil media hora, a un toque de hacerlo todo dos veces."""
+    viejo, _lote_ultimo["pid"] = _lote_ultimo["pid"], pid
+    hace, _lote_ultimo["ts"] = time.time() - _lote_ultimo["ts"], time.time()
+    if not viejo or hace > PREGUNTA_ACCION_VIGENCIA_MIN * 60:
+        return
+    try:
+        http.patch(f"{PREGUNTAS_URL}?id=eq.{viejo}&respuesta=is.null",
+                   headers={**supabase_headers(), "Prefer": "return=minimal"},
+                   json={"respuesta": "Cambiado por otro",
+                         "respondido_at": datetime.now(timezone.utc).isoformat()})
+        _retirar_del_movil(viejo)
+    except Exception as e:   # noqa: BLE001 — el nuevo se propone igual
+        logger.warning("Lote: no se pudo retirar el anterior (%s)", type(e).__name__)
+
+
+# ── El saludo ─────────────────────────────────────────────────────────────────
+_saludos_vivos: dict = {}        # llamada → su apunte (el mismo que está en el fichero)
+_saludos_pids: dict = {}         # pregunta del garaje → llamada
+_saludos_lock = threading.Lock()
+
+
+def _saludos_historial() -> list:
+    return _json_leer(SALUDOS_FICHERO, [])
+
+
+def _saludo_guardar(apunte: dict) -> None:
+    """Pone o cambia un apunte (por su `llamada`). Solo hora, sitio, motivo y el nombre de
+    la primera herramienta: ni lo dicho ni coordenadas."""
+    with _ficheros_lock:
+        todos = [a for a in _saludos_historial() if a.get("llamada") != apunte["llamada"]]
+        _json_guardar(SALUDOS_FICHERO, (todos + [apunte])[-SALUDOS_GUARDADOS:])
+
+
+def _saludo_turno(llamada: str, dicho: str) -> None:
+    """La primera frase suya de una llamada: si contesta al saludo, cuenta como acierto."""
+    with _saludos_lock:
+        a = _saludos_vivos.get(llamada)
+        if not a or a.get("_hablado"):
+            return
+        a["_hablado"] = True
+        if a["motivo"]:
+            a["acierto"] = llamada_plus.acierto(a["motivo"], dicho, None)
+        copia = {k: v for k, v in a.items() if not k.startswith("_")}
+    _saludo_guardar(copia)
+
+
+def _saludo_herramienta(llamada: str, nombre: str) -> None:
+    """La primera herramienta de la llamada: de ahí salen las costumbres."""
+    with _saludos_lock:
+        a = _saludos_vivos.get(llamada)
+        if not a or not a.get("_hablado") or a.get("primera"):
+            return
+        a["primera"] = nombre
+        if a["motivo"] and a.get("acierto") is None:
+            a["acierto"] = llamada_plus.acierto(a["motivo"], "", nombre)
+        copia = {k: v for k, v in a.items() if not k.startswith("_")}
+    _saludo_guardar(copia)
+
+
+def _saludo_confirmado(pid: str, si: bool) -> None:
+    with _saludos_lock:
+        a = _saludos_vivos.get(_saludos_pids.pop(pid, ""))
+        if not a:
+            return
+        a["acierto"], a["_hablado"] = si, True
+        copia = {k: v for k, v in a.items() if not k.startswith("_")}
+    _saludo_guardar(copia)
+
+
+def _saludo_senales() -> dict:
+    """Dónde está, en lo que hace falta para el saludo. Sin dato, no se adivina nada."""
+    lugar = _lugar_actual_seguro() or {}
+    cerca, km = False, None
+    if _ha_directo() and _garaje_configurado():
+        cerca = _garaje_cerca()[0]
+    movil = (_ha_entidad(GARAJE_MOVIL) or {}).get("attributes") or {} \
+        if _ha_directo() and _GARAJE_MOVIL_RE.match(GARAJE_MOVIL) else {}
+    coords = (movil["latitude"], movil["longitude"]) \
+        if "latitude" in movil and "longitude" in movil else coords_presencia()
+    if coords:
+        try:
+            km = _metros_entre(float(coords[0]), float(coords[1]), *PARKING_DEUSTO_COORDS) / 1000
+        except (TypeError, ValueError):
+            km = None
+    return {"lugar": lugar.get("lugar") or LUGAR_FUERA, "minutos_en_lugar": lugar.get("minutos"),
+            "cerca_de_casa": bool(cerca), "km_deusto": km}
+
+
+def _saludo_agenda(ahora: datetime) -> str:
+    """«Lo siguiente, Dentista a las 12:00.», de lo que queda de hoy."""
+    todos, _ = _eventos_y_clases()
+    proximos = []
+    for ev in todos or []:
+        try:
+            ini = _j_local(ev.get("start") or "")
+        except (ValueError, TypeError, AttributeError):
+            continue
+        titulo, oculto = _titulo_de_evento(ev)
+        if ini.date() == ahora.date() and ini > ahora and not ev.get("isAllDay") and not oculto:
+            proximos.append((ini, titulo[:60]))
+    if not proximos:
+        return ""
+    ini, titulo = min(proximos)
+    return f"Lo siguiente hoy, señor: {titulo}, a las {ini.strftime('%H:%M')}."
+
+
+def _saludo_decir(motivo: str, ahora: datetime) -> dict:
+    """{frase, confirmar?} de un motivo, o {} si al final no hay nada que decir."""
+    if motivo == "perdida":
+        frase = llamada_plus.frase_perdida(_llamada_ultima["texto"])
+        if frase:
+            _llamada_ultima["cogida"] = True      # contado: no se repite en la siguiente
+        return {"frase": frase} if frase else {}
+    if motivo == "garaje":
+        if _garaje_abierta() is not False:
+            return {}                             # abierta, o no se sabe: que lo pida él
+        r = _proponer_en_movil("garaje", {"accion": "abrir"}, movil=False)
+        if not r.get("ok"):
+            return {}
+        return {"frase": "Bienvenido, señor.",
+                "confirmar": {"id": r["id"], "frase": r["lo_que_se_hara"],
+                              "pregunta": _pregunta_hablada("garaje", r["lo_que_se_hara"])}}
+    if motivo in ("parking", "habito:parking_deusto"):
+        r = _j_parking_deusto()
+        return {"frase": f"Señor, {r['frase'][0].lower()}{r['frase'][1:]}"} if r.get("ok") else {}
+    if motivo == "habito:agenda":
+        frase = _saludo_agenda(ahora)
+        return {"frase": frase} if frase else {}
+    return {}
+
+
+def _saludo(llamada: str) -> dict:
+    ahora = _ahora_local()
+    try:
+        senales = _saludo_senales()
+    except Exception as e:   # noqa: BLE001 — sin señales se saluda como siempre
+        logger.warning("Saludo: sin señales (%s)", type(e).__name__)
+        senales = {"lugar": LUGAR_FUERA, "minutos_en_lugar": None, "cerca_de_casa": False,
+                   "km_deusto": None}
+    perdida = None if _llamada_ultima["cogida"] else (time.time() - _llamada_ultima["ts"]) / 60
+    elegido, dicho = "", {}
+    if SALUDO:
+        for motivo in llamada_plus.candidatos(ahora=ahora, llamada_perdida_min=perdida,
+                                              historial=_saludos_historial(), **senales):
+            try:
+                dicho = _saludo_decir(motivo, ahora)
+            except Exception as e:   # noqa: BLE001
+                logger.warning("Saludo: %s falló (%s)", motivo, type(e).__name__)
+                dicho = {}
+            if dicho.get("frase"):
+                elegido = motivo
+                break
+    if llamada:
+        with _saludos_lock:
+            for vieja in list(_saludos_vivos)[:-20]:
+                _saludos_vivos.pop(vieja, None)
+            _saludos_vivos[llamada] = {"llamada": llamada, "ts": ahora.isoformat(timespec="seconds"),
+                                       "lugar": senales["lugar"], "franja": llamada_plus.franja(ahora),
+                                       "motivo": elegido, "acierto": None, "primera": ""}
+            if dicho.get("confirmar"):
+                _saludos_pids[dicho["confirmar"]["id"]] = llamada
+    logger.info("Saludo: %s", elegido or "el de siempre")
+    # De madrugada y en casa, la llamada entera va en voz baja. En el coche, no.
+    baja = {"tono": "susurro"} if ahora.hour < 7 and senales["lugar"] == LUGAR_CASA else {}
+    return {"ok": True, "motivo": elegido, "frase": "", **dicho, **baja} if elegido else {
+        "ok": True, "motivo": "", "frase": "", **baja}
+
+
+@app.get("/telefono/saludo")
+def telefono_saludo(request: Request, llamada: str = ""):
+    """Lo que Jarvis dice al descolgar cuando adivina a qué llama; `frase` vacía si no."""
+    _auth_confirmar(request)      # puede traer una pregunta que confirmar: no es para Claude
+    return _saludo(llamada if _TEL_LLAMADA.match(llamada or "") else "")
+
+
+# ── Los audios de WhatsApp ────────────────────────────────────────────────────
+_notas_voz: dict = {}            # id → {"tipo": grabar|oir, "chat", "mensaje", "a", "ts"}
+_notas_voz_lock = threading.Lock()
+
+
+def _nota_voz_apuntar(datos: dict) -> str:
+    nid, ahora = str(uuid.uuid4()), time.time()
+    with _notas_voz_lock:
+        for vieja in [k for k, d in _notas_voz.items() if ahora - d["ts"] > NOTA_VOZ_VIGENCIA_S]:
+            _notas_voz.pop(vieja, None)
+        _notas_voz[nid] = {**datos, "ts": ahora}
+    return nid
+
+
+def _nota_voz(nid: str, tipo: str, *, gastar: bool = False) -> Optional[dict]:
+    with _notas_voz_lock:
+        d = _notas_voz.get(nid)
+        if not d or d["tipo"] != tipo or time.time() - d["ts"] > NOTA_VOZ_VIGENCIA_S:
+            return None
+        return _notas_voz.pop(nid) if gastar else dict(d)
+
+
+def _j_whatsapp_audio_grabar(chat: str = "") -> dict:
+    chat = _wa_chat_valido(chat)
+    if not chat:
+        return {"ok": False, "error": "El chat no es válido: sácalo de whatsapp_chats."}
+    try:
+        c = _wa_chat_guardado(chat)
+    except WhatsappNoContesta as e:
+        return {"ok": False, "error": str(e)}
+    if not c:
+        return {"ok": False, "error": "Ese chat no está ni en tus chats ni en tu agenda."}
+    nid = _nota_voz_apuntar({"tipo": "grabar", "chat": chat, "a": _wa_destino_txt(c)})
+    return {"ok": True, "para": _wa_destino_txt(c),
+            "linea_para_la_llamada": f"🎙️ GRABAR: {nid}",
+            "nota": "NO hay nada grabado ni mandado. Pon linea_para_la_llamada tal cual en tu "
+                    "respuesta: la llamada le avisa, le graba y le pregunta si lo manda. En "
+                    "VOICE_RESPONSE di SOLO «Cuando quiera, señor.»."}
+
+
+def _j_whatsapp_audios(chat: str = "", limite: int = 5) -> dict:
+    params = {}
+    if chat:
+        chat = _wa_chat_valido(chat)
+        if not chat:
+            return {"ok": False, "error": "El chat no es válido: sácalo de whatsapp_chats."}
+        params["chat"] = chat
+    try:
+        params["limite"] = max(1, min(int(limite or 5), 20))
+    except (TypeError, ValueError):
+        params["limite"] = 5
+    try:
+        filas = _whatsapp("GET", "/audios", params).get("audios") or []
+    except WhatsappNoContesta as e:
+        return {"ok": False, "error": str(e)}
+    audios = []
+    for f in filas:
+        if not _wa_chat_valido(f.get("chat")) or not f.get("id"):
+            continue
+        # El nombre, el de su agenda: el de perfil lo escribe otro (`_wa_nombre_seguro`).
+        de = _wa_nombre_seguro({"chat": f["chat"], "nombre": f.get("nombre"),
+                                "grupo": f.get("grupo"), "en_agenda": f.get("en_agenda")})
+        nid = _nota_voz_apuntar({"tipo": "oir", "chat": f["chat"], "mensaje": str(f["id"])[:128],
+                                 "a": de})
+        audios.append({"de": de, "hora": _wa_hora(f.get("hora")), "segundos": f.get("segundos"),
+                       "linea_para_la_llamada": f"🔊 AUDIO: {nid}"})
+    if not audios:
+        return {"ok": True, "audios": [], "nota": "No hay audios recientes" + (" en ese chat." if chat else ".")}
+    return {"ok": True, "audios": audios,
+            "nota": "Del más nuevo al más viejo. Para ponérselo, copia la linea_para_la_llamada de "
+                    "UNO tal cual en tu respuesta: la llamada le pone el audio original y tú no lo "
+                    "oyes. En VOICE_RESPONSE di de quién es y poco más."}
+
+
+def _whatsapp_crudo(metodo: str, ruta: str, params: dict, datos: Optional[bytes] = None,
+                    cabeceras: Optional[dict] = None):
+    """Como `_whatsapp`, para lo que no es JSON (el audio)."""
+    if not _whatsapp_configurado():
+        raise WhatsappNoContesta("WhatsApp no está configurado.")
+    try:
+        r = getattr(http, metodo)(f"{WHATSAPP_PUENTE_URL}{ruta}", params=params,
+                                  headers={"X-Auth-Token": WHATSAPP_PUENTE_TOKEN, **(cabeceras or {})},
+                                  timeout=WHATSAPP_TIMEOUT, **({"data": datos} if datos is not None else {}))
+    except Exception as e:   # noqa: BLE001
+        logger.warning("WhatsApp %s: no contesta (%s)", ruta, type(e).__name__)
+        raise WhatsappNoContesta("El puente de WhatsApp no contesta ahora mismo.")
+    if r.status_code >= 300:
+        logger.warning("WhatsApp %s: %s", ruta, r.status_code)
+        raise WhatsappNoContesta("WhatsApp ya no tiene ese audio." if r.status_code in (404, 410)
+                                 else "El puente de WhatsApp no ha aceptado el audio.")
+    return r
+
+
+@app.get("/telefono/nota-voz")
+def telefono_nota_voz_ver(request: Request, id: str = Query(..., pattern=_UUID_PATTERN)):
+    """A quién va lo que se va a grabar. Siempre 200 con `ok`."""
+    _auth_confirmar(request)
+    d = _nota_voz(id, "grabar")
+    return {"ok": True, "a": d["a"], "max_seg": NOTA_VOZ_MAX_SEG} if d else {"ok": False}
+
+
+@app.post("/telefono/nota-voz")
+async def telefono_nota_voz_mandar(request: Request, id: str = Query(..., pattern=_UUID_PATTERN),
+                                   segundos: int = Query(..., ge=1, le=NOTA_VOZ_MAX_SEG + 5)):
+    """El audio (Ogg/Opus) que ha grabado la llamada y él ha dicho que se mande. Un id vale
+    para un envío: el doble toque no manda dos."""
+    _auth_confirmar(request)
+    audio = await _leer_cuerpo_limitado(request, NOTA_VOZ_MAX_BYTES)
+    if not audio.startswith(b"OggS"):
+        raise HTTPException(status_code=415, detail="Se espera Ogg/Opus")
+    d = _nota_voz(id, "grabar", gastar=True)
+    if not d:
+        return {"ok": False, "frase": "Eso ya está mandado o ha caducado, señor."}
+    onda = request.headers.get("x-onda", "")
+    cab = {"Content-Type": "audio/ogg"}
+    if re.fullmatch(r"[A-Za-z0-9+/=]{4,200}", onda):
+        cab["X-Onda"] = onda
+    try:
+        await asyncio.to_thread(_whatsapp_crudo, "post", "/enviar_audio",
+                                {"chat": d["chat"], "segundos": segundos}, audio, cab)
+    except WhatsappNoContesta as e:
+        with _notas_voz_lock:
+            _notas_voz[id] = d            # no ha salido: se puede volver a intentar
+        return {"ok": False, "frase": f"No ha salido, señor. {e}"}
+    logger.info("WhatsApp: audio enviado (%d s, %d bytes)", segundos, len(audio))
+    return {"ok": True, "frase": "Enviado."}
+
+
+@app.get("/telefono/nota-voz/oir")
+def telefono_nota_voz_oir(request: Request, id: str = Query(..., pattern=_UUID_PATTERN)):
+    """Un audio recibido, para ponérselo en la llamada."""
+    _auth_confirmar(request)
+    d = _nota_voz(id, "oir")
+    if not d:
+        raise HTTPException(status_code=404, detail="No está")
+    try:
+        r = _whatsapp_crudo("get", "/audio", {"chat": d["chat"], "id": d["mensaje"]})
+    except WhatsappNoContesta as e:
+        raise HTTPException(status_code=410, detail=str(e))
+    return Response(content=r.content, media_type="audio/ogg", headers={"Cache-Control": "no-store"})
+
+
+# ── Las frases para entrenar el oído ──────────────────────────────────────────
+# «Jarvis, entrena el oído»: la llamada dice una y él la repite. Órdenes de las que da de
+# verdad con los nombres de su gente y sus sitios, que es donde el oído falla («Arantzazu»
+# puede salir «a Arantxa»). Los nombres salen de su agenda en ese momento; no se guardan.
+_FRASES_OIDO_CON_NOMBRE = (
+    "Mándale un WhatsApp a {n}", "Llama a {n}", "Ponme con {n}", "Dile a {n} que llego tarde",
+    "¿Me ha contestado {n}?", "Mándale un audio a {n}", "Pregúntale a {n} si viene a cenar",
+    "¿Qué me dijo {n} ayer?", "Queda con {n} el viernes a las ocho",
+)
+_FRASES_OIDO = (
+    "Abre la puerta del garaje", "¿Qué tengo mañana?", "¿Qué tengo raro esta semana?", "¿Puedo aparcar en Deusto?",
+    "Pon una alarma a las seis y media", "Quita la alarma de mañana", "Recuérdame a las tres la pastilla",
+    "Apunta que el jueves tengo pádel de cuatro a seis", "Mañana entreno a las siete y cuarto",
+    "¿Cuánto tardo a la uni?", "Reserva asiento para NTT", "Presentación de sistemas operativos el miércoles",
+    "Léeme las noticias de hoy", "¿Ha acabado la impresora?", "Toma nota", "Ya está", "Sí", "No", "Sí, mándalo",
+    "No, déjalo", "Repítelo", "Cuelga", "Gracias, Jarvis", "Modo coche", "¿Cómo he dormido?", "Apaga las luces de mi cuarto",
+)
+
+
+def _frases_oido(n: int) -> list:
+    nombres = []
+    try:
+        chats = _whatsapp("GET", "/chats", {"q": "", "limite": 40}).get("chats") or []
+        for c in chats:
+            if c.get("grupo") or not c.get("en_agenda"):
+                continue
+            limpio = " ".join(re.sub(r"[^\w\s]|_|\d", " ", str(c.get("nombre") or "")).split()[:2])
+            if len(limpio) >= 3 and limpio not in nombres:
+                nombres.append(limpio)
+    except WhatsappNoContesta as e:
+        logger.warning("Frases del oído: sin nombres (%s)", e)
+    con = [random.choice(_FRASES_OIDO_CON_NOMBRE).format(n=x) for x in nombres]
+    random.shuffle(con)
+    sin = random.sample(_FRASES_OIDO, len(_FRASES_OIDO))
+    # Dos con nombre por cada una sin: los nombres son lo que peor oye.
+    mezcla = []
+    while (con or sin) and len(mezcla) < n:
+        mezcla += [con.pop() for _ in range(min(2, len(con)))] + ([sin.pop()] if sin else [])
+    return mezcla[:n]
+
+
+@app.get("/telefono/frases-oido")
+def telefono_frases_oido(request: Request, n: int = Query(30, ge=1, le=60)):
+    if not _token_ok(_extract_service_token(request), JARVIS_MCP_TELEFONO_TOKEN):
+        raise HTTPException(status_code=401, detail="Token inválido")
+    return {"ok": True, "frases": _frases_oido(n)}
+
+
+# ── Los trabajos que acaban cuando ya ha colgado ──────────────────────────────
+_trabajos_contados: list = []
+
+
+class TrabajoHechoIn(BaseModel):
+    texto: str = Field(..., min_length=2, max_length=1500)
+
+
+@app.post("/telefono/trabajo-hecho")
+def telefono_trabajo_hecho(body: TrabajoHechoIn, request: Request):
+    """Lo que Jarvis dijo «me pongo con ello» y ha acabado sin él al teléfono: se le llama.
+
+    Lo pidió hace un momento, así que no se mira si duerme. Con tope por hora: un bucle no
+    puede convertirse en un teléfono que no para."""
+    if not _token_ok(_extract_service_token(request), JARVIS_MCP_TELEFONO_TOKEN):
+        raise HTTPException(status_code=401, detail="Token inválido")
+    ahora = time.time()
+    _trabajos_contados[:] = [t for t in _trabajos_contados if ahora - t < 3600]
+    texto = " ".join(body.texto.split())
+    if len(_trabajos_contados) < TRABAJOS_HORA_MAX:
+        _trabajos_contados.append(ahora)
+        if _llamar(f"Ya lo tengo, señor. {texto}"[:1000], rid="trabajo", aunque_duermas=True,
+                   solo_centralita=True):
+            return {"ok": True, "canal": "llamada"}
+    canal = _notificar("🤖 Ya lo tengo", texto[:500])
+    return {"ok": True, "canal": str(canal)}
 
 
 # ── Lo que el teléfono lee en voz alta ────────────────────────────────────────
@@ -46323,6 +46900,52 @@ _JARVIS_HERRAMIENTAS = {
         "obligatorios":  ["chat", "texto"],
         "requiere_whatsapp": True,
     },
+    "encargos_lote": {
+        "confirmar":     True,
+        "fn":            _j_encargos_lote,
+        "describir":     _describir_encargos_lote,
+        "validar":       lambda a: _lote_piezas((a or {}).get("encargos"))[1],
+        "descripcion":   "Varios encargos de una vez con UN solo sí: para cuando dicta de un tirón "
+                         "(«tome nota…») y salen tres citas, un WhatsApp y una alarma. Una pieza por "
+                         "encargo, con los mismos argumentos que su herramienta: "
+                         + ", ".join(sorted(llamada_plus.LOTE_HERRAMIENTAS)) + ". No llames además a "
+                         "esas herramientas sueltas. Para los WhatsApp saca antes el `chat` con "
+                         "whatsapp_chats. Si se corrige sobre la marcha, vale lo último que diga. NO "
+                         "se hace al momento: lo aprueba él. Para un solo encargo, su herramienta.",
+        "parametros":    {"encargos": {
+            "type": "array", "maxItems": llamada_plus.LOTE_MAX,
+            "description": "Los encargos, en el orden en que los dijo.",
+            "items": {"type": "object", "properties": {
+                "herramienta": {"type": "string", "enum": sorted(llamada_plus.LOTE_HERRAMIENTAS)},
+                "argumentos":  {"type": "object",
+                                "description": "Los de esa herramienta, tal como los pide ella."}},
+                "required": ["herramienta", "argumentos"]}}},
+        "obligatorios":  ["encargos"],
+        "solo_telefono": True,
+    },
+    "whatsapp_audio_grabar": {
+        "confirmar":     False,
+        "fn":            _j_whatsapp_audio_grabar,
+        "descripcion":   "Para mandar un AUDIO de WhatsApp con la voz del usuario («mándale un audio "
+                         "a Aimar»): prepara a quién va, y la llamada lo graba y le pregunta si lo "
+                         "manda. Saca el `chat` con whatsapp_chats. Si dicta el texto en vez de "
+                         "pedir un audio, es whatsapp_enviar.",
+        "parametros":    {"chat": {"type": "string", "description": "El chat de whatsapp_chats."}},
+        "obligatorios":  ["chat"],
+        "requiere_whatsapp": True,
+        "solo_telefono": True,
+    },
+    "whatsapp_audios": {
+        "confirmar":     False,
+        "fn":            _j_whatsapp_audios,
+        "descripcion":   "Los audios de WhatsApp que ha recibido, para ponérselos en la llamada con "
+                         "la voz de quien los mandó («ponme el audio de Aimar», «¿qué audios "
+                         "tengo?»). Lo que DICEN no lo ves aquí: para eso, whatsapp_leer.",
+        "parametros":    {"chat":   {"type": "string", "description": "El de whatsapp_chats; vacío = todos."},
+                          "limite": {"type": "integer", "description": "Cuántos, del más nuevo (5)."}},
+        "requiere_whatsapp": True,
+        "solo_telefono": True,
+    },
     "whatsapp_programar": {
         "confirmar":     True,
         "fn":            _j_whatsapp_programar,
@@ -47699,6 +48322,9 @@ _TRAS_AJENO_SE_PUEDE = frozenset({
     "casa_dispositivos", "casa_leer", "pc_ventanas", "pc_pantalla",
     # 2026-12-21: dos números del marcador público de la universidad.
     "parking_deusto",
+    # 2026-12-21: los audios de WhatsApp. Uno da nombres de tu agenda y horas; el otro solo
+    # prepara a quién: no sale nada sin que él hable y diga que sí en la llamada.
+    "whatsapp_audios", "whatsapp_audio_grabar",
     # 2026-11-21: mirar los botones, y pintar encima o guiar: lo peor es una marca torcida
     # que él ve. Pulsar y rellenar no: van por `_AJENO_SI_LO_PIDES`.
     "pc_elementos", "pc_dibujar", "pc_tutorial", "pc_diagrama", "pc_traza", "pc_tabla",
@@ -47996,6 +48622,7 @@ def _jarvis_esquema() -> list:
         and (con_terceros or not h.get("requiere_terceros"))
         and (_recados_configurado() or not h.get("requiere_recados"))
         and not h.get("interna")
+        and not h.get("solo_telefono")
         and (_tele_configurada() or not h.get("requiere_tele"))
         and (_ha_directo() or not h.get("requiere_ha_directo"))
         and ((_ha_directo() and _garaje_configurado()) or not h.get("requiere_garaje"))
@@ -48274,6 +48901,8 @@ _mcp_servidor_sesiones: set = set()
 _MCP_TELEFONO_LEER = frozenset({
     "vida_buscar", "whatsapp_leer", "whatsapp_pendientes", "buscar_documentos",
     "leer_documento", "dia_reconstruir",
+    # 2026-12-21: los audios de WhatsApp los graba y los pone la llamada (parche 59).
+    "whatsapp_audio_grabar", "whatsapp_audios",
 })
 _MCP_NOTAS_SIN_SHELL = {
     "whatsapp_chats": (" Para leer un chat, `whatsapp_leer` con su `chat`; para «¿tengo algo "
@@ -48528,6 +49157,7 @@ async def mcp_telefono(request: Request, llamada: str = ""):
             negado  = _ajeno_bloquea(nombre, fuentes, se_confirma, datos["pedidas"])
             if not negado and nombre in _HERRAMIENTAS_AJENAS:
                 fuentes.add(nombre)
+        _saludo_herramienta(llamada, nombre)
         return negado
 
     def _al_resultado_sin_shell(nombre: str, resultado) -> None:
@@ -48591,6 +49221,8 @@ def telefono_turno(body: TelefonoTurnoIn, request: Request):
             _tel_turnos.pop(vieja, None)
         _tel_turnos[body.llamada] = {"ts": ahora, "pedidas": _ajeno_pedidas(suyo),
                                      "ajeno": set()}
+    if suyo.strip():
+        _saludo_turno(body.llamada, suyo.strip())
     return {"ok": True}
 
 
