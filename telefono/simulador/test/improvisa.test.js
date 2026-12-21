@@ -69,9 +69,13 @@ test('la conversación que lee Codex', function () {
                                                 { dicho: 'y?', voz: [], llamada: [], error: 'Claude no contestó' }]);
   assert.match(texto, /1\. Mikel: hola\n {3}Jarvis: Dígame\./);
   assert.match(texto, /\(Claude no contestó\)/);
+  // Las herramientas que usó, para el juez y solo para él.
+  const turno = [{ dicho: 'hay luz?', voz: ['Apagada.'], llamada: [], herramientas: ['casa_leer'] }];
+  assert.match(improvisa.escribirConversacion(turno, true), /Jarvis \(usó: casa_leer\): Apagada\./);
+  assert.doesNotMatch(improvisa.escribirConversacion(turno), /casa_leer/);
 });
 
-test('el repaso cuenta la noche del simulador, y no la de hace días', function () {
+test('el repaso cuenta la noche del simulador, y dice si anoche no corrió', function () {
   const { simulacionDeAnoche } = require('../repasar');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sim-noche-'));
   try {
@@ -83,6 +87,12 @@ test('el repaso cuenta la noche del simulador, y no la de hace días', function 
     assert.strictEqual(r.mal, 1);
     assert.match(r.informe, /5 de 6/);
     assert.match(r.linea, /5\/6/);
-    assert.strictEqual(simulacionDeAnoche(dir, Date.now() + 13 * 3600 * 1000), null);
+    // La de hace días no se cuenta como la de anoche: se dice que anoche no corrió. Al móvil
+    // solo la primera noche que falta.
+    const falta = simulacionDeAnoche(dir, Date.now() + 25 * 3600 * 1000);
+    assert.strictEqual(falta.mal, 1);
+    assert.match(falta.informe, /No corrió: la última vez/);
+    assert.doesNotMatch(falta.informe, /5 de 6/);
+    assert.strictEqual(simulacionDeAnoche(dir, Date.now() + 49 * 3600 * 1000).mal, 0);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

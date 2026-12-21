@@ -16,7 +16,7 @@ const path = require('path');
 const { crearMundo } = require('../mundo');
 const { oir } = require('../oido');
 const { evaluar, herramientasQueNoExisten } = require('../juez');
-const { correrCaso, extraerVoz, montarPuente } = require('../simular');
+const { correrCaso, desfaseHasta, extraerVoz, montarPuente } = require('../simular');
 
 // La foto de la voice-app no trae su package.json (es del repositorio original) y el de la
 // raíz de este dice "module": se copian los dos ficheros a un sitio donde son CommonJS.
@@ -192,10 +192,43 @@ test('la copia del puente va sin terminal, y si no se puede garantizar no se mon
     const mcp = JSON.parse(fs.readFileSync(path.join(montado.cwd, '.mcp.json'), 'utf8'));
     assert.match(mcp.mcpServers['life-assistant-telefono'].url, /\.invalid\/mcp\/telefono$/);
 
-    fs.writeFileSync(path.join(puente, 'server.js'), "const a = ['--tools', 'Bash,Read'];");
-    const dos = path.join(tmp, 'dos'); fs.mkdirSync(dos);
-    assert.throws(function () { montarPuente(puente, trabajo, dos); }, /no simulo/);
+    // El puente de hoy (parche 57) ya va sin terminal: se monta tal cual.
+    fs.writeFileSync(path.join(puente, 'server.js'), "const a = [\n  '--tools', '',\n];");
+    const hoy = path.join(tmp, 'hoy'); fs.mkdirSync(hoy);
+    assert.match(fs.readFileSync(path.join(montarPuente(puente, trabajo, hoy).api, 'server.js'), 'utf8'), /'--tools', '',/);
+
+    ["const a = ['--tools', 'Bash,Read'];",
+     "const a = ['--tools', '', '--tools', 'Bash',];",
+     "const a = [];"].forEach(function (server, i) {
+      fs.writeFileSync(path.join(puente, 'server.js'), server);
+      const otro = path.join(tmp, 'otro' + i); fs.mkdirSync(otro);
+      assert.throws(function () { montarPuente(puente, trabajo, otro); }, /no simulo/);
+    });
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('la hora de la llamada: el reloj del puente se mueve, y solo el suyo', function () {
+  const ahora = new Date('2026-12-21T02:40:00Z');   // 03:40 en Madrid
+  assert.strictEqual(desfaseHasta('10:30', ahora), (6 * 60 + 50) * 60000);
+  assert.strictEqual(desfaseHasta('01:00', ahora), -160 * 60000);
+  assert.strictEqual(desfaseHasta('', ahora), 0);
+  assert.throws(function () { desfaseHasta('25:00', ahora); }, /HH:MM/);
+
+  const { execFileSync } = require('child_process');
+  const salida = execFileSync(process.execPath, ['--require', path.join(__dirname, '..', 'hora-falsa.js'),
+    '-p', "JSON.stringify([Date.now(), new Date().getTime(), new Date(5).getTime(), new Date() instanceof Date])"],
+    { env: Object.assign({}, process.env, { SIMULADOR_DESFASE_MS: '3600000' }), encoding: 'utf8' });
+  const r = JSON.parse(salida);
+  assert.ok(Math.abs(r[0] - Date.now() - 3600000) < 60000);
+  assert.ok(Math.abs(r[1] - Date.now() - 3600000) < 60000);
+  assert.deepStrictEqual(r.slice(2), [5, true]);
+});
+
+test('lo que se confirma se propone aunque el caso traiga su respuesta', function () {
+  const m = crearMundo({});
+  m.poner({ mundo: { whatsapp_enviar: { enviado: true }, clima: { lluvia: 'no' } } });
+  assert.match(m.usar('whatsapp_enviar', {}).resultado.linea_para_la_llamada, /CONFIRMAR/);
+  assert.deepStrictEqual(m.usar('clima', {}).resultado, { lluvia: 'no' });
 });

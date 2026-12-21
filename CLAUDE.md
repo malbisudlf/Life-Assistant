@@ -484,7 +484,10 @@ realidad.**
 **Migraciones de Supabase**: se aplican a mano desde el editor SQL, y **eso significa
 que se olvidan**: el 2026-09-07 se descubrió que `20260824_salud_ajustes` llevaba desde
 agosto sin aplicar, así que `PATCH /health/ajustes` respondía 502 y la copia de seguridad
-entera moría al llegar a esa tabla. Al añadir una migración, aplícala el mismo día.
+entera moría al llegar a esa tabla. Al añadir una migración, aplícala el mismo día. Desde el
+2026-12-21, si al día siguiente sigue sin constar, el tick lo avisa al móvil
+(`_vigilar_migraciones`): la anticipación y las misiones estuvieron un mes encendidas y sin
+tablas, y solo lo decía un WARNING por arranque.
 
 **Toda migración termina insertando su nombre en `migraciones_aplicadas`:**
 

@@ -55,8 +55,10 @@ describe("constelación: el inventario", () => {
     for (const s of SERVICIOS.filter(s => s.c)) expect(["caja", "jacobo"]).toContain(s.zona);
   });
 
-  it("no lleva IPs (el repositorio es público)", () => {
-    expect(JSON.stringify(SERVICIOS)).not.toMatch(/\b\d{1,3}(\.\d{1,3}){3}\b/);
+  it("no lleva IPs ni puertos (el repositorio es público)", () => {
+    const texto = Object.values(SERVICIOS).flatMap(s => Object.values(s)).join("\n");
+    expect(texto).not.toMatch(/\b\d{1,3}(\.\d{1,3}){3}\b/);
+    expect(texto).not.toMatch(/:\d{2,5}\b|\bpuertos?\s+\d/i);
   });
 });
 

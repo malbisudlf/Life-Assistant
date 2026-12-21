@@ -1417,7 +1417,7 @@ Pan arrastrando, zoom con la rueda o los botones. Esc cierra primero la ficha y 
   no los mide nadie. Una tarjeta con `c` se engancha al contenedor vivo `máquina/c`; un
   contenedor que corre y no está en el inventario se añade solo a su zona («contenedor sin
   ficha»), para que no se pierda. **Al montar un servicio nuevo, apúntalo ahí** con su
-  descripción y sus flechas. Es un repositorio público: ni IPs ni puertos abiertos (lo comprueba
+  descripción y sus flechas. Es un repositorio público: ni IPs ni puertos (lo comprueba
   un test).
 - **Qué es caído**: un servicio del catálogo (`CATALOGO`) que no aparece en cAdvisor. Lo que
   corre y no está en el catálogo se pinta igual, pero si se para no se echa de menos (pruebas,

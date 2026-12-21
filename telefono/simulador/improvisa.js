@@ -144,7 +144,9 @@ const SISTEMA_INVENTAR = 'Inventas llamadas de prueba para Jarvis, el asistente 
   '(estudiante universitario, habla español de España, coloquial y con prisa; a veces conduce). ' +
   'Cada llamada es algo que Mikel podría pedir de verdad con las herramientas que te pasan: ' +
   'variadas (agenda, casa, mensajes, salud, cine, recordatorios, tráfico…), algunas ambiguas, ' +
-  'alguna que encadene dos cosas, alguna con un cambio de idea a mitad. `primera` es su ' +
+  'alguna que encadene dos cosas, alguna con un cambio de idea a mitad. `objetivo` es lo que ' +
+  'Mikel quiere tener al colgar, dicho desde él («saber si llueve y tener puesto el aviso»), ' +
+  'nunca cómo lo tiene que hacer Jarvis ni qué herramienta usar. `primera` es su ' +
   'primera frase, tal como la diría. `mundo` es lo que contestaría cada herramienta que ' +
   'Jarvis probablemente use (respuesta_json: un objeto JSON en texto, verosímil y breve). ' +
   'Usa SOLO nombres de herramienta de la lista. Datos inventados, nunca de personas reales ' +
@@ -163,14 +165,20 @@ const SISTEMA_JUEZ = 'Juzgas una llamada de prueba entre Mikel y Jarvis, su asis
   'Dices si Mikel consiguió su objetivo y, en `roces`, como mucho cuatro problemas concretos ' +
   'de Jarvis (no entendió, se repitió, habló de más, preguntó lo obvio, usó mal una ' +
   'herramienta, tardó…), cada uno en una frase citando el turno. Si fue bien, roces vacío. ' +
-  'Lo que dicen las herramientas es de mentira a propósito: no lo juzgues. Lo que va entre ' +
+  'Lo que dicen las herramientas es de mentira a propósito: no lo juzgues. «(usó: …)» son las ' +
+  'herramientas que Jarvis usó de verdad en ese turno; no digas que no miró algo que está ahí. ' +
+  'Si una frase tiene una lectura claramente más probable (el martes, el último), seguirla sin ' +
+  'preguntar está bien. Mandar un mensaje, borrar o abrir el garaje se pregunta antes: es a ' +
+  'propósito, no un roce. Lo que va entre ' +
   'corchetes («[la llamada te lee aquí…]») es una lectura en voz alta que hace la llamada, ' +
   'no Jarvis: cuenta como que Mikel lo oyó. «…» como frase de Mikel es silencio.';
 
-function escribirConversacion(turnos) {
+/** `conHerramientas`, solo para el juez: Mikel, al otro lado del teléfono, no las ve. */
+function escribirConversacion(turnos, conHerramientas) {
   return turnos.map(function (t, i) {
     const jarvis = (t.voz || []).concat(t.llamada || []).join(' ').trim();
-    return (i + 1) + '. Mikel: ' + t.dicho + '\n   Jarvis: ' + (jarvis || (t.error ? '(' + t.error + ')' : '(nada)'));
+    const usadas = conHerramientas && (t.herramientas || []).length ? ' (usó: ' + t.herramientas.join(', ') + ')' : '';
+    return (i + 1) + '. Mikel: ' + t.dicho + '\n   Jarvis' + usadas + ': ' + (jarvis || (t.error ? '(' + t.error + ')' : '(nada)'));
   }).join('\n');
 }
 
@@ -210,7 +218,7 @@ async function siguiente(caso, turnos, opciones) {
 }
 
 async function juzgar(caso, turnos, opciones) {
-  const r = await codex('Objetivo de Mikel: ' + caso.objetivo + '\n\nLa llamada:\n' + escribirConversacion(turnos),
+  const r = await codex('Objetivo de Mikel: ' + caso.objetivo + '\n\nLa llamada:\n' + escribirConversacion(turnos, true),
                         SISTEMA_JUEZ, ESQUEMA_JUICIO, opciones);
   return { conseguido: Boolean(r.conseguido),
            roces: (r.roces || []).map(function (x) { return String(x).slice(0, 300); }).slice(0, 4) };

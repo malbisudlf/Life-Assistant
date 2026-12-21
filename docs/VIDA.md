@@ -137,7 +137,7 @@ entero en cada pasada y que el PC se trae con `vida/cerebro_al_pc.ps1`.
 | «Relacionados» | Dos entidades en común, o una rara (en 5 documentos o menos); ordenados por log N/df |
 
 - **Una entidad es nota si sale en dos documentos o más**; la suelta se queda en texto, para
-  que el grafo no se llene de nodos huérfanos. El dueño (`CEREBRO_DUENO`) no es persona: lo
+  que el grafo no se llene de nodos huérfanos. El dueño (`CEREBRO_DUENO`, en `cerebro.env`: nombre completo y de pila, separados por `|`) no es persona: lo
   enlazaría todo con todo.
 - **Que «Deusto» no salga de cuatro maneras**: a Qwen se le pasan las ya conocidas para que
   las escriba igual, y se comparan por `clave()` (sin tildes, artículo ni forma jurídica:

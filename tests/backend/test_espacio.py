@@ -49,7 +49,7 @@ class TestElVigilante:
 
     def test_va_en_el_tick(self):
         import inspect
-        assert "_vigilar_espacio_seguro()" in inspect.getsource(main.ha_brief_tick)
+        assert "paso(_vigilar_espacio_seguro)" in inspect.getsource(main.ha_brief_tick)
 
 
 class TestLaZonaDev:
