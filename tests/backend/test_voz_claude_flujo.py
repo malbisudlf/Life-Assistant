@@ -56,7 +56,7 @@ class TestElBackend:
             {"tipo": "herramienta", "nombre": "mcp__jarvis__agenda"},
             {"tipo": "mensaje"}, {"tipo": "delta", "texto": "Mañana tiene "},
             {"tipo": "delta", "texto": "dentista a las diez."},
-            {"tipo": "fin", "respuesta": "Mañana tiene dentista a las diez.", "modelo": "claude-sonnet-5-5"}]))
+            {"tipo": "fin", "respuesta": "Mañana tiene dentista a las diez.", "modelo": "claude-sonnet-5-6"}]))
         r = client.post("/jarvis/voz", headers=auth_headers, json={"mensaje": "¿qué tengo mañana?"})
         eventos = _sse(r.text)
         assert [t for t, _ in eventos] == ["texto", "herramienta", "texto", "texto", "fin"]
@@ -155,6 +155,6 @@ class TestElServicio:
                                              "--tools --system-prompt-file", escritos.append)
         assert (codigo, error) == (200, None)
         assert escritos == [{"tipo": "delta", "texto": "Hola"},
-                            {"tipo": "fin", "respuesta": "Hola", "modelo": "claude-sonnet-5-5"}]
+                            {"tipo": "fin", "respuesta": "Hola", "modelo": "claude-sonnet-5-6"}]
         assert visto["entrada"] == "hola" and "hola" not in visto["args"]
         assert servicio.turno_flujo({"turno": "x", "prompt": "hola"}, "", escritos.append)[0] == 400

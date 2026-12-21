@@ -1159,7 +1159,7 @@ cuando puedas» metido en la agenda es ruido, y en Ideas se queda olvidado. Es l
 ## El chat con Claude Code
 
 El chat escrito del dashboard puede pensarlo una **sesión normal de Claude Code** en
-`caja` —tu suscripción, Sonnet 5.5, la misma familia que contesta el teléfono— en vez
+`caja` —tu suscripción, Sonnet 5.6, la misma familia que contesta el teléfono— en vez
 del bucle de OpenAI. Se enciende con `JARVIS_MOTOR_CHAT=claude` (por defecto `openai`).
 El chat y Telegram (notas de voz incluidas, ver `docs/TELEGRAM.md`). El Atajo sigue con
 OpenAI.
@@ -1219,7 +1219,7 @@ cp chat/env.example ~/jarvis-chat/.env && chmod 600 ~/jarvis-chat/.env   # y rel
 cp chat/jarvis-claude.service ~/.config/systemd/user/
 loginctl enable-linger "$USER"        # para que corra sin sesión abierta
 systemctl --user daemon-reload && systemctl --user enable --now jarvis-claude
-curl -s http://172.17.0.1:3340/salud  # {"ok": true, "modelo": "claude-sonnet-5-5"}
+curl -s http://172.17.0.1:3340/salud  # {"ok": true, "modelo": "claude-sonnet-5-6"}
 ```
 
 Y en `backend/.env`: `JARVIS_MOTOR_CHAT=claude`, `JARVIS_CLAUDE_URL`,

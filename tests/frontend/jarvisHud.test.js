@@ -22,7 +22,7 @@ describe("estadoHud", () => {
 describe("nombreModelo", () => {
   it("traduce los ids de Claude y deja lo demás tal cual", () => {
     expect(nombreModelo("claude-opus-5-5")).toBe("Opus 5.5");
-    expect(nombreModelo("claude-sonnet-5-5")).toBe("Sonnet 5.5");
+    expect(nombreModelo("claude-sonnet-5-6")).toBe("Sonnet 5.6");
     expect(nombreModelo("gpt-5-mini")).toBe("gpt-5-mini");
     expect(nombreModelo("")).toBe("");
     expect(nombreModelo(undefined)).toBe("");
@@ -32,17 +32,17 @@ describe("nombreModelo", () => {
 describe("motorEsperado", () => {
   it("dice lo pedido mientras no haya turnos", () => {
     expect(motorEsperado({ potente: true })).toEqual({ nombre: "Opus 5.5", nota: "" });
-    expect(motorEsperado({ potente: false })).toEqual({ nombre: "Sonnet 5.5", nota: "" });
+    expect(motorEsperado({ potente: false })).toEqual({ nombre: "Sonnet 5.6", nota: "" });
   });
 
   it("si se pidió potencia y contestó otro, el servicio no está actualizado y se dice", () => {
-    const r = motorEsperado({ potente: true, ultimo: { motor: "claude", modelo: "claude-sonnet-5-5", potente: true } });
-    expect(r.nombre).toBe("Sonnet 5.5");
+    const r = motorEsperado({ potente: true, ultimo: { motor: "claude", modelo: "claude-sonnet-5-6", potente: true } });
+    expect(r.nombre).toBe("Sonnet 5.6");
     expect(r.nota).toMatch(/caja/);
   });
 
   it("un turno viejo sin potencia no cuenta como prueba de nada", () => {
-    const r = motorEsperado({ potente: true, ultimo: { motor: "claude", modelo: "claude-sonnet-5-5", potente: false } });
+    const r = motorEsperado({ potente: true, ultimo: { motor: "claude", modelo: "claude-sonnet-5-6", potente: false } });
     expect(r).toEqual({ nombre: "Opus 5.5", nota: "" });
   });
 

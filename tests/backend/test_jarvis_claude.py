@@ -278,7 +278,7 @@ class TestElServicio:
         assert "--strict-mcp-config" in args and args[args.index("--mcp-config") + 1] == "mcp.json"
         assert args[args.index("--allowedTools") + 1] == "mcp__jarvis"
         assert args[args.index("--permission-mode") + 1] == "dontAsk"
-        assert args[args.index("--model") + 1] == "claude-sonnet-5-5"
+        assert args[args.index("--model") + 1] == "claude-sonnet-5-6"
         assert "--restricted" in args
         assert not any("dangerously" in a or "bypass" in a for a in args)
 
@@ -294,8 +294,8 @@ class TestElServicio:
         """Solo se acepta el potente; cualquier otro pedido sale con el de siempre."""
         servicio = _servicio(monkeypatch)
         assert servicio.elegir_modelo("claude-opus-5-5") == "claude-opus-5-5"
-        assert servicio.elegir_modelo("") == servicio.elegir_modelo(None) == "claude-sonnet-5-5"
-        assert servicio.elegir_modelo("cualquier-otro") == "claude-sonnet-5-5"
+        assert servicio.elegir_modelo("") == servicio.elegir_modelo(None) == "claude-sonnet-5-6"
+        assert servicio.elegir_modelo("cualquier-otro") == "claude-sonnet-5-6"
         sistema = tmp_path / "s.txt"
         sistema.write_text("Eres Jarvis")
         args = servicio.comando("mcp.json", str(sistema), "--tools", "claude-opus-5-5")
@@ -329,7 +329,7 @@ class TestElServicio:
         codigo, datos = servicio.turno({"turno": TURNO, "prompt": "hola", "sistema": "Eres Jarvis"},
                                        "--tools --system-prompt-file")
         assert (codigo, datos["respuesta"]) == (200, "Hola")
-        assert datos["modelo"] == "claude-sonnet-5-5"
+        assert datos["modelo"] == "claude-sonnet-5-6"
         # El mensaje entra por la entrada estándar, no como argumento.
         assert visto["input"] == "hola" and "hola" not in visto["args"]
         assert visto["cwd"] == str(tmp_path)

@@ -38,7 +38,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 TOKEN      = os.environ.get("JARVIS_CLAUDE_TOKEN", "")
 MCP_URL    = os.environ.get("JARVIS_MCP_URL", "").rstrip("/")
 MCP_TOKEN  = os.environ.get("JARVIS_MCP_CHAT_TOKEN", "")
-MODELO     = os.environ.get("JARVIS_CLAUDE_MODELO", "claude-sonnet-5-5")
+MODELO     = os.environ.get("JARVIS_CLAUDE_MODELO", "claude-sonnet-5-6")
 # El que pide la «potencia máxima» de la vista de Jarvis. Es el único otro que se acepta:
 # el cuerpo lo escribe el backend, pero un modelo arbitrario por HTTP no aporta nada.
 MODELO_POTENTE = os.environ.get("JARVIS_CLAUDE_MODELO_POTENTE", "claude-opus-5-5")

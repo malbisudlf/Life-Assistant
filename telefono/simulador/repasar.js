@@ -51,7 +51,7 @@ function opciones(argv) {
   const casa = os.homedir();
   const o = { horas: 24, trabajo: path.join(casa, 'telefono-jarvis'), sesiones: '',
               salida: path.join(casa, 'telefono-repaso'), backend: 'http://127.0.0.1:8080',
-              modelo: 'claude-sonnet-5-5', pensar: false, avisar: false, json: false,
+              modelo: 'claude-sonnet-5-6', pensar: false, avisar: false, json: false,
               aprender: false, dias: 30,
               simulador: path.join(casa, 'telefono-simulador') };
   for (let i = 0; i < argv.length; i++) {

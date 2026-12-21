@@ -13,7 +13,7 @@ const VOZ = '[VOICE CALL CONTEXT]\nThis query comes via voice call. Include 🗣
 const PREG = '¿Qué tengo mañana por la mañana?';
 function nueva() {
   const id = randomUUID();
-  const args = ['--dangerously-skip-permissions', '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--model', 'claude-sonnet-5-5', '--session-id', id];
+  const args = ['--dangerously-skip-permissions', '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--model', 'claude-sonnet-5-6', '--session-id', id];
   return sesionViva.crear({ args, env, bin: process.env.HOME + '/.local/bin/claude' });
 }
 const cabeza = () => `[DEVICE IDENTITY]\n${DEVICE}\n[END DEVICE IDENTITY]\n\n` + VOZ;

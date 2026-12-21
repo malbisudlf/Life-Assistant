@@ -39,7 +39,7 @@ export function nombreModelo(id) {
  *  pedido, corregido con lo que dijo el último turno (si pidió potencia y el servicio
  *  contestó con otro, es que no está actualizado, y se dice). */
 export function motorEsperado({ potente, ultimo } = {}) {
-  const pedido = potente ? "Opus 5.5" : "Sonnet 5.5";
+  const pedido = potente ? "Opus 5.5" : "Sonnet 5.6";
   if (!ultimo) return { nombre: pedido, nota: "" };
   if (ultimo.motor === "openai") return { nombre: pedido, nota: "El último turno lo contestó el respaldo" };
   const real = nombreModelo(ultimo.modelo);

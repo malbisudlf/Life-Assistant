@@ -48621,7 +48621,7 @@ def _mcp_telefono_hay_ajeno(sesion: str) -> bool:
 
 # ── El chat con Claude Code ───────────────────────────────────────────────────
 # El chat escrito del dashboard, pensado por una sesión de Claude Code en `caja` (tu
-# suscripción, Sonnet 5.5) en vez de por el bucle de OpenAI. Las piezas:
+# suscripción, Sonnet 5.6) en vez de por el bucle de OpenAI. Las piezas:
 #
 #   /jarvis ──▶ chat/jarvis_claude.py (en `caja`) ──▶ claude -p ──▶ /mcp/chat ──▶ herramientas
 #
