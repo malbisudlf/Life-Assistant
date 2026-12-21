@@ -2589,7 +2589,7 @@ nada que compilar), así que la imagen se reconstruye con red.
 - `/corpus` es una carpeta de caja con permiso 700; los ficheros van 644 porque el contenedor es
   root y quien los recoge, no.
 
-**Tests:** `voice-app/test/parche59.test.js` (35, los dos bucles de punta a punta con la sesión de
+**Tests:** `voice-app/test/parche59.test.js` (37, los dos bucles de punta a punta con la sesión de
 audio de verdad) y `claude-api-server/test/parche59.test.js` (5, en Linux). Con el Claude real y
 herramientas de mentira, ocho casos de ocho.
 

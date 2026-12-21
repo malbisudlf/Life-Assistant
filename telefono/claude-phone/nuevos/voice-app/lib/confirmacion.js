@@ -265,6 +265,12 @@ async function resolverConfirmacion(pendiente, transcript, c) {
   const log = c.log || function () {};
   const contexto = (pendiente.pregunta || '') + ' ' + (pendiente.frase || '');
   let respuesta = siONo(transcript, contexto);
+  // Parche 59: lo que ofrece el saludo no lo ha pedido él. Si contesta con una frase, venía
+  // a otra cosa: ni segunda escucha (un segundo más) ni insistirle.
+  if (!respuesta && pendiente.deSaludo && normalizar(transcript).split(' ').length > 3) {
+    log('CONFIRMAR: ' + pendiente.id + ' era del saludo y pide otra cosa');
+    return { resuelta: false, interrumpio: false, pendiente: null, aviso: '' };
+  }
   if (!respuesta) {
     const otro = await segundaEscucha(c, log);
     if (otro) {
