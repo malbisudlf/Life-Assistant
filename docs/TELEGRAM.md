@@ -198,8 +198,10 @@ turno destila igual que en el chat.
 - Se baja con **tope** (`MAX_AUDIO_BYTES`: se mira el tamaño que declara Telegram antes de
   pedir nada, y se cuenta lo que se lee). La ruta que devuelve `getFile` se valida antes
   de pegarla a la URL.
-- **Whisper pasa por el limitador** (`_check_rate("telegram_audio", …)`, con
-  `AUDIO_MAX_REQUESTS`): es de pago. El turno de texto, por el mismo cubo que `/jarvis` y
+- **La transcribe el oído de jacobo** (`_transcribir_oido`), que no cuesta nada y no tiene
+  reserva de pago: si jacobo no contesta (de noche está apagado), la nota no se escucha y
+  Jarvis pide que se le escriba. Pasa por el limitador (`_check_rate("telegram_audio", …)`,
+  con `AUDIO_MAX_REQUESTS`). El turno de texto, por el mismo cubo que `/jarvis` y
   el Atajo.
 - Si te hablaron por voz, **se contesta con voz**: el turno va con `voz: true` (frases
   cortas, sin markdown) y la respuesta sale como nota, con lo que entendió y lo que dice
@@ -208,8 +210,7 @@ turno destila igual que en el chat.
   (`JARVIS_MOTOR_CHAT=claude`): `_jarvis_chat(..., voz_con_claude=True)`, con el prompt
   de voz en `_sistema_chat(voz=True)`. Es la excepción a «la voz va a OpenAI», que existe
   porque arrancar Claude Code cuesta segundos y en una llamada se oyen; aquí nadie espera
-  en directo. Pedido por Mikel el 2026-10-25. Lo que sigue en OpenAI es la
-  **transcripción** (Whisper): Claude Code no escucha audio.
+  en directo. Pedido por Mikel el 2026-10-25.
 - **El orden es el de las notas** (`_VOZ_ORDEN_NOTAS`): **Fish delante y Azure detrás**,
   al revés que en la llamada, porque aquí nadie espera en directo y la calidad se nota (ver
   «Fish Audio, de reserva» en `docs/JARVIS_VOZ.md`).
@@ -309,5 +310,5 @@ Lo mismo que el chat: los turnos van por OpenAI, o por Claude Code con
 `JARVIS_MOTOR_CHAT=claude` (también las notas de voz), y se apuntan con boca `telegram`.
 Con Claude Code los paga la suscripción, y cuentan contra el mismo límite que el teléfono,
 el chat del dashboard y el programador.
-Una nota de voz suma Whisper (~0,006 €/min) y la síntesis (Fish o Azure, dentro de sus
-niveles gratuitos para este uso).
+Una nota de voz suma la síntesis (Fish o Azure, dentro de sus niveles gratuitos para este
+uso); transcribirla no cuesta: la escucha jacobo.

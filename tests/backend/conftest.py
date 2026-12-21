@@ -289,6 +289,8 @@ def _limpiar_estado():
     main._ultima_vigilancia_sistema = 0.0
     main._ultima_vigilancia_gemelos = 0.0
     main._ultima_vigilancia_espacio = 0.0
+    main._ultima_vigilancia_migraciones = 0.0
+    main._sin_ruta.clear()
     main._ultimo_latido = 0.0
     main._latido_fallo_dicho = False
     main._token_por_query_visto.clear()

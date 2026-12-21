@@ -587,10 +587,6 @@ BRIEF_FT_MAX = int(os.getenv("BRIEF_FT_MAX", "8"))
 # cargan en memoria lo que mande el cliente: la VM de Fly tiene 1 GB y bastan unos
 # pocos cuerpos grandes en paralelo para tumbarla.
 MAX_AUDIO_BYTES    = int(os.getenv("MAX_AUDIO_BYTES",    str(8 * 1024 * 1024)))
-# Para estimar cuánto dura una nota de voz sin decodificarla: el navegador graba en
-# Opus/WebM a unos 24 kbit/s, o sea ~3 KB por segundo. Solo se usa para la contabilidad
-# de gasto, donde una estimación declarada vale; nunca para decidir nada.
-AUDIO_BYTES_POR_SEGUNDO = float(os.getenv("AUDIO_BYTES_POR_SEGUNDO", "3000"))
 MAX_INGEST_BYTES   = int(os.getenv("MAX_INGEST_BYTES",   str(4 * 1024 * 1024)))
 # El formulario que manda Twilio al descolgar son unos pocos campos de texto (CallSid,
 # From, To...); nunca ha llegado a los KB. El tope es generoso de todos modos porque es
@@ -5747,7 +5743,6 @@ CAJA_REINICIABLES = {
     "voice-app":   "la centralita (se corta la llamada en curso)",
     "levantar":    "lo que esté caído del stack",
 }
-_CAJA_ID = re.compile(r"^[0-9a-f]{32}$")
 _CAJA_IP = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b")
 # Lo que tiene pinta de clave en una línea de log: no se le dice a nadie en voz alta.
 _CAJA_CLAVE = re.compile(r"(?i)(bearer\s+|token[=:]\s*|key[=:]\s*|secret[=:]\s*)\S+|"
@@ -14285,6 +14280,34 @@ def marcar_despertar(request: Request, background_tasks: BackgroundTasks,
     return {**_senal_despertar(etiqueta), "alarma": alarma}
 
 
+# Un tick normal son 1-3 s. El 2026-12-17 uno tardó 187 y el registro solo decía «POST
+# /ha/brief-tick tardó 187234 ms»: con veinte pasos en fila, saber cuál fue era adivinar.
+TICK_LENTO_S = 8
+
+
+class _CronoTick:
+    """Corre los pasos del tick y apunta cuánto tarda cada uno."""
+
+    def __init__(self):
+        self.tramos: list = []
+
+    def __call__(self, paso) -> dict:
+        inicio = time.monotonic()
+        try:
+            return paso()
+        finally:
+            self.tramos.append((getattr(paso, "__name__", "?").strip("_"),
+                                time.monotonic() - inicio))
+
+    def decir_si_fue_lento(self) -> None:
+        total = sum(t for _, t in self.tramos)
+        if total < TICK_LENTO_S:
+            return
+        peores = sorted(self.tramos, key=lambda x: -x[1])[:3]
+        logger.warning("Tick lento (%.0f s): %s", total,
+                       ", ".join(f"{n} {t:.1f} s" for n, t in peores))
+
+
 @app.post("/ha/brief-tick")
 def ha_brief_tick(request: Request, token: str = ""):
     """El reloj de respaldo, que sondea HA cada pocos minutos.
@@ -14312,39 +14335,42 @@ def ha_brief_tick(request: Request, token: str = ""):
     # así que una excepción suelta aquí dejaba sin entregar TODOS los recordatorios
     # vencidos mientras durase la avería, y en silencio — el 500 del tick solo lo veía
     # Home Assistant.
+    paso = _CronoTick()
     previos = {# El lugar primero: las llegadas y salidas apuntan avisos, y el despacho de
                # este mismo tick decide con el lugar ya al día qué sale y qué espera.
-               **_procesar_lugar_seguro(),
-               **_avisar_reloj_seguro(), **_vigilar_espera_sueno_seguro(),
-               **_vigilar_ingesta_seguro(), **_vigilar_gemelos_seguro(),
-               **_vigilar_espacio_seguro(), **_vigilar_servicios_seguro(),
-               **_vigilar_sistema_seguro(), **_hablar_seguro(), **_correr_reglas_seguro(),
+               **paso(_procesar_lugar_seguro),
+               **paso(_avisar_reloj_seguro), **paso(_vigilar_espera_sueno_seguro),
+               **paso(_vigilar_ingesta_seguro), **paso(_vigilar_gemelos_seguro),
+               **paso(_vigilar_espacio_seguro), **paso(_vigilar_migraciones_seguro),
+               **paso(_vigilar_servicios_seguro),
+               **paso(_vigilar_sistema_seguro), **paso(_hablar_seguro), **paso(_correr_reglas_seguro),
                # Moodle antes del despacho: sus avisos salen en este mismo tick.
-               **_moodle_tick_seguro(),
+               **paso(_moodle_tick_seguro),
                # La alarma del entreno temprano, si el calendario dice que mañana toca.
-               **_alarma_entreno_seguro(),
+               **paso(_alarma_entreno_seguro),
                # El turno de noche va aquí y no en un reloj propio: este tick es el único
                # que corre a las tres de la mañana. Su guarda de hora está dentro.
-               **_turno_noche_seguro(),
+               **paso(_turno_noche_seguro),
                # La llamada del permiso de despliegue que se aplazó porque dormías: el
                # tick es lo único que pasa cuando te despiertas sin que nadie más llame.
-               **_retomar_llamada_despliegue_segura(),
+               **paso(_retomar_llamada_despliegue_segura),
                # El WhatsApp programado que el puente no pudo mandar, para contártelo.
-               **_avisar_whatsapp_programados_seguro(),
+               **paso(_avisar_whatsapp_programados_seguro),
                # Los recados: la siguiente llamada de un asunto, o preguntarte si se hace.
-               **_recados_tick_seguro(),
+               **paso(_recados_tick_seguro),
                # Las misiones: respuestas recogidas, plazos y, como mucho, un paso (en su hilo).
-               **_misiones_tick_seguro(),
+               **paso(_misiones_tick_seguro),
                # La anticipación: aprender una vez al día y, si toca, proponer lo de siempre.
-               **_anticipa_tick_seguro(),
+               **paso(_anticipa_tick_seguro),
                # Lunes y jueves: la llamada con lo fuera de lo común del calendario.
-               **_agenda_rara_seguro(),
+               **paso(_agenda_rara_seguro),
                # El pódcast de la mañana, por Telegram, cuando ya hay de qué hablar.
-               **_podcast_seguro()}
-    avisos  = {**_despachar_recordatorios(), **previos, **_informe_semanal_seguro(),
+               **paso(_podcast_seguro)}
+    avisos  = {**paso(_despachar_recordatorios), **previos, **paso(_informe_semanal_seguro),
                # Y detrás del despacho: lo que el móvil no haya recogido a tiempo se
                # rescata por correo, para que cambiar de canal no pierda avisos.
-               **_rescatar_avisos_seguro()}
+               **paso(_rescatar_avisos_seguro)}
+    paso.decir_si_fue_lento()
     ahora  = _ahora_local()
     if (ahora.hour, ahora.minute) < HORA_TOPE:
         return {"enviado": False, "motivo": "aún no es la hora tope", **avisos}
@@ -15191,6 +15217,24 @@ def _migraciones_del_repo():
                   if isinstance(f, dict) and str(f.get("name", "")).endswith(".sql")), None
 
 
+def _migraciones_aplicadas():
+    """Las filas de `migraciones_aplicadas`. Devuelve (lista, motivo_del_fallo)."""
+    try:
+        r = http.get(MIGRACIONES_URL, headers=supabase_headers(),
+                     params={"select": "nombre,aplicada", "order": "nombre.asc"})
+    except requests.RequestException:
+        return None, "Supabase no responde"
+    if r.status_code == 404:
+        return None, f"falta aplicar la migración {MIGRACION_DEL_REGISTRO}"
+    if r.status_code >= 300:
+        logger.warning("Migraciones: migraciones_aplicadas devolvió %s", r.status_code)
+        return None, f"Supabase devolvió {r.status_code}"
+    try:
+        return r.json() or [], None
+    except ValueError:
+        return None, "Supabase devolvió algo que no es JSON"
+
+
 @app.get("/dev/bd")
 def dev_bd(credentials: HTTPAuthorizationCredentials = Depends(verify_token)):
     """Qué hay en la base de datos y qué migraciones faltan por aplicar.
@@ -15201,25 +15245,9 @@ def dev_bd(credentials: HTTPAuthorizationCredentials = Depends(verify_token)):
     lo enseña el mismo día, cruzando lo que hay en el repositorio con lo que declara la
     tabla `migraciones_aplicadas`.
     """
-    def aplicadas():
-        try:
-            r = http.get(MIGRACIONES_URL, headers=supabase_headers(),
-                         params={"select": "nombre,aplicada", "order": "nombre.asc"})
-        except requests.RequestException:
-            return None, "Supabase no responde"
-        if r.status_code == 404:
-            return None, f"falta aplicar la migración {MIGRACION_DEL_REGISTRO}"
-        if r.status_code >= 300:
-            logger.warning("Zona dev (bd): migraciones_aplicadas devolvió %s", r.status_code)
-            return None, f"Supabase devolvió {r.status_code}"
-        try:
-            return r.json() or [], None
-        except ValueError:
-            return None, "Supabase devolvió algo que no es JSON"
-
     with ThreadPoolExecutor(max_workers=8) as pool:
         tarea_repo   = pool.submit(_migraciones_del_repo)
-        tarea_tabla  = pool.submit(aplicadas)
+        tarea_tabla  = pool.submit(_migraciones_aplicadas)
         tarea_esp    = pool.submit(_espacio_bd)
         conteos      = list(pool.map(_contar_tabla, TABLAS_CONOCIDAS))
         del_repo, motivo_repo   = tarea_repo.result()
@@ -19664,6 +19692,55 @@ def _vigilar_espacio_seguro() -> dict:
         return {}
 
 
+# ── Migraciones que se quedaron sin aplicar ──────────────────────────────────
+# Se pegan a mano en el editor SQL de Supabase, así que se olvidan. La pestaña Base de
+# datos de la zona dev ya dice cuáles faltan, pero hay que ir a mirarla: la anticipación
+# estuvo encendida y sin tablas desde el 15 de noviembre de 2026 y las misiones desde el
+# 30, y lo único que lo decía era un WARNING por arranque (el vigilante solo lee ERROR).
+REGLA_MIGRACIONES    = "migraciones"
+MIGRACIONES_CADA_H   = 12
+_ultima_vigilancia_migraciones = 0.0
+
+
+def _vigilar_migraciones() -> dict:
+    """Dos veces al día: lo que hay en `supabase/migrations/` y no consta como aplicado."""
+    global _ultima_vigilancia_migraciones
+    if (not SUPABASE_URL or "/" not in JARVIS_REPO
+            or time.time() - _ultima_vigilancia_migraciones < MIGRACIONES_CADA_H * 3600):
+        return {}
+    _ultima_vigilancia_migraciones = time.time()
+    del_repo, _ = _migraciones_del_repo()
+    filas, _    = _migraciones_aplicadas()
+    # No saberlo no es que falten: sin una de las dos listas, callar.
+    if del_repo is None or filas is None:
+        return {}
+    puestas = {f.get("nombre") for f in filas}
+    # Las de hoy se dejan: se acaban de mergear y puede estar pegándolas ahora mismo.
+    hoy    = _ahora_local().strftime("%Y%m%d")
+    faltan = [n for n in del_repo if n not in puestas and n[:8] < hoy]
+    if not faltan:
+        return {}
+    logger.warning("Migraciones sin aplicar: %s", ", ".join(faltan))
+    cuantas = "una migración" if len(faltan) == 1 else f"{len(faltan)} migraciones"
+    texto = (f"Falta aplicar {cuantas} en Supabase: {', '.join(faltan)}. Hasta entonces, "
+             f"lo que depende de ellas no funciona.")[:RECORDATORIO_MAX_TEXTO]
+    # La huella son las que faltan: con las mismas se calla lo que dure la memoria de avisos.
+    apuntado = _apuntar_aviso(REGLA_MIGRACIONES, texto, prioridad=PRIO_NORMAL,
+                              id=str(uuid.uuid5(uuid.NAMESPACE_URL,
+                                                f"life-assistant:migraciones:{hoy}:{','.join(faltan)}")),
+                              huella=",".join(faltan))
+    return {"migraciones_sin_aplicar": len(faltan),
+            **({"aviso_migraciones": True} if apuntado else {})}
+
+
+def _vigilar_migraciones_seguro() -> dict:
+    try:
+        return _vigilar_migraciones()
+    except Exception:
+        logger.exception("Migraciones: fallo inesperado en el tick")
+        return {}
+
+
 # ── Lo que sostiene a Jarvis: si se cae, te llama ────────────────────────────
 # El 2026-11-03 jacobo se cayó y nadie dijo nada: las llamadas siguieron funcionando con
 # OpenAI, solo que cada vez más lentas, y Mikel lo supo un día después, por lo lento que
@@ -21010,9 +21087,22 @@ def _huella_salir(ev: dict) -> str:
     return f"salir:{_id_evento_corto(ev.get('id') or '')}:{ev['ini'].strftime('%Y%m%dT%H%M')}"
 
 
+# Los sitios a los que Maps ha dicho que no sabe ir (un despacho, una puerta de embarque):
+# destino → cuándo lo dijo. Sin apuntarlo, el tick lo volvía a preguntar cada cinco
+# minutos las tres horas que dura la ventana: 36 consultas de pago por cita, todas en vano.
+SIN_RUTA_TTL_S = 6 * 3600
+_sin_ruta: dict = {}
+# El «sitio» de una reunión en línea es su enlace: ahí no se va en coche.
+_SITIO_EN_LINEA = re.compile(r"^\s*(https?://|(www\.)?(meet\.google|zoom|teams\.microsoft)\.\w|"
+                             r"(reuni[oó]n de )?microsoft teams\b)", re.I)
+
+
 def _hora_salida(destino: str, cuando_iso: str, origen: str = "") -> Optional[datetime]:
     """A qué hora hay que salir para llegar, según el tráfico de ahora. None si no se pudo."""
-    if not GOOGLE_MAPS_API_KEY or not destino:
+    if not GOOGLE_MAPS_API_KEY or not destino or _SITIO_EN_LINEA.match(destino):
+        return None
+    clave, ahora = destino.strip().lower(), time.time()
+    if ahora - _sin_ruta.get(clave, 0) < SIN_RUTA_TTL_S:
         return None
     try:
         r = get_departure_time(DepartureRequest(destination=destino[:500],
@@ -21020,6 +21110,12 @@ def _hora_salida(destino: str, cuando_iso: str, origen: str = "") -> Optional[da
                                                 origin=origen[:500]), credentials=None)
         return datetime.fromisoformat(r["departure_iso"])
     except Exception as e:
+        # Solo el 400, que es Maps contestando que ese sitio no lo encuentra. Una caída o
+        # la cuota (502) sí se reintenta en el tick siguiente.
+        if isinstance(e, HTTPException) and e.status_code == 400:
+            for viejo in [k for k, t in _sin_ruta.items() if ahora - t >= SIN_RUTA_TTL_S]:
+                _sin_ruta.pop(viejo, None)
+            _sin_ruta[clave] = ahora
         logger.warning("Reglas: no se pudo calcular la salida a '%s' (%s)", destino[:40], e)
         return None
 
@@ -52816,8 +52912,8 @@ def _telegram_bajar(ruta: str, tope: int = 0) -> Optional[bytes]:
 
 
 def _telegram_nota(voz: dict) -> None:
-    """Una nota de voz: se baja (con tope), se transcribe con Whisper (de pago: con su
-    limitador) y se contesta con voz, que es como le han hablado."""
+    """Una nota de voz: se baja (con tope), la transcribe el oído de jacobo (sin reserva de
+    pago) y se contesta con voz, que es como le han hablado."""
     demasiado = "La nota es demasiado larga para mí, señor. Pártala en dos, si es tan amable."
     if int(voz.get("file_size") or 0) > MAX_AUDIO_BYTES:
         _telegram_mandar(demasiado)
@@ -52843,9 +52939,6 @@ def _telegram_nota(voz: dict) -> None:
         return
     try:
         texto = _transcribir_oido(audio, "audio/ogg")
-    except HTTPException as e:
-        _telegram_mandar(f"No he podido escucharla: {_detalle_http(e)}")
-        return
     except Exception as e:   # noqa: BLE001
         logger.error("Telegram: el oído falló (%s)", e)
         _telegram_mandar("No he podido escuchar la nota, señor: jacobo no contesta. Pruebe por escrito.")
