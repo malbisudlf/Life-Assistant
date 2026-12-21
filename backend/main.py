@@ -25968,7 +25968,7 @@ _MISION_LEER = frozenset({
     "series_versiones", "indexadores_estado", "whatsapp_chats", "whatsapp_leer",
     "whatsapp_pendientes", "whatsapp_programados", "llamadas_a_otros", "recados",
     "vida_buscar", "investigaciones", "buscar_documentos", "leer_documento", "github_prs",
-    "camaras_detecciones", "camaras_mirar", "trafico", "simular_finanzas",
+    "camaras_detecciones", "camaras_mirar", "trafico", "parking_deusto", "simular_finanzas",
     "buscar_en_internet", "leer_pagina",
 })
 # Lo que puede HACER sin preguntar: nada de esto sale de tu móvil, tus notas o tu cola de
@@ -27399,6 +27399,57 @@ def _proxima_cita_con_sitio(ventana_min: int) -> Optional[dict]:
         if sitio and ahora < ev["ini"] <= ahora + timedelta(minutes=ventana_min):
             return ev
     return None
+
+
+# ── PARKING DE DEUSTO (2026-12-21) ──────────────────────────────────────────────────────
+# «¿Puedo aparcar en Deusto?». El portal del alumnado enseña un marcador en directo que es
+# una página pública de la universidad, sin login: `parking.deusto.es` (ASP.NET, se
+# refresca cada 5 s). Cada cifra es una imagen `images/numberN.png`: N de 0 a 9 es el
+# dígito y cualquier otro (`number57.png`) es una casilla en blanco. `UpdatePanel1` es el
+# Parking General, el que abre la tarjeta universitaria; `UpdatePanel2`, el de DBS.
+# Solo vuelven dos números: nada de texto ajeno.
+PARKING_DEUSTO_URL     = "https://parking.deusto.es/"
+PARKING_DEUSTO_CACHE_S = 30
+_parking_deusto_cache: dict = {}
+
+
+def _parking_deusto_cifra(html: str, panel: str):
+    m = re.search(rf'id="{panel}"(.*?)</div>', html, re.S)
+    if not m:
+        return None
+    digitos = "".join(n for n in re.findall(r"images/number(\d+)\.png", m.group(1))
+                      if len(n) == 1)
+    return int(digitos) if digitos else 0
+
+
+def _j_parking_deusto() -> dict:
+    ahora = time.time()
+    if _parking_deusto_cache.get("hasta", 0) > ahora:
+        return _parking_deusto_cache["dato"]
+    try:
+        r = http.get(PARKING_DEUSTO_URL, timeout=8)
+    except Exception as e:
+        return {"ok": False, "error": f"La web del parking de Deusto no contesta ({type(e).__name__})."}
+    if r.status_code != 200:
+        return {"ok": False, "error": f"La web del parking de Deusto da error {r.status_code}."}
+    html = r.text or ""
+    general = _parking_deusto_cifra(html, "UpdatePanel1")
+    dbs     = _parking_deusto_cifra(html, "UpdatePanel2")
+    if general is None:
+        return {"ok": False, "error": "La web del parking de Deusto ha cambiado: no encuentro el marcador."}
+    if general == 0:
+        frase = "El parking general de Deusto está lleno."
+    elif general == 1:
+        frase = "Queda una plaza en el parking general de Deusto."
+    else:
+        frase = f"Quedan {general} plazas en el parking general de Deusto."
+    if general <= 5 and general:
+        frase += " Va justo."
+    dato = {"ok": True, "general": general, "dbs": dbs, "frase": frase,
+            "nota": "General es el que abre su tarjeta universitaria; DBS es el de Deusto "
+                    "Business School. Es en directo: dentro de 20 minutos puede ser otro."}
+    _parking_deusto_cache.update(hasta=ahora + PARKING_DEUSTO_CACHE_S, dato=dato)
+    return dato
 
 
 def _j_trafico(destino: str = "", origen: str = "") -> dict:
@@ -45268,6 +45319,17 @@ _JARVIS_HERRAMIENTAS = {
         "parametros":  {"panel": {"type": "string", "description": "Parte del título; vacío = todos."}},
         "obligatorios": [],
     },
+    "parking_deusto": {
+        "confirmar":   False,
+        "fn":          _j_parking_deusto,
+        "descripcion": "Las plazas libres AHORA en el parking de la Universidad de Deusto "
+                       "(Bilbao), del marcador en directo del portal del alumnado. `general` es "
+                       "el Parking General, el que abre su tarjeta universitaria: es el que "
+                       "importa para «¿puedo aparcar en Deusto?», «¿hay sitio en la uni?», "
+                       "«¿cuántas plazas quedan?». `dbs` es el de Deusto Business School. "
+                       "`frase` ya viene lista para decirla.",
+        "parametros":  {},
+    },
     "trafico": {
         "confirmar":   False,
         "fn":          _j_trafico,
@@ -47635,6 +47697,8 @@ _TRAS_AJENO_SE_PUEDE = frozenset({
     "turno_de_noche", "errores", "jobs", "contar_revision", "respuesta_notificacion",
     "mis_reglas", "mis_vigilancias", "mis_recordatorios", "mis_alarmas", "mis_patrones",
     "casa_dispositivos", "casa_leer", "pc_ventanas", "pc_pantalla",
+    # 2026-12-21: dos números del marcador público de la universidad.
+    "parking_deusto",
     # 2026-11-21: mirar los botones, y pintar encima o guiar: lo peor es una marca torcida
     # que él ve. Pulsar y rellenar no: van por `_AJENO_SI_LO_PIDES`.
     "pc_elementos", "pc_dibujar", "pc_tutorial", "pc_diagrama", "pc_traza", "pc_tabla",
@@ -48097,6 +48161,8 @@ _MCP_SERVIDOR_SOLO_LECTURA = {
     # 2026-11-12: el tráfico en directo. Minutos, kilómetros y nombres de carretera de
     # Google. De una cita solo dice la hora, no el título (que puede ser de otro).
     "trafico",
+    # 2026-12-21: las plazas del parking de Deusto. Dos números, nada escrito por nadie.
+    "parking_deusto",
 }
 # `buscar_documentos` y `leer_documento` se quedan fuera a propósito: traen texto escrito
 # por terceros (un PDF que te mandaron), y al otro lado de esta llamada hay una sesión con
@@ -50885,6 +50951,7 @@ _JARVIS_RELLENOS = {
     "borrar_evento":      "Voy con el calendario.",
     "clima":              "Miro el tiempo.",
     "trafico":            "Miro el tráfico.",
+    "parking_deusto":     "Miro el parking de la uni.",
     "hud_panel":          "Lo pongo en pantalla.",
     "hud_quitar":         "Despejo la pantalla.",
     "salud":              "Miro tus datos de salud.",

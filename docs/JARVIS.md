@@ -2107,6 +2107,20 @@ era la factura. Ahora se mide solo (tabla `jarvis_gasto`, migración `20260903_g
   ha colado delante del prompt. Sale en el panel ⚙ al lado del total.
 
 
+## El parking de Deusto: `parking_deusto` (2026-12-21)
+
+«Jarvis, ¿puedo aparcar en Deusto?» → «Quedan 20 plazas en el parking general de Deusto.»
+El marcador en directo del portal del alumnado es una página pública, sin login:
+`parking.deusto.es` (ASP.NET, se refresca cada 5 s). Cada cifra es una imagen
+`images/numberN.png`, donde N de 0 a 9 es el dígito y cualquier otro (`number57.png`) la
+casilla en blanco. `UpdatePanel1` es el Parking General, el de la tarjeta universitaria, y
+el que va en `frase`; `UpdatePanel2` es el de DBS.
+
+- Solo vuelven dos números: está en el teléfono, en las misiones y tras leer texto ajeno.
+- Si la web no contesta o cambia, lo dice; no se inventa una cifra ni guarda el error.
+- 30 s de caché (`PARKING_DEUSTO_CACHE_S`).
+
+
 ## El copiloto: `trafico` (2026-11-12)
 
 En el coche: «Jarvis, ¿hay mucho tráfico?» → «No tengo tráfico en directo, señor». Lo
