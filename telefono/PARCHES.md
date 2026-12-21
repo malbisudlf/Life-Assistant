@@ -2605,6 +2605,41 @@ pkill -f claude-api-server/server.js                              # Restart=alwa
 
 Vuelta atrás: la imagen `antes-p59` y los `.bak-p59` del puente.
 
+## El parche 60: menos pensar en la charla (2026-12-21)
+
+`telefono/parche-60.diff`, solo el `claude-api-server` (`server.js` y `sesion-viva.js`): no hay
+que reconstruir la voice-app.
+
+Con Sonnet 5.6, `MAX_THINKING_TOKENS=0` ya no quita el pensamiento (no da error: simplemente
+no hace nada), y casi todos los turnos con herramienta pasaban por él. Medido en caja con el
+simulador, 48 turnos por variante y a la vez:
+
+| | media | p90 | con herramienta (mediana) |
+|---|---|---|---|
+| como estaba | 3,20 s | 5,58 s | 3,71 s |
+| `--effort low` + el RUNBOOK de ese día | 2,86 s | 4,36 s | 2,96 s |
+
+- **La charla va con esfuerzo bajo** (`CLAUDE_ESFUERZO`, `low`). En diez preguntas de horas,
+  solapes y fechas, tres veces cada una, acierta lo mismo que con el normal.
+- **«Piénsalo bien» y los trabajos aparte van con esfuerzo alto** (`CLAUDE_ESFUERZO_PESADO`,
+  `high`), y luego se vuelve. Con bajo, una cuenta larga (cuántos números hasta mil no
+  dividen…) la falló. Se cambia a media sesión con `apply_flag_settings`, en orden con las
+  preguntas, igual que el modelo.
+- **Un cambio que Claude Code no acepta se dice en el registro** (`[SESION-VIVA] No ha
+  entrado …`). El 2.1.312 de `/usr/bin` no conoce Sonnet 5.6: pasa a Opus y no sabe volver.
+  La llamada usa el de `~/.local/bin` (2.1.334), que sí; si algún día cambia el PATH, eso
+  dejaría la llamada en Opus sin que nada lo dijera.
+
+**Tests:** `claude-api-server/test/parche60.test.js` (3, en Linux, sin red).
+
+```bash
+cd ~/.claude-phone-cli && patch -p1 --dry-run < parche-60.diff && patch -p1 -b -z .bak-p60 < parche-60.diff
+# sin llamadas en curso; Restart=always lo levanta
+sudo systemctl restart claude-phone-api      # o matar el PID de claude-api-server/server.js
+```
+
+Vuelta atrás: los `.bak-p60`, o `CLAUDE_ESFUERZO=` (vacío) en el servicio.
+
 ## Avería del 2026-11-18: FreeSWITCH sin perfil SIP, y nadie se enteró
 
 De las 15:19 a las 16:13 (hora de Madrid) **todas las llamadas fallaron con 503**, las de Mikel
