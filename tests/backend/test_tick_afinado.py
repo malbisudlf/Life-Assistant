@@ -2,6 +2,8 @@
 dice sola, el paso lento con nombre y las rutas que Maps no sabe calcular, preguntadas una vez.
 """
 import logging
+import threading
+import time
 from datetime import datetime
 
 import pytest
@@ -138,3 +140,42 @@ class TestRutasImposibles:
     def test_un_sitio_de_verdad_si_se_pregunta(self, maps, sitio):
         main._hora_salida(sitio, "2026-12-21T16:00:00Z")
         assert maps[0] == [sitio]
+
+
+class TestElCorreoNoParaElTick:
+    @pytest.fixture(autouse=True)
+    def _buzon(self, monkeypatch):
+        monkeypatch.setattr(main, "_buzon_listo", lambda: True)
+
+    def _esperar_libre(self):
+        assert main._correo_en_curso.acquire(timeout=5)
+        main._correo_en_curso.release()
+
+    def test_el_tick_no_espera_a_qwen_ni_lanza_dos_a_la_vez(self, monkeypatch):
+        seguir, veces = threading.Event(), []
+
+        def _lento():
+            veces.append(1)
+            seguir.wait(5)
+        monkeypatch.setattr(main, "_revisar_correo", _lento)
+        inicio = time.monotonic()
+        assert main._revisar_correo_aparte() == 0
+        assert main._revisar_correo_aparte() == 0
+        assert time.monotonic() - inicio < 2
+        seguir.set()
+        self._esperar_libre()
+        assert len(veces) == 1
+
+    def test_si_revienta_queda_libre_para_la_siguiente(self, monkeypatch):
+        monkeypatch.setattr(main, "_revisar_correo", lambda: 1 / 0)
+        main._revisar_correo_aparte()
+        self._esperar_libre()
+
+    def test_fuera_de_su_turno_no_abre_hilo(self, monkeypatch):
+        monkeypatch.setattr(main, "_ultima_revision_correo", time.time())
+        monkeypatch.setattr(main, "_revisar_correo", lambda: pytest.fail("no tocaba"))
+        assert main._revisar_correo_aparte() == 0
+        assert not main._correo_en_curso.locked()
+
+    def test_es_la_que_corre_en_el_tick(self):
+        assert "_revisar_correo_aparte" in dict(main._REGLAS)["correo"].__code__.co_names
