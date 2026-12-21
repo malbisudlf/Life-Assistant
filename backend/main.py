@@ -21747,7 +21747,7 @@ _REGLAS = (
     ("hueco_entreno", _regla_hueco_entreno),
     ("cumples",       _regla_cumples),
     ("vigilancias",   lambda: _revisar_vigilancias()),
-    ("correo",        lambda: _revisar_correo()),
+    ("correo",        lambda: _revisar_correo_aparte()),
     ("tuyas",         lambda: _correr_reglas_usuario()),
 )
 
@@ -22326,6 +22326,35 @@ def _revisar_correo() -> int:
                           prioridad=PRIO_NORMAL, huella=huella):
             puestos += 1
     return puestos
+
+
+# Uno a la vez: si Qwen tarda más que el siguiente turno, no se le amontona otro encima.
+_correo_en_curso = threading.Lock()
+
+
+def _revisar_correo_aparte() -> int:
+    """La revisión del buzón, fuera del tick. Devuelve 0: lo que encuentre sale en el siguiente.
+
+    La lee el Qwen de jacobo, que piensa sin prisa: el 2026-12-21 tuvo el tick parado 120
+    segundos, y detrás del tick van los recordatorios, las alarmas y el resumen.
+    """
+    if (not _buzon_listo() or time.time() - _ultima_revision_correo < CORREO_CADA_MIN * 60
+            or not _correo_en_curso.acquire(blocking=False)):
+        return 0
+
+    def _hilo():
+        try:
+            _revisar_correo()
+        except Exception:
+            logger.exception("Correo: fallo inesperado revisando el buzón")
+        finally:
+            _correo_en_curso.release()
+    try:
+        threading.Thread(target=_hilo, daemon=True, name="correo").start()
+    except Exception:
+        _correo_en_curso.release()
+        raise
+    return 0
 
 
 # ── El buzón de noche: clasificar y dejar el borrador escrito ─────────────────
