@@ -86,6 +86,13 @@ function crear({ args, env, cwd, bin }) {
         }
         continue;
       }
+      // Parche 60: un cambio de modelo o de esfuerzo que no entra no da error en ningún otro
+      // sitio, y la llamada se quedaría con el de antes sin que nadie lo supiera.
+      if (evento.type === 'control_response' && evento.response && evento.response.subtype === 'error') {
+        console.warn('[SESION-VIVA] No ha entrado ' + evento.response.request_id + ': ' +
+                     String(evento.response.error || '').slice(0, 200));
+        continue;
+      }
       if (evento.type !== 'result') continue;
       const p = pendientes.shift();
       if (!p) continue;
@@ -135,6 +142,15 @@ function crear({ args, env, cwd, bin }) {
     }) + '\n');
   }
 
+  /** Parche 60: lo mismo con el esfuerzo (low, medium, high…), también en orden. */
+  function fijarEsfuerzo(esfuerzo) {
+    if (!viva) return;
+    proc.stdin.write(JSON.stringify({
+      type: 'control_request', request_id: 'esfuerzo-' + (++controles),
+      request: { subtype: 'apply_flag_settings', settings: { effortLevel: esfuerzo } },
+    }) + '\n');
+  }
+
   let cortes = 0;
   function enviarInterrupcion() {
     proc.stdin.write(JSON.stringify({
@@ -161,6 +177,7 @@ function crear({ args, env, cwd, bin }) {
     preguntar,
     interrumpir,
     fijarModelo,
+    fijarEsfuerzo,
     cerrar,
     alMorir: function (fn) { alMorir.push(fn); },
     get viva() { return viva; },

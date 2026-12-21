@@ -1,5 +1,5 @@
 diff --git a/claude-api-server/server.js b/claude-api-server/server.js
-index c895444..735ca2a 100644
+index c895444..6df2f27 100644
 --- a/claude-api-server/server.js
 +++ b/claude-api-server/server.js
 @@ -24,6 +24,15 @@ const {
@@ -28,7 +28,7 @@ index c895444..735ca2a 100644
      CLAUDECODE: '1',
      CLAUDE_CODE_ENTRYPOINT: 'cli',
    };
-@@ -114,7 +126,71 @@ console.log('[STARTUP] API keys loaded:', apiKeys.join(', '));
+@@ -114,7 +126,79 @@ console.log('[STARTUP] API keys loaded:', apiKeys.join(', '));
  const sessions = new Map();
  
  // Model selection - Sonnet for balanced speed/quality
@@ -39,6 +39,14 @@ index c895444..735ca2a 100644
 +// ese turno a Opus (CLAUDE_MODEL_PESADO).
 +const CLAUDE_MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-5-6';
 +const CLAUDE_MODEL_PESADO = process.env.CLAUDE_MODEL_PESADO || 'claude-opus-5-5';
++// Parche 60 (2026-12-21): cuánto se para a pensar. Sonnet 5.6 ya no deja apagar el pensamiento
++// (`MAX_THINKING_TOKENS=0` no da error, pero no lo quita): con esfuerzo bajo el turno medio baja
++// de 3,3 a 2,9 s y el lento (p90) de 5,6 a 4,4, y acierta lo mismo en lo que se pide por
++// teléfono. «Piénsalo bien» y lo que se hace aparte sí van con esfuerzo alto: ahí nadie espera
++// en silencio, y con bajo falla cuentas largas. Vacío = lo que traiga Claude Code.
++const CLAUDE_ESFUERZO = process.env.CLAUDE_ESFUERZO ?? 'low';
++const CLAUDE_ESFUERZO_PESADO = process.env.CLAUDE_ESFUERZO_PESADO || 'high';
++const argsEsfuerzo = (esfuerzo) => (esfuerzo ? ['--effort', esfuerzo] : []);
 +const PIDE_PENSAR = /\b(?:pi[eé]ns(?:a|alo|atelo|átelo)|razona(?:lo)?|m[ií]ralo|analiza(?:lo)?)\b.*\b(?:bien|a fondo|con calma|despacio|detenidamente)\b|\bmodo potente\b|\bcon sonnet\b/i;
 +
 +// Parche 34: la sesión adelgazada. Sin las herramientas integradas que no se usan por
@@ -101,7 +109,7 @@ index c895444..735ca2a 100644
  
  function parseClaudeStdout(stdout) {
    // Claude Code CLI may output JSONL; when it does, extract the `result` message.
-@@ -144,13 +220,14 @@ function parseClaudeStdout(stdout) {
+@@ -144,13 +228,15 @@ function parseClaudeStdout(stdout) {
    return { response, sessionId };
  }
  
@@ -114,11 +122,12 @@ index c895444..735ca2a 100644
      '-p', fullPrompt,
 -    '--model', CLAUDE_MODEL
 +    '--model', modelo || CLAUDE_MODEL,
-+    ...(flaca ? argsFlacos(callId) : [])
++    ...(flaca ? argsFlacos(callId) : []),
++    ...(flaca ? argsEsfuerzo(modelo === CLAUDE_MODEL_PESADO ? CLAUDE_ESFUERZO_PESADO : CLAUDE_ESFUERZO) : [])
    ];
  
    if (callId) {
-@@ -189,6 +266,159 @@ function runClaudeOnce({ fullPrompt, callId, timestamp }) {
+@@ -189,6 +275,160 @@ function runClaudeOnce({ fullPrompt, callId, timestamp }) {
    });
  }
  
@@ -184,6 +193,7 @@ index c895444..735ca2a 100644
 +    '--output-format', 'stream-json',
 +    '--verbose',
 +    '--model', CLAUDE_MODEL,
++    ...argsEsfuerzo(CLAUDE_ESFUERZO),
 +    ...argsFlacos(callId),
 +  ];
 +  if (origen) {
@@ -278,7 +288,7 @@ index c895444..735ca2a 100644
  /**
   * Voice Context - Prepended to all voice queries
   *
-@@ -197,6 +427,18 @@ function runClaudeOnce({ fullPrompt, callId, timestamp }) {
+@@ -197,6 +437,18 @@ function runClaudeOnce({ fullPrompt, callId, timestamp }) {
   * - Output COMPLETED for status logging (12 words max)
   * - For Slack delivery requests: do the work, send to Slack, then acknowledge
   */
@@ -297,7 +307,7 @@ index c895444..735ca2a 100644
  const VOICE_CONTEXT = `[VOICE CALL CONTEXT]
  This query comes via voice call. You MUST include BOTH of these lines in your response:
  
-@@ -221,6 +463,24 @@ Example response:
+@@ -221,6 +473,24 @@ Example response:
  
  `;
  
@@ -322,7 +332,7 @@ index c895444..735ca2a 100644
  // Middleware
  app.use(express.json());
  
-@@ -265,8 +525,11 @@ app.post('/ask', async (req, res) => {
+@@ -265,8 +535,11 @@ app.post('/ask', async (req, res) => {
      });
    }
  
@@ -335,7 +345,7 @@ index c895444..735ca2a 100644
  
    console.log(`[${timestamp}] QUERY: "${prompt.substring(0, 100)}..."`);
    console.log(`[${timestamp}] MODEL: ${CLAUDE_MODEL}`);
-@@ -280,33 +543,98 @@ app.post('/ask', async (req, res) => {
+@@ -280,33 +553,102 @@ app.post('/ask', async (req, res) => {
       * 2. VOICE_CONTEXT - general voice call instructions
       * 3. User's prompt - what they actually said
       */
@@ -402,6 +412,7 @@ index c895444..735ca2a 100644
 +        if (pesado) {
 +          console.log(`[${timestamp}] MODELO: este turno, ${CLAUDE_MODEL_PESADO}`);
 +          viva.fijarModelo(CLAUDE_MODEL_PESADO);
++          if (CLAUDE_ESFUERZO) viva.fijarEsfuerzo(CLAUDE_ESFUERZO_PESADO);
 +        }
 +        const turno = viva.preguntar(fullPrompt, fondoMs ? { topeMs: TRABAJO_TOPE_MS } : undefined);
 +        // Parche 59: si tarda, sigue aparte y se contesta ya.
@@ -412,7 +423,10 @@ index c895444..735ca2a 100644
 +          }
 +        }
 +        const r = await turno;
-+        if (pesado) viva.fijarModelo(CLAUDE_MODEL);
++        if (pesado) {
++          viva.fijarModelo(CLAUDE_MODEL);
++          if (CLAUDE_ESFUERZO) viva.fijarEsfuerzo(CLAUDE_ESFUERZO);
++        }
 +        duration_ms = r.duration_ms;
 +        if (r.isError) {
 +          console.error(`[${new Date().toISOString()}] ERROR (sesión viva): ${r.response.substring(0, 500)}`);
@@ -452,7 +466,7 @@ index c895444..735ca2a 100644
  
      res.json({ success: true, response, sessionId, duration_ms });
  
-@@ -389,7 +717,7 @@ app.post('/ask-structured', async (req, res) => {
+@@ -389,7 +731,7 @@ app.post('/ask-structured', async (req, res) => {
  
      for (let attempt = 0; attempt <= retries; attempt++) {
        attemptsMade = attempt + 1;
@@ -461,7 +475,7 @@ index c895444..735ca2a 100644
        totalDuration += duration_ms;
  
        if (code !== 0) {
-@@ -472,11 +800,142 @@ app.post('/end-session', (req, res) => {
+@@ -472,11 +814,144 @@ app.post('/end-session', (req, res) => {
    const { callId } = req.body;
    const timestamp = new Date().toISOString();
  
@@ -494,7 +508,7 @@ index c895444..735ca2a 100644
 +
 +  res.json({ success: true });
 +});
-+
+ 
 +/**
 + * POST /precalentar (parche 27)
 + *
@@ -522,7 +536,7 @@ index c895444..735ca2a 100644
 +    return res.json({ success: false, error: e.message });
 +  }
 +  res.json({ success: true });
- 
++
 +  const t0 = Date.now();
 +  let turno = null;
 +  const enviado = (async () => {
@@ -569,6 +583,8 @@ index c895444..735ca2a 100644
 +  } catch (e) {
 +    return res.json({ success: false, error: e.message });
 +  }
++  // Parche 60: aquí nadie espera callado, así que se lo piensa.
++  if (CLAUDE_ESFUERZO) viva.fijarEsfuerzo(CLAUDE_ESFUERZO_PESADO);
 +  // Los permisos del trabajo son los de la frase con la que él lo pidió, y nada más.
 +  await avisarTurno(id, frase);
 +  const texto = horaAhora() + '[TRABAJO APARTE: haz ahora esto que has dejado para después, entero y sin preguntar. ' +
@@ -604,7 +620,7 @@ index c895444..735ca2a 100644
    res.json({ success: true });
  });
  
-@@ -503,17 +962,22 @@ app.get('/', (req, res) => {
+@@ -503,17 +978,22 @@ app.get('/', (req, res) => {
      endpoints: {
        'POST /ask': 'Send a prompt to Claude',
        'POST /ask-structured': 'Send a prompt and return validated JSON (n8n)',

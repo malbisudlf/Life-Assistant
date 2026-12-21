@@ -2608,7 +2608,7 @@ Vuelta atrás: la imagen `antes-p59` y los `.bak-p59` del puente.
 ## El parche 60: menos pensar en la charla (2026-12-21)
 
 `telefono/parche-60.diff`, solo el `claude-api-server` (`server.js` y `sesion-viva.js`): no hay
-que reconstruir la voice-app.
+que reconstruir la voice-app. **Aplicado el 2026-12-21 a las 22:49.**
 
 Con Sonnet 5.6, `MAX_THINKING_TOKENS=0` ya no quita el pensamiento (no da error: simplemente
 no hace nada), y casi todos los turnos con herramienta pasaban por él. Medido en caja con el
