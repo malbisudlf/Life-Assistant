@@ -721,7 +721,7 @@ index 66b5ff0..d6755d2 100644
      const otro = await segundaEscucha(c, log);
      if (otro) {
 diff --git a/voice-app/lib/conversation-loop.js b/voice-app/lib/conversation-loop.js
-index 75f7fa4..58c9817 100644
+index 75f7fa4..e67dfdf 100644
 --- a/voice-app/lib/conversation-loop.js
 +++ b/voice-app/lib/conversation-loop.js
 @@ -31,6 +31,13 @@ const cronometro = require('./cronometro');
@@ -761,7 +761,7 @@ index 75f7fa4..58c9817 100644
      // Parche 24: por dónde va la lectura, para seguirla o saltar sin pasar por Claude.
      const control = new ControlLectura();
      // Parche 22: la escucha pasiva; la llamada del coche ya empieza en ella.
-@@ -313,6 +324,22 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+@@ -313,6 +324,33 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
        }
        if (tres && !pendienteConfirmar) pasiva.dormir();
  
@@ -772,6 +772,17 @@ index 75f7fa4..58c9817 100644
 +        interrumpio = await decirInterrumpible(endpoint, session, await ttsService.generateSpeech(dicho, voiceId), (m) => logger.info(m, { callUuid }));
 +        avisoLectura = avisoDe(t, dicho) + avisoLectura;
 +        pasiva.despertar();
++        // Lo que tardaba puede acabar en «se lo leo», «se lo busco» o un audio, como cualquier turno.
++        const c59 = {
++          session, whisperClient, endpoint, ttsService, voiceId, control, pitido: READY_BEEP_URL,
++          musicaUrl: HOLD_MUSIC_URL, log: (m) => logger.info(m, { callUuid }), sigueActiva: () => callActive
++        };
++        for (const hacer of [leerSiLoPide, notaVoz.siLoPide]) {
++          if (interrumpio || !callActive) break;
++          const h = await hacer(t.respuesta, c59);
++          interrumpio = h.interrumpio;
++          avisoLectura += h.aviso;
++        }
 +        if (!interrumpio && callActive) {
 +          const pt = await preguntarSiLoPide(t.respuesta, {
 +            endpoint, session, ttsService, voiceId, log: (m) => logger.info(m, { callUuid }), sigueActiva: () => callActive
@@ -784,7 +795,7 @@ index 75f7fa4..58c9817 100644
        // Parche 22: dormido, el turno no empieza hasta que alguien le nombra.
        let transcript = null;
        let llamado = false;
-@@ -333,6 +360,7 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+@@ -333,6 +371,7 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
          });
          await musica.callar();
          if (!oido) break;
@@ -792,7 +803,7 @@ index 75f7fa4..58c9817 100644
          if (oido.tope) {
            if (callActive) await endpoint.play(await ttsService.generateSpeech(FRASES_PASIVA.tope, voiceId));
            fin = 'pasiva_tope';
-@@ -349,6 +377,7 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+@@ -349,6 +388,7 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
            const uf = pasiva.ultimaFrase || {};
            if (typeof uf.finHabla === 'number') crono.marca('finHabla', uf.finHabla);
            crono.marca('cierre', uf.cierreEn).marca('texto', uf.textoEn);
@@ -800,7 +811,7 @@ index 75f7fa4..58c9817 100644
          } else if (callActive) {
            await endpoint.play(await ttsService.generateSpeech(FRASES_PASIVA.despierta, voiceId));
          }
-@@ -393,6 +422,12 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+@@ -393,6 +433,12 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
            break;
          }
  
@@ -813,7 +824,7 @@ index 75f7fa4..58c9817 100644
          // Parche 22: tras contestar, si no le dices nada más, vuelve a dormirse sin preguntar.
          if (!utterance && pasiva.activa) {
            pasiva.dormir();
-@@ -434,6 +469,7 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+@@ -434,6 +480,7 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
          // Transcribe
          transcript = await transcribiendo;
          crono.marca('texto');
@@ -821,7 +832,7 @@ index 75f7fa4..58c9817 100644
  
          logger.info('Transcribed', { callUuid, transcript });
  
-@@ -502,6 +538,25 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+@@ -502,6 +549,25 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
          pendienteConfirmar = rc.pendiente || null;
        }
  
@@ -847,7 +858,7 @@ index 75f7fa4..58c9817 100644
        // Parche 24: «sigue», «siguiente», «ve a la de economía»… los cumple la llamada.
        const ordenLectura = await control.atender(transcript, {
          endpoint, session, ttsService, voiceId,
-@@ -552,7 +607,8 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+@@ -552,7 +618,8 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
          consultar: () => claudeBridge.query(
            (tres && tres.activa ? tres.aviso() : (llamado ? AVISO_PASIVA : '')) +
            (avisoLectura || (fueInterrupcion ? AVISO_INTERRUPCION : '')) + transcript,
@@ -857,7 +868,7 @@ index 75f7fa4..58c9817 100644
          ),
          endpoint,
          ttsService,
-@@ -560,7 +616,7 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+@@ -560,7 +627,7 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
          voiceId,
          musicaUrl: HOLD_MUSIC_URL,
          sigueActiva: () => callActive,
@@ -866,7 +877,7 @@ index 75f7fa4..58c9817 100644
          alContestar: () => crono.marca('claudeListo')
        });
  
-@@ -575,11 +631,12 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+@@ -575,11 +642,12 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
        control.turnoDeClaude();
  
        // 5. Extract and play voice line
@@ -881,7 +892,7 @@ index 75f7fa4..58c9817 100644
        crono.marca('suena').cerrar('claude', logCrono);
        if (callActive) {
          interrumpio = await decirInterrumpible(endpoint, session, responseUrl,
-@@ -607,6 +664,18 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+@@ -607,6 +675,18 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
          pendienteConfirmar = pc.pendiente || pendienteConfirmar;
          interrumpio = pc.interrumpio;
        }
@@ -900,7 +911,7 @@ index 75f7fa4..58c9817 100644
        // Parche 53: «📞 A TRES: Erik» → marca y, si descuelga, los mete en conferencia.
        if (callActive && !interrumpio && !tres) {
          tres = await aTres.empezarSiLoPide(claudeResponse, transcript, {
-@@ -650,6 +719,7 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+@@ -650,6 +730,7 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
      }
    } finally {
      logger.info('Conversation loop cleanup', { callUuid });
@@ -1783,7 +1794,7 @@ index 0000000..213c404
 +
 +module.exports = { pedir, saludar, esperar };
 diff --git a/voice-app/lib/sip-handler.js b/voice-app/lib/sip-handler.js
-index 349decd..ed318c3 100644
+index 349decd..6d2b3a0 100644
 --- a/voice-app/lib/sip-handler.js
 +++ b/voice-app/lib/sip-handler.js
 @@ -22,6 +22,14 @@ const cronometro = require('./cronometro');
@@ -1851,7 +1862,7 @@ index 349decd..ed318c3 100644
      // Parche 53: para no quedarse esperando a la llamada a tres si cuelga Mikel.
      let alColgar = function () {};
      const colgado = new Promise(function (r) { alColgar = r; });
-@@ -199,6 +218,22 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
+@@ -199,6 +218,33 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
        }
        if (tres && !pendienteConfirmar) pasiva.dormir();
  
@@ -1862,6 +1873,17 @@ index 349decd..ed318c3 100644
 +        interrumpio = await decirInterrumpible(endpoint, session, await ttsService.generateSpeech(dicho, voiceId), logTurno);
 +        avisoLectura = avisoDe(t, dicho) + avisoLectura;
 +        pasiva.despertar();
++        // Lo que tardaba puede acabar en «se lo leo», «se lo busco» o un audio, como cualquier turno.
++        const c59 = {
++          session, whisperClient, endpoint, ttsService, voiceId, control, pitido: READY_BEEP_URL,
++          musicaUrl: HOLD_MUSIC_URL, log: logTurno, sigueActiva: () => viva
++        };
++        for (const hacer of [leerSiLoPide, notaVoz.siLoPide]) {
++          if (interrumpio || !viva) break;
++          const h = await hacer(t.respuesta, c59);
++          interrumpio = h.interrumpio;
++          avisoLectura += h.aviso;
++        }
 +        if (!interrumpio && viva) {
 +          const pt = await preguntarSiLoPide(t.respuesta, {
 +            endpoint, session, ttsService, voiceId, log: logTurno, sigueActiva: () => viva
@@ -1874,7 +1896,7 @@ index 349decd..ed318c3 100644
        // Parche 22: dormido, el turno no empieza hasta que alguien le nombra.
        let transcript = null;
        let llamado = false;
-@@ -218,6 +253,7 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
+@@ -218,6 +264,7 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
          });
          await musica.callar();
          if (!oido) break;
@@ -1882,7 +1904,7 @@ index 349decd..ed318c3 100644
          if (oido.tope) {
            await endpoint.play(await ttsService.generateSpeech(FRASES_PASIVA.tope, voiceId));
            break;
-@@ -230,6 +266,7 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
+@@ -230,6 +277,7 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
            const uf = pasiva.ultimaFrase || {};
            if (typeof uf.finHabla === 'number') crono.marca('finHabla', uf.finHabla);
            crono.marca('cierre', uf.cierreEn).marca('texto', uf.textoEn);
@@ -1890,7 +1912,7 @@ index 349decd..ed318c3 100644
          } else {
            await endpoint.play(await ttsService.generateSpeech(FRASES_PASIVA.despierta, voiceId));
          }
-@@ -263,6 +300,12 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
+@@ -263,6 +311,12 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
  
          session.setCaptureEnabled(false);
  
@@ -1903,7 +1925,7 @@ index 349decd..ed318c3 100644
          // Parche 22: tras contestar, si no le dices nada más, vuelve a dormirse sin preguntar.
          if (!utterance && pasiva.activa) {
            pasiva.dormir();
-@@ -290,6 +333,7 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
+@@ -290,6 +344,7 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
          // Transcribe
          transcript = await transcribiendo;
          crono.marca('texto');
@@ -1911,7 +1933,7 @@ index 349decd..ed318c3 100644
  
          console.log('[' + new Date().toISOString() + '] WHISPER: "' + transcript + '"');
  
-@@ -347,6 +391,25 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
+@@ -347,6 +402,25 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
          pendienteConfirmar = rc.pendiente || null;
        }
  
@@ -1937,7 +1959,7 @@ index 349decd..ed318c3 100644
        // Parche 24: «sigue», «siguiente», «ve a la de economía»… los cumple la llamada.
        const ordenLectura = await control.atender(transcript, {
          endpoint: endpoint, session: session, ttsService: ttsService, voiceId: voiceId,
-@@ -390,7 +453,8 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
+@@ -390,7 +464,8 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
            return claudeBridge.query(
              (tres && tres.activa ? tres.aviso() : (llamado ? AVISO_PASIVA : '')) +
              (avisoLectura || (fueInterrupcion ? AVISO_INTERRUPCION : '')) + transcript,
@@ -1947,7 +1969,7 @@ index 349decd..ed318c3 100644
            );
          },
          endpoint: endpoint,
-@@ -398,7 +462,7 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
+@@ -398,7 +473,7 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
          frase: thinkingPhrase,
          voiceId: voiceId,
          musicaUrl: HOLD_MUSIC_URL,
@@ -1956,7 +1978,7 @@ index 349decd..ed318c3 100644
          alContestar: function () { crono.marca('claudeListo'); }
        });
  
-@@ -407,11 +471,12 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
+@@ -407,11 +482,12 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
        control.turnoDeClaude();
  
        // Extract and play voice line with device voice
@@ -1971,7 +1993,7 @@ index 349decd..ed318c3 100644
        crono.marca('suena').cerrar('claude', logTurno);
        interrumpio = await decirInterrumpible(endpoint, session, responseUrl, function (m) {
          console.log('[' + new Date().toISOString() + '] ' + m);
-@@ -436,6 +501,18 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
+@@ -436,6 +512,18 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
          pendienteConfirmar = pc.pendiente || pendienteConfirmar;
          interrumpio = pc.interrumpio;
        }
@@ -1990,7 +2012,7 @@ index 349decd..ed318c3 100644
        // Parche 53: «📞 A TRES: Erik» → marca y, si descuelga, los mete en conferencia.
        if (viva && !interrumpio && !tres) {
          tres = await aTres.empezarSiLoPide(claudeResponse, transcript, {
-@@ -462,6 +539,7 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
+@@ -462,6 +550,7 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
      } catch (e) {}
    } finally {
      console.log('[' + new Date().toISOString() + '] CONVERSATION Cleanup...');
@@ -2311,10 +2333,10 @@ index 848887a..23e4999 100644
      "ws": "^8.14.0"
 diff --git a/voice-app/test/parche59.test.js b/voice-app/test/parche59.test.js
 new file mode 100644
-index 0000000..2eae0f3
+index 0000000..f9319fc
 --- /dev/null
 +++ b/voice-app/test/parche59.test.js
-@@ -0,0 +1,520 @@
+@@ -0,0 +1,532 @@
 +/**
 + * Parche 59 (2026-12-21): la llamada, a más. Dictado con un solo sí, audios de WhatsApp de
 + * verdad, el saludo que adivina, los trabajos aparte, los tonos y el corpus.
@@ -2733,6 +2755,18 @@ index 0000000..2eae0f3
 +    assert.ok(puesto);
 +    assert.ok(r.dicho.includes('Por cierto, señor, ya lo tengo. Hay tres.'));
 +    assert.ok(!r.dicho.some((d) => /Sigues ahí/.test(d)), 'no lo toma por silencio');
++  });
++
++  test('59, ' + bucle + ': si lo de aparte acaba en «se lo busco», lo busca', async function () {
++    const leidas = [];
++    let trabajos;
++    const r = await llamada(bucle, ['mira varias cosas', 'adiós'], (p, q) => {
++      trabajos = q.trabajos;
++      trabajos.listos.push({ id: '', pedido: 'cosas', respuesta: '🗣️ VOICE_RESPONSE: Se lo busco.\n📖 LEER: internet pregunta=¿Lloverá mañana?' });
++      return FRASE_FONDO;
++    }, { fetch: async (url) => { leidas.push(url); return { ok: false, status: 500, json: async () => ({}) }; } });
++    assert.ok(r.dicho.includes('Por cierto, señor, ya lo tengo. Se lo busco.'));
++    assert.ok(leidas.some((u) => /telefono\/lectura/.test(u)), 'pide la lectura: ' + leidas.join(' '));
 +  });
 +
 +  test('59, ' + bucle + ': el tono llega a la voz y no se oye la marca', async function () {

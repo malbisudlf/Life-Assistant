@@ -229,6 +229,11 @@ class EscuchaPasiva {
     return null;
   }
 
+  /** Parche 59: Jarvis acaba de hablarle sin que le llamara: puede contestarle sin nombrarle. */
+  despertar() {
+    if (this.activa) this.despierta = true;
+  }
+
   /** El tiempo que espera el turno siguiente: corto si es seguir hablando tras despertar. */
   esperaTurnoMs(normal) {
     return this.activa ? this.seguimientoMs : normal;
@@ -286,6 +291,10 @@ class EscuchaPasiva {
           u = await p.session.waitForUtterance({ timeoutMs: 60000 });
         } catch (err) {
           if (/closed/i.test(err.message || '')) return null;
+          if (/interrumpida/.test(err.message || '')) {     // parche 59: hay algo que decirle
+            p.session.setCaptureEnabled(false);
+            return { interrumpida: true };
+          }
           continue;                                 // un minuto en silencio: a seguir
         }
         const cierreEn = Date.now();
@@ -338,7 +347,7 @@ class EscuchaPasiva {
         if (!hallada) continue;
         p.session.setCaptureEnabled(false);
         this.despierta = true;
-        this.ultimaFrase = { finHabla: u.finHabla, cierreEn: cierreEn, textoEn: Date.now(), tono: nombrada };
+        this.ultimaFrase = { finHabla: u.finHabla, cierreEn: cierreEn, textoEn: Date.now(), tono: nombrada, audio: u.audio, texto: texto };
         this.log('ESCUCHA-PASIVA: me llaman (tras ' + oidas + ' frases sin mí' + (nombrada ? ', tono dado' : '') + ')');
         return hallada;
       }

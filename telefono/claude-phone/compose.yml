@@ -61,6 +61,8 @@ services:
       - ${HOME}/.claude-phone-cli/voice-app/config:/app/config
       # Parche 52: las grabaciones de las llamadas a otros (las escribe FreeSWITCH).
       - ${HOME}/telefono-grabaciones:/grabaciones
+      # Parche 59: lo que dice Mikel, para afinar el oído (se va a jacobo cada noche).
+      - ${HOME}/telefono-oido:/corpus
     depends_on:
       - drachtio
       - freeswitch

@@ -106,16 +106,18 @@ function crear({ args, env, cwd, bin }) {
   proc.on('close', function (code) { morir('claude se cerró (código ' + code + ')'); });
   proc.stdin.on('error', function () { /* lo cuenta el close */ });
 
-  function preguntar(texto) {
+  // Parche 59: `topeMs` para lo que puede seguir aparte, que tarda más que un turno.
+  function preguntar(texto, o) {
+    const tope = (o && o.topeMs) || TURNO_MS;
     if (!viva) return Promise.reject(new Error('la sesión viva ya no está'));
     reiniciarInactividad();
     return new Promise(function (resolve, reject) {
       const p = { resolve, reject, enviado: Date.now() };
       p.reloj = setTimeout(function () {
-        console.warn('[SESION-VIVA] Turno sin respuesta en ' + TURNO_MS + ' ms: se mata');
+        console.warn('[SESION-VIVA] Turno sin respuesta en ' + tope + ' ms: se mata');
         try { proc.kill('SIGTERM'); } catch { /* ya muerto */ }
-        morir('turno sin respuesta en ' + TURNO_MS + ' ms');
-      }, TURNO_MS);
+        morir('turno sin respuesta en ' + tope + ' ms');
+      }, tope);
       pendientes.push(p);
       proc.stdin.write(JSON.stringify({
         type: 'user', message: { role: 'user', content: String(texto) },

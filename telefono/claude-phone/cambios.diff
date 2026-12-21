@@ -1,8 +1,8 @@
 diff --git a/claude-api-server/server.js b/claude-api-server/server.js
-index c895444..91e1579 100644
+index c895444..735ca2a 100644
 --- a/claude-api-server/server.js
 +++ b/claude-api-server/server.js
-@@ -24,6 +24,12 @@ const {
+@@ -24,6 +24,15 @@ const {
    validateRequiredFields,
    buildRepairPrompt,
  } = require('./structured');
@@ -10,12 +10,15 @@ index c895444..91e1579 100644
 +// Parche 19: un proceso de Claude por llamada y el contexto ya mirado al descolgar.
 +const sesionViva = require('./sesion-viva');
 +const contexto = require('./contexto');
++// Parche 59: lo que se queda haciendo aparte mientras siguen hablando.
++const { Trabajos } = require('./trabajos');
++const { randomUUID } = require('crypto');
 +const SESION_VIVA = process.env.SESION_VIVA !== '0';
-+const SESION_VIVA_MAX = parseInt(process.env.SESION_VIVA_MAX) || 3;
++const SESION_VIVA_MAX = parseInt(process.env.SESION_VIVA_MAX) || 6;
  
  const app = express();
  const PORT = process.env.PORT || 3333;
-@@ -88,6 +94,9 @@ function buildClaudeEnvironment() {
+@@ -88,6 +97,9 @@ function buildClaudeEnvironment() {
      PYENV_ROOT: path.join(HOME, '.pyenv'),
      BUN_INSTALL: path.join(HOME, '.bun'),
      // CRITICAL: These tell Claude Code it's running in the proper environment
@@ -25,7 +28,7 @@ index c895444..91e1579 100644
      CLAUDECODE: '1',
      CLAUDE_CODE_ENTRYPOINT: 'cli',
    };
-@@ -114,7 +123,71 @@ console.log('[STARTUP] API keys loaded:', apiKeys.join(', '));
+@@ -114,7 +126,71 @@ console.log('[STARTUP] API keys loaded:', apiKeys.join(', '));
  const sessions = new Map();
  
  // Model selection - Sonnet for balanced speed/quality
@@ -98,7 +101,7 @@ index c895444..91e1579 100644
  
  function parseClaudeStdout(stdout) {
    // Claude Code CLI may output JSONL; when it does, extract the `result` message.
-@@ -144,13 +217,14 @@ function parseClaudeStdout(stdout) {
+@@ -144,13 +220,14 @@ function parseClaudeStdout(stdout) {
    return { response, sessionId };
  }
  
@@ -115,7 +118,7 @@ index c895444..91e1579 100644
    ];
  
    if (callId) {
-@@ -189,6 +263,78 @@ function runClaudeOnce({ fullPrompt, callId, timestamp }) {
+@@ -189,6 +266,159 @@ function runClaudeOnce({ fullPrompt, callId, timestamp }) {
    });
  }
  
@@ -150,6 +153,15 @@ index c895444..91e1579 100644
 +  try { fs.unlinkSync(path.join(process.cwd(), '.mcp-llamada-' + callId + '.json')); } catch { /* ya no estaba */ }
 +}
 +
++/** Parche 59: si `promesa` acaba (bien o mal) antes de `ms`. */
++function acabaAntes(promesa, ms) {
++  let reloj;
++  return Promise.race([
++    promesa.then(() => true, () => true),
++    new Promise((r) => { reloj = setTimeout(() => r(false), ms); }),
++  ]).finally(() => clearTimeout(reloj));
++}
++
 +// Parche 19: los procesos vivos, uno por llamada (callId -> sesión de sesion-viva.js).
 +const vivas = new Map();
 +
@@ -159,7 +171,7 @@ index c895444..91e1579 100644
 + * Se crea ANTES de pedir el contexto al backend para que los dos arranques —el de
 + * Claude Code y la consulta— vayan a la vez.
 + */
-+function obtenerViva(callId, timestamp) {
++function obtenerViva(callId, timestamp, origen) {
 +  const actual = vivas.get(callId);
 +  if (actual && actual.viva) return actual;
 +  if (vivas.size >= SESION_VIVA_MAX) {
@@ -174,7 +186,13 @@ index c895444..91e1579 100644
 +    '--model', CLAUDE_MODEL,
 +    ...argsFlacos(callId),
 +  ];
-+  if (sessions.has(callId)) {
++  if (origen) {
++    // Parche 59: una copia de la conversación hasta ahora, con su propio id (y su propio
++    // `?llamada=` en el MCP: la frontera de lo ajeno va por sesión, no se comparte).
++    args.push('--resume', origen, '--fork-session', '--session-id', callId);
++    sessions.set(callId, true);
++    console.log(`[${timestamp}] SESION-VIVA: ${callId} sale de ${origen}`);
++  } else if (sessions.has(callId)) {
 +    args.push('--resume', callId);
 +    console.log(`[${timestamp}] SESION-VIVA: reabre ${callId}`);
 +  } else {
@@ -191,10 +209,76 @@ index c895444..91e1579 100644
 +  return s;
 +}
 +
++// ── Parche 59: trabajar mientras hablan ─────────────────────────────────────────────
++//
++// Un turno que tarda ya no es música de espera. Si pasa de `fondoMs`, ese proceso sigue con
++// lo suyo y la conversación se muda a una copia de la sesión (`--fork-session`): medido en
++// caja el 2026-12-21, la copia contesta a los 1,3 s y recuerda lo hablado. Claude también
++// puede dejar algo aparte a propósito (`⏳ APARTE: …`, que la voice-app manda a /trabajo): lo
++// hace una copia y la conversación no se mueve. Lo que acaba con la llamada colgada se lo
++// cuenta el backend llamándole (POST /telefono/trabajo-hecho).
++const TRABAJO_TOPE_MS = parseInt(process.env.TRABAJO_TOPE_MS) || 5 * 60 * 1000;
++const TRABAJOS_POR_LLAMADA = parseInt(process.env.TRABAJOS_POR_LLAMADA) || 2;
++// callId de la llamada -> id de la sesión con la que se habla ahora (si se ha mudado).
++const conversa = new Map();
++// sesión recién copiada -> lo que hay que decirle delante de su primera pregunta.
++const alEstrenar = new Map();
++
++function sesionDe(callId) { return conversa.get(callId) || callId; }
++
++async function contarPorTelefono(texto) {
++  const t = contexto.token();
++  if (!t) throw new Error('sin token del backend');
++  const r = await fetch((process.env.CONTEXTO_URL || 'http://127.0.0.1:8080') + '/telefono/trabajo-hecho', {
++    method: 'POST', signal: AbortSignal.timeout(20000),
++    headers: { Authorization: 'Bearer ' + t, 'Content-Type': 'application/json' },
++    body: JSON.stringify({ texto }),
++  });
++  if (!r.ok) throw new Error('HTTP ' + r.status);
++}
++
++const trabajos = new Trabajos({
++  contar: contarPorTelefono, porLlamada: TRABAJOS_POR_LLAMADA,
++  log: (m) => console.log(`[${new Date().toISOString()}] ${m}`),
++});
++
++const entreCorchetes = (t) => String(t || '').replace(/[[\]«»]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300);
++
++/** Cierra la sesión que ha hecho un trabajo: ya no la necesita nadie. */
++function cerrarSesion(id) {
++  const v = vivas.get(id);
++  if (v) v.cerrar();
++  sessions.delete(id);
++  borrarMcpLlamada(id);
++}
++
++/**
++ * El turno en curso de `sid` sigue aparte y la conversación se muda a una copia. Devuelve
++ * el id del trabajo, o null si no se puede (y entonces se le espera, como siempre).
++ */
++function dejarAparte(callId, sid, turno, prompt, timestamp) {
++  if (!trabajos.cabe(callId)) return null;
++  const nueva = randomUUID();
++  try {
++    obtenerViva(nueva, timestamp, sid);
++  } catch (e) {
++    console.warn(`[${timestamp}] TRABAJO: no se puede dejar aparte (${e.message})`);
++    return null;
++  }
++  conversa.set(callId, nueva);
++  alEstrenar.set(nueva, '[Lo último que te ha pedido, «' + entreCorchetes(prompt) + '», se está haciendo aparte y ' +
++    'se le dirá cuando acabe: ni lo hagas tú ni uses herramientas para eso. Ya sabe que tarda.] ');
++  return trabajos.nuevo(callId, turno.then((r) => {
++    if (r.isError) throw new Error(r.response.slice(0, 200));
++    bitacora.apuntarTurno(callId, prompt, r.response);
++    return r.response;
++  }).finally(() => cerrarSesion(sid)));
++}
++
  /**
   * Voice Context - Prepended to all voice queries
   *
-@@ -197,6 +343,18 @@ function runClaudeOnce({ fullPrompt, callId, timestamp }) {
+@@ -197,6 +427,18 @@ function runClaudeOnce({ fullPrompt, callId, timestamp }) {
   * - Output COMPLETED for status logging (12 words max)
   * - For Slack delivery requests: do the work, send to Slack, then acknowledge
   */
@@ -207,13 +291,13 @@ index c895444..91e1579 100644
 +dirías hablando. Contesta de verdad a lo que te ha dicho: no vale un «hecho» sin más.
 +
 +Fuera de esa línea no escribas nada más que las líneas especiales que explica este
-+documento (📖 LEER, ✅ CONFIRMAR). Sin explicar lo que vas a hacer: haz y contesta.
++documento (📖 LEER, ✅ CONFIRMAR, 🎙️ GRABAR, 🔊 AUDIO, ⏳ APARTE, 🎭 TONO). Sin explicar lo que vas a hacer: haz y contesta.
 +Cuantos menos pasos, mejor: si ya lo sabes por el contexto, contesta sin herramientas.`;
 +
  const VOICE_CONTEXT = `[VOICE CALL CONTEXT]
  This query comes via voice call. You MUST include BOTH of these lines in your response:
  
-@@ -221,6 +379,24 @@ Example response:
+@@ -221,6 +463,24 @@ Example response:
  
  `;
  
@@ -238,7 +322,20 @@ index c895444..91e1579 100644
  // Middleware
  app.use(express.json());
  
-@@ -280,26 +456,78 @@ app.post('/ask', async (req, res) => {
+@@ -265,8 +525,11 @@ app.post('/ask', async (req, res) => {
+     });
+   }
+ 
++  // Parche 59: la sesión con la que se habla ahora, que puede ser una copia de la primera.
++  const sid = callId ? sesionDe(callId) : callId;
++  const fondoMs = parseInt(req.body.fondoMs) || 0;
+   // Check if we have an existing session for this call
+-  const existingSession = callId ? sessions.get(callId) : null;
++  const existingSession = sid ? sessions.get(sid) : null;
+ 
+   console.log(`[${timestamp}] QUERY: "${prompt.substring(0, 100)}..."`);
+   console.log(`[${timestamp}] MODEL: ${CLAUDE_MODEL}`);
+@@ -280,33 +543,98 @@ app.post('/ask', async (req, res) => {
       * 2. VOICE_CONTEXT - general voice call instructions
       * 3. User's prompt - what they actually said
       */
@@ -273,7 +370,7 @@ index c895444..91e1579 100644
 -      return res.json({ success: false, error: `Claude CLI failed: ${errorMsg}`, duration_ms });
 +    // Memoria entre llamadas y lo ya mirado (parche 19): solo al abrir sesión, las
 +    // siguientes ya lo llevan dentro.
-+    const nueva = Boolean(callId) && !sessions.has(callId);
++    const nueva = Boolean(callId) && !sessions.has(sid);
 +    if (nueva || !callId) fullPrompt += cabecera(devicePrompt);
 +    if (nueva) fullPrompt += bitacora.contexto(callId);
 +
@@ -281,15 +378,19 @@ index c895444..91e1579 100644
 +    let viva = null;
 +    if (SESION_VIVA && callId) {
 +      try {
-+        viva = obtenerViva(callId, timestamp);
++        viva = obtenerViva(sid, timestamp);
 +      } catch (e) {
 +        console.warn(`[${timestamp}] SESION-VIVA: no (${e.message}); un proceso por turno`);
 +      }
 +    }
 +    if (nueva) fullPrompt += await contexto.pedir();
++    if (alEstrenar.has(sid)) {
++      fullPrompt += alEstrenar.get(sid);
++      alEstrenar.delete(sid);
++    }
 +    fullPrompt += horaAhora() + prompt;
 +    // Parche 57: la frase, al backend, antes de que Claude pueda usar nada con ella.
-+    if (callId) await avisarTurno(callId, prompt);
++    if (callId) await avisarTurno(sid, prompt);
 +    // Parche 34: «piénsalo bien» va con Sonnet solo ese turno.
 +    const pesado = PIDE_PENSAR.test(prompt);
 +    const esAvisoSaliente = bitacora.apuntarConsulta(callId, prompt);
@@ -302,7 +403,15 @@ index c895444..91e1579 100644
 +          console.log(`[${timestamp}] MODELO: este turno, ${CLAUDE_MODEL_PESADO}`);
 +          viva.fijarModelo(CLAUDE_MODEL_PESADO);
 +        }
-+        const r = await viva.preguntar(fullPrompt);
++        const turno = viva.preguntar(fullPrompt, fondoMs ? { topeMs: TRABAJO_TOPE_MS } : undefined);
++        // Parche 59: si tarda, sigue aparte y se contesta ya.
++        if (fondoMs && callId && !esAvisoSaliente && !await acabaAntes(turno, fondoMs)) {
++          const trabajo = dejarAparte(callId, sid, turno, req.body.frase || prompt, timestamp);
++          if (trabajo) {
++            return res.json({ success: true, enFondo: true, trabajo, duration_ms: Date.now() - startTime });
++          }
++        }
++        const r = await turno;
 +        if (pesado) viva.fijarModelo(CLAUDE_MODEL);
 +        duration_ms = r.duration_ms;
 +        if (r.isError) {
@@ -319,7 +428,7 @@ index c895444..91e1579 100644
  
 -    const { response, sessionId } = parseClaudeStdout(stdout);
 +    if (!respondida) {
-+      const r = await runClaudeOnce({ fullPrompt, callId, timestamp, modelo: pesado ? CLAUDE_MODEL_PESADO : CLAUDE_MODEL, flaca: true });
++      const r = await runClaudeOnce({ fullPrompt, callId: sid, timestamp, modelo: pesado ? CLAUDE_MODEL_PESADO : CLAUDE_MODEL, flaca: true });
 +      duration_ms = r.duration_ms;
 +      if (r.code !== 0) {
 +        console.error(`[${new Date().toISOString()}] ERROR: Claude CLI exited with code ${r.code}`);
@@ -332,8 +441,10 @@ index c895444..91e1579 100644
 +    }
  
      if (sessionId && callId) {
-       sessions.set(callId, sessionId);
-@@ -307,6 +535,7 @@ app.post('/ask', async (req, res) => {
+-      sessions.set(callId, sessionId);
+-      console.log(`[${new Date().toISOString()}] SESSION STORED: ${callId} -> ${sessionId}`);
++      sessions.set(sid, sessionId);
++      console.log(`[${new Date().toISOString()}] SESSION STORED: ${sid} -> ${sessionId}`);
      }
  
      console.log(`[${new Date().toISOString()}] RESPONSE (${duration_ms}ms): "${response.substring(0, 100)}..."`);
@@ -341,7 +452,7 @@ index c895444..91e1579 100644
  
      res.json({ success: true, response, sessionId, duration_ms });
  
-@@ -389,7 +618,7 @@ app.post('/ask-structured', async (req, res) => {
+@@ -389,7 +717,7 @@ app.post('/ask-structured', async (req, res) => {
  
      for (let attempt = 0; attempt <= retries; attempt++) {
        attemptsMade = attempt + 1;
@@ -350,7 +461,26 @@ index c895444..91e1579 100644
        totalDuration += duration_ms;
  
        if (code !== 0) {
-@@ -476,7 +705,78 @@ app.post('/end-session', (req, res) => {
+@@ -472,11 +800,142 @@ app.post('/end-session', (req, res) => {
+   const { callId } = req.body;
+   const timestamp = new Date().toISOString();
+ 
++  // Parche 59: lo que siga en marcha acaba, y se lo cuenta el backend. La sesión original
++  // puede ser justo la que está trabajando: esa se cierra sola al terminar.
++  if (callId) {
++    const mudada = conversa.get(callId);
++    conversa.delete(callId);
++    if (mudada) {
++      alEstrenar.delete(mudada);
++      cerrarSesion(mudada);
++      trabajos.colgado(callId);
++      console.log(`[${timestamp}] SESSION ENDED: ${callId} (copia ${mudada})`);
++      return res.json({ success: true });
++    }
++    trabajos.colgado(callId);
++  }
++
+   if (callId && sessions.has(callId)) {
      sessions.delete(callId);
      console.log(`[${timestamp}] SESSION ENDED: ${callId}`);
    }
@@ -364,7 +494,7 @@ index c895444..91e1579 100644
 +
 +  res.json({ success: true });
 +});
- 
++
 +/**
 + * POST /precalentar (parche 27)
 + *
@@ -392,7 +522,7 @@ index c895444..91e1579 100644
 +    return res.json({ success: false, error: e.message });
 +  }
 +  res.json({ success: true });
-+
+ 
 +  const t0 = Date.now();
 +  let turno = null;
 +  const enviado = (async () => {
@@ -420,6 +550,51 @@ index c895444..91e1579 100644
 +});
 +
 +/**
++ * Parche 59: los trabajos aparte.
++ *   POST /trabajo {callId, encargo, frase, devicePrompt} → {trabajo}
++ *   GET  /trabajo/:id?espera=ms → {listo, bien, response}, en cuanto acabe o pase la espera
++ *   POST /trabajo/:id/contado → ya se lo ha dicho la llamada
++ */
++app.post('/trabajo', async (req, res) => {
++  const { callId, encargo, frase } = req.body || {};
++  const timestamp = new Date().toISOString();
++  if (!callId || !encargo || !sessions.has(sesionDe(callId))) {
++    return res.json({ success: false, error: 'falta la llamada o el encargo' });
++  }
++  if (!SESION_VIVA || !trabajos.cabe(callId)) return res.json({ success: false, error: 'ya hay bastantes en marcha' });
++  const id = randomUUID();
++  let viva;
++  try {
++    viva = obtenerViva(id, timestamp, sesionDe(callId));
++  } catch (e) {
++    return res.json({ success: false, error: e.message });
++  }
++  // Los permisos del trabajo son los de la frase con la que él lo pidió, y nada más.
++  await avisarTurno(id, frase);
++  const texto = horaAhora() + '[TRABAJO APARTE: haz ahora esto que has dejado para después, entero y sin preguntar. ' +
++    'Él sigue hablando con otra copia de ti; cuando acabes se lo diremos de viva voz. Contesta con una sola línea ' +
++    'VOICE_RESPONSE con el resultado, en menos de 50 palabras y sin «señor, ya lo tengo» delante. No pongas ' +
++    '⏳ APARTE.] ' + String(encargo).slice(0, 1500);
++  const trabajo = trabajos.nuevo(callId, viva.preguntar(texto, { topeMs: TRABAJO_TOPE_MS }).then((r) => {
++    if (r.isError) throw new Error(r.response.slice(0, 200));
++    bitacora.apuntarTurno(callId, '(aparte) ' + encargo, r.response);
++    return r.response;
++  }).finally(() => cerrarSesion(id)));
++  res.json({ success: true, trabajo });
++});
++
++app.get('/trabajo/:id', async (req, res) => {
++  const espera = Math.min(Math.max(parseInt(req.query.espera) || 0, 0), 25000);
++  const t = await trabajos.mirar(req.params.id, espera);
++  if (!t) return res.json({ success: false, listo: true, bien: false, response: '' });
++  res.json({ success: true, listo: t.listo, bien: t.bien, response: t.listo ? t.response : '' });
++});
++
++app.post('/trabajo/:id/contado', (req, res) => {
++  res.json({ success: trabajos.contado(req.params.id) });
++});
++
++/**
 + * POST /bitacora
 + * voice-app avisa al acabar cada llamada saliente, contestada o no. Las no cogidas y
 + * las del buzón no pasan por /ask, y sin esto Jarvis no sabría que te llamó.
@@ -429,7 +604,7 @@ index c895444..91e1579 100644
    res.json({ success: true });
  });
  
-@@ -503,17 +803,22 @@ app.get('/', (req, res) => {
+@@ -503,17 +962,22 @@ app.get('/', (req, res) => {
      endpoints: {
        'POST /ask': 'Send a prompt to Claude',
        'POST /ask-structured': 'Send a prompt and return validated JSON (n8n)',
@@ -473,7 +648,7 @@ index b2f02ad..6e9dea7 100644
      '# Claude API Server',
      `CLAUDE_API_URL=${claudeApiUrl}`,
 diff --git a/voice-app/index.js b/voice-app/index.js
-index 5e58907..6ef1dcd 100644
+index 5e58907..f3444ab 100644
 --- a/voice-app/index.js
 +++ b/voice-app/index.js
 @@ -31,6 +31,9 @@ var connectWithRetry = connectionRetry.connectWithRetry;
@@ -522,7 +697,7 @@ index 5e58907..6ef1dcd 100644
    });
  
    httpServer.app.use("/api", outboundRouter);
-@@ -218,6 +241,40 @@ function initializeServers() {
+@@ -218,6 +241,43 @@ function initializeServers() {
    httpServer.app.use("/api", queryRouter);
    console.log("[" + new Date().toISOString() + "] QUERY API enabled (/api/query, /api/devices)");
  
@@ -560,10 +735,13 @@ index 5e58907..6ef1dcd 100644
 +  // Parche 31: el audio en directo (Fish, Azure) que FreeSWITCH pide por shout://
 +  httpServer.app.get("/tts-stream/:id", ttsService.servirEnDirecto);
 +
++  // Parche 59: los audios de WhatsApp que se ponen en la llamada (en memoria).
++  httpServer.app.get("/nota-voz/:id", require("./lib/nota-voz").servir);
++
    // Finalize HTTP server
    httpServer.finalize();
  
-@@ -238,6 +295,14 @@ function checkReadyState() {
+@@ -238,6 +298,14 @@ function checkReadyState() {
  
      // Register SIP INVITE handler
      srf.invite(function(req, res) {
@@ -579,7 +757,7 @@ index 5e58907..6ef1dcd 100644
          audioForkServer: audioForkServer,
          mediaServer: mediaServer,
 diff --git a/voice-app/lib/audio-fork.js b/voice-app/lib/audio-fork.js
-index 503e831..6bda9ae 100644
+index 503e831..d0fff4e 100644
 --- a/voice-app/lib/audio-fork.js
 +++ b/voice-app/lib/audio-fork.js
 @@ -29,9 +29,14 @@ class AudioForkSession extends EventEmitter {
@@ -636,7 +814,7 @@ index 503e831..6bda9ae 100644
      // DEBUG: Track message counts
      this._messageCount = 0;
      this._binaryCount = 0;
-@@ -77,7 +105,34 @@ class AudioForkSession extends EventEmitter {
+@@ -77,7 +105,56 @@ class AudioForkSession extends EventEmitter {
      const was = this.captureEnabled;
      this.captureEnabled = Boolean(enabled);
      console.log('[AUDIO-DEBUG] setCaptureEnabled: ' + was + ' -> ' + this.captureEnabled + ' for ' + this.callUuid);
@@ -658,6 +836,28 @@ index 503e831..6bda9ae 100644
 +    this._respuestaCorta = true;
 +  }
 +
++  /**
++   * Parche 59: grabar una nota de voz. Una pausa para pensar no la acaba (`silencioMs`), no
++   * hay cierre rápido ni se transcribe en las pausas, y el tope es otro. Devuelve lo que lo
++   * deja todo como estaba.
++   */
++  modoLargo(o) {
++    const antes = [this.endSilenceMs, this.maxUtteranceMs, this._anticipoMs];
++    this.endSilenceMs = o.silencioMs;
++    this.maxUtteranceMs = o.maxMs;
++    this._anticipoMs = 0;
++    return () => { [this.endSilenceMs, this.maxUtteranceMs, this._anticipoMs] = antes; };
++  }
++
++  /**
++   * Parche 59: deja de esperar una frase porque hay algo que decirle. Si ya está hablando no
++   * hace nada: lo que tenga que decirle Jarvis espera a que acabe.
++   */
++  interrumpirEspera() {
++    if (this._inSpeech) return false;
++    return this.emit('interrumpir');
++  }
++
 +  _vozMinimaMs() {
 +    return this._respuestaCorta ? Math.min(this.minSpeechMs, 200) : this.minSpeechMs;
 +  }
@@ -672,7 +872,7 @@ index 503e831..6bda9ae 100644
    }
  
    _chunkDurationMs(byteLen) {
-@@ -101,6 +156,10 @@ class AudioForkSession extends EventEmitter {
+@@ -101,6 +178,10 @@ class AudioForkSession extends EventEmitter {
      this._utteranceBytes = 0;
      this._speechBytes = 0;
      this._silenceMs = 0;
@@ -683,7 +883,7 @@ index 503e831..6bda9ae 100644
  
      if (this._preRollChunks.length) {
        for (const chunk of this._preRollChunks) this._appendUtterance(chunk, false);
-@@ -122,12 +181,20 @@ class AudioForkSession extends EventEmitter {
+@@ -122,12 +203,20 @@ class AudioForkSession extends EventEmitter {
      this._utteranceBytes = 0;
      this._speechBytes = 0;
      this._silenceMs = 0;
@@ -704,7 +904,7 @@ index 503e831..6bda9ae 100644
  
      const audio = Buffer.concat(this._utteranceChunks);
      this._resetUtterance();
-@@ -136,15 +203,17 @@ class AudioForkSession extends EventEmitter {
+@@ -136,15 +225,17 @@ class AudioForkSession extends EventEmitter {
  
      // For DTMF-triggered finalization, be more lenient with requirements
      const isDtmfTriggered = reason === 'dtmf_trigger';
@@ -725,7 +925,7 @@ index 503e831..6bda9ae 100644
      return true;
    }
  
-@@ -163,26 +232,67 @@ class AudioForkSession extends EventEmitter {
+@@ -163,26 +254,67 @@ class AudioForkSession extends EventEmitter {
      return this._finalizeUtterance('dtmf_trigger');
    }
  
@@ -805,7 +1005,7 @@ index 503e831..6bda9ae 100644
    }
  
    _onMessage(data) {
-@@ -225,13 +335,13 @@ class AudioForkSession extends EventEmitter {
+@@ -225,13 +357,13 @@ class AudioForkSession extends EventEmitter {
  
      if (data.length < 2) return;
  
@@ -821,7 +1021,7 @@ index 503e831..6bda9ae 100644
      }
  
      if (!this._inSpeech) {
-@@ -240,18 +350,81 @@ class AudioForkSession extends EventEmitter {
+@@ -240,18 +372,81 @@ class AudioForkSession extends EventEmitter {
        this._startUtteranceWithPreRoll();
      }
  
@@ -905,11 +1105,77 @@ index 503e831..6bda9ae 100644
      return new Promise((resolve, reject) => {
        const onUtterance = (u) => {
          cleanup();
+@@ -266,6 +461,10 @@ class AudioForkSession extends EventEmitter {
+         cleanup();
+         reject(err);
+       };
++      const onInterrumpir = () => {
++        cleanup();
++        reject(new Error('espera interrumpida'));
++      };
+ 
+       const timer = setTimeout(() => {
+         cleanup();
+@@ -278,11 +477,13 @@ class AudioForkSession extends EventEmitter {
+         this.off('utterance', onUtterance);
+         this.off('close', onClose);
+         this.off('error', onError);
++        this.off('interrumpir', onInterrumpir);
+       };
+ 
+       this.on('utterance', onUtterance);
+       this.on('close', onClose);
+       this.on('error', onError);
++      this.on('interrumpir', onInterrumpir);
+     });
+   }
+ }
 diff --git a/voice-app/lib/claude-bridge.js b/voice-app/lib/claude-bridge.js
-index 23326b5..be96efc 100644
+index 23326b5..db971f6 100644
 --- a/voice-app/lib/claude-bridge.js
 +++ b/voice-app/lib/claude-bridge.js
-@@ -52,18 +52,21 @@ async function query(prompt, options = {}) {
+@@ -4,6 +4,8 @@
+  */
+ 
+ const axios = require('axios');
++// Parche 59: si Claude tarda más de `fondoMs`, el puente sigue con ello aparte.
++const { FRASE_FONDO } = require('./trabajos');
+ 
+ const CLAUDE_API_URL = process.env.CLAUDE_API_URL || 'http://localhost:3333';
+ 
+@@ -14,6 +16,9 @@ const CLAUDE_API_URL = process.env.CLAUDE_API_URL || 'http://localhost:3333';
+  * @param {string} options.callId - Call UUID for maintaining conversation context
+  * @param {string} options.devicePrompt - Device-specific personality prompt
+  * @param {number} options.timeout - Timeout in seconds (default: 30, AC27)
++ * @param {number} options.fondoMs - Parche 59: a partir de aquí el turno sigue aparte
++ * @param {Object} options.trabajos - Parche 59: quien espera lo que se deja aparte
++ * @param {string} options.frase - Parche 59: lo que ha dicho, sin avisos delante
+  * @returns {Promise<string>} Claude's response
+  */
+ async function query(prompt, options = {}) {
+@@ -31,7 +36,7 @@ async function query(prompt, options = {}) {
+ 
+     const response = await axios.post(
+       `${CLAUDE_API_URL}/ask`,
+-      { prompt, callId, devicePrompt },
++      { prompt, callId, devicePrompt, ...(options.trabajos && options.fondoMs ? { fondoMs: options.fondoMs, frase: options.frase } : {}) },
+       {
+         timeout: timeout * 1000,
+         headers: { 'Content-Type': 'application/json' }
+@@ -42,6 +47,12 @@ async function query(prompt, options = {}) {
+       throw new Error(response.data.error || 'Claude API returned failure');
+     }
+ 
++    if (response.data.enFondo && options.trabajos) {
++      console.log(`[${timestamp}] CLAUDE sigue aparte: ${response.data.trabajo}`);
++      options.trabajos.seguir(response.data.trabajo, options.frase || prompt);
++      return FRASE_FONDO;
++    }
++
+     console.log(`[${timestamp}] CLAUDE Response received (${response.data.duration_ms}ms)`);
+     if (response.data.sessionId) {
+       console.log(`[${timestamp}] CLAUDE Session ID: ${response.data.sessionId}`);
+@@ -52,18 +63,21 @@ async function query(prompt, options = {}) {
      // AC26: API server unreachable during call - don't crash, return helpful message
      if (error.code === 'ECONNREFUSED' || error.code === 'EHOSTUNREACH' || error.code === 'ENETUNREACH') {
        console.warn(`[${timestamp}] CLAUDE API server unreachable (${error.code})`);
@@ -934,7 +1200,7 @@ index 23326b5..be96efc 100644
    }
  }
  
-@@ -92,6 +95,28 @@ async function endSession(callId) {
+@@ -92,6 +106,28 @@ async function endSession(callId) {
    }
  }
  
@@ -963,7 +1229,7 @@ index 23326b5..be96efc 100644
  /**
   * Check if Claude API is available
   * @returns {Promise<boolean>} True if API is reachable
-@@ -108,5 +133,6 @@ async function isAvailable() {
+@@ -108,5 +144,6 @@ async function isAvailable() {
  module.exports = {
    query,
    endSession,
@@ -971,10 +1237,10 @@ index 23326b5..be96efc 100644
    isAvailable
  };
 diff --git a/voice-app/lib/conversation-loop.js b/voice-app/lib/conversation-loop.js
-index ec1c60c..75f7fa4 100644
+index ec1c60c..e67dfdf 100644
 --- a/voice-app/lib/conversation-loop.js
 +++ b/voice-app/lib/conversation-loop.js
-@@ -13,29 +13,38 @@
+@@ -13,29 +13,45 @@
   */
  
  const logger = require('./logger');
@@ -996,6 +1262,13 @@ index ec1c60c..75f7fa4 100644
 +const apunte = require('./apunte');
 +// Parche 53: «Jarvis, ponme con Erik»: la llamada a tres.
 +const aTres = require('./a-tres');
++// Parche 59: tono de la voz, dictado, audios de WhatsApp, trabajos aparte y el corpus.
++const tonos = require('./tonos');
++const dictado = require('./dictado');
++const notaVoz = require('./nota-voz');
++const corpus = require('./corpus');
++const entrenoOido = require('./entreno-oido');
++const { Trabajos, avisoDe, frasePara, fondoMs } = require('./trabajos');
  
  // Audio cue URLs
 -const READY_BEEP_URL = 'http://127.0.0.1:3000/static/ready-beep.wav';
@@ -1031,7 +1304,7 @@ index ec1c60c..75f7fa4 100644
  ];
  
  function getRandomThinkingPhrase() {
-@@ -44,7 +53,7 @@ function getRandomThinkingPhrase() {
+@@ -44,7 +60,7 @@ function getRandomThinkingPhrase() {
  
  function isGoodbye(transcript) {
    const lower = transcript.toLowerCase().trim();
@@ -1040,7 +1313,7 @@ index ec1c60c..75f7fa4 100644
    return goodbyePhrases.some(phrase => {
      return lower === phrase || lower.includes(` ${phrase}`) ||
             lower.startsWith(`${phrase} `) || lower.endsWith(` ${phrase}`);
-@@ -122,7 +131,11 @@ function extractVoiceLine(response) {
+@@ -122,7 +138,11 @@ function extractVoiceLine(response) {
   * @param {string} [options.initialContext] - Context for outbound calls (why we're calling)
   * @param {boolean} [options.skipGreeting=false] - Skip greeting (for outbound, greeting already played)
   * @param {number} [options.maxTurns=20] - Maximum conversation turns
@@ -1053,22 +1326,24 @@ index ec1c60c..75f7fa4 100644
   */
  async function runConversationLoop(endpoint, dialog, callUuid, options) {
    const {
-@@ -134,8 +147,13 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+@@ -134,8 +154,15 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
      initialContext = null,
      skipGreeting = false,
      deviceConfig = null,
 -    maxTurns = 20
 +    maxTurns = 20,
 +    escuchaPasiva = false,
-+    onUserTurn = null
++    onUserTurn = null,
++    confirmar = null
    } = options;
++  const trabajos = new Trabajos(callUuid, { log: (m) => logger.info(m, { callUuid }) });
 +  // Por qué acaba la conversación. Lo que importa distinguir es 'silence': una llamada
 +  // contestada en la que nadie ha hablado es, casi siempre, el buzón (parche 12).
 +  let fin = 'max_turns';
  
    // Extract devicePrompt and voiceId from deviceConfig (for Cephanie etc)
    const devicePrompt = deviceConfig?.prompt || null;
-@@ -144,10 +162,18 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+@@ -144,10 +171,18 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
    let forkRunning = false;
    let callActive = true;
    let dtmfHandler = null;
@@ -1087,7 +1362,7 @@ index ec1c60c..75f7fa4 100644
      logger.info('Call ended (dialog destroyed)', { callUuid });
    };
  
-@@ -164,7 +190,7 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+@@ -164,7 +199,7 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
      // Play greeting (skip for outbound where initial message already played)
      if (!skipGreeting && callActive) {
        const greetingUrl = await ttsService.generateSpeech(
@@ -1096,7 +1371,7 @@ index ec1c60c..75f7fa4 100644
          voiceId
        );
        await endpoint.play(greetingUrl);
-@@ -178,12 +204,16 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+@@ -178,12 +213,16 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
          `[SYSTEM CONTEXT - DO NOT REPEAT]: You just called the user to tell them: "${initialContext}". They have answered. Now listen to their response and help them.`,
          { callId: callUuid, devicePrompt: devicePrompt, isSystemPrime: true }
        ).catch(err => logger.warn('Prime query failed', { callUuid, error: err.message }));
@@ -1114,7 +1389,7 @@ index ec1c60c..75f7fa4 100644
      }
  
      // Start audio fork for entire call
-@@ -195,7 +225,7 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+@@ -195,7 +234,7 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
        sessionPromise = audioForkServer.expectSession(callUuid, { timeoutMs: 10000 });
      } catch (err) {
        logger.warn('Failed to set up session expectation', { callUuid, error: err.message });
@@ -1123,7 +1398,7 @@ index ec1c60c..75f7fa4 100644
      }
  
      await endpoint.forkAudioStart({
-@@ -212,7 +242,7 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+@@ -212,7 +251,7 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
        logger.warn('Audio fork session failed', { callUuid, error: err.message });
        // Cancel the pending expectation if still there
        audioForkServer.cancelExpectation && audioForkServer.cancelExpectation(callUuid);
@@ -1132,7 +1407,7 @@ index ec1c60c..75f7fa4 100644
      }
  
      // Set up DTMF handler for # key
-@@ -245,6 +275,24 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+@@ -245,6 +284,26 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
  
      // Main conversation loop
      let turnCount = 0;
@@ -1145,7 +1420,9 @@ index ec1c60c..75f7fa4 100644
 +    // Lo que pasó con la última lectura (parche 18), para anteponerlo a la pregunta.
 +    let avisoLectura = '';
 +    // Lo que espera un sí o un no de viva voz (parche 20), o null.
-+    let pendienteConfirmar = null;
++    // Parche 59: la llamada puede empezar ya con la pregunta hecha (el saludo).
++    let pendienteConfirmar = confirmar ? { ...confirmar, gracia: true, deSaludo: true } : null;
++    trabajos.alAcabar = () => { if (!pendienteConfirmar) session.interrumpirEspera(); };
 +    // Parche 24: por dónde va la lectura, para seguirla o saltar sin pasar por Claude.
 +    const control = new ControlLectura();
 +    // Parche 22: la escucha pasiva; la llamada del coche ya empieza en ella.
@@ -1157,7 +1434,7 @@ index ec1c60c..75f7fa4 100644
  
      while (turnCount < maxTurns && callActive) {
        turnCount++;
-@@ -256,82 +304,239 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+@@ -256,80 +315,292 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
          break;
        }
  
@@ -1178,6 +1455,36 @@ index ec1c60c..75f7fa4 100644
 +      }
 +      if (tres && !pendienteConfirmar) pasiva.dormir();
 +
++      // Parche 59: lo que se quedó haciendo aparte ya está: se le dice ahora, entre frases.
++      if (!tres && !pendienteConfirmar && !interrumpio && trabajos.hayListo()) {
++        const t = trabajos.siguiente();
++        const dicho = frasePara(t, extractVoiceLine);
++        interrumpio = await decirInterrumpible(endpoint, session, await ttsService.generateSpeech(dicho, voiceId), (m) => logger.info(m, { callUuid }));
++        avisoLectura = avisoDe(t, dicho) + avisoLectura;
++        pasiva.despertar();
++        // Lo que tardaba puede acabar en «se lo leo», «se lo busco» o un audio, como cualquier turno.
++        const c59 = {
++          session, whisperClient, endpoint, ttsService, voiceId, control, pitido: READY_BEEP_URL,
++          musicaUrl: HOLD_MUSIC_URL, log: (m) => logger.info(m, { callUuid }), sigueActiva: () => callActive
++        };
++        for (const hacer of [leerSiLoPide, notaVoz.siLoPide]) {
++          if (interrumpio || !callActive) break;
++          const h = await hacer(t.respuesta, c59);
++          interrumpio = h.interrumpio;
++          avisoLectura += h.aviso;
++        }
++        if (!interrumpio && callActive) {
++          const pt = await preguntarSiLoPide(t.respuesta, {
++            endpoint, session, ttsService, voiceId, log: (m) => logger.info(m, { callUuid }), sigueActiva: () => callActive
++          });
++          pendienteConfirmar = pt.pendiente;
++          interrumpio = pt.interrumpio;
++        }
+       }
+ 
+-      // Enable capture and wait for speech
+-      session.setCaptureEnabled(true);
+-      logger.info('Waiting for speech (press # to send immediately)', { callUuid });
 +      // Parche 22: dormido, el turno no empieza hasta que alguien le nombra.
 +      let transcript = null;
 +      let llamado = false;
@@ -1198,6 +1505,7 @@ index ec1c60c..75f7fa4 100644
 +        });
 +        await musica.callar();
 +        if (!oido) break;
++        if (oido.interrumpida) continue;
 +        if (oido.tope) {
 +          if (callActive) await endpoint.play(await ttsService.generateSpeech(FRASES_PASIVA.tope, voiceId));
 +          fin = 'pasiva_tope';
@@ -1214,14 +1522,19 @@ index ec1c60c..75f7fa4 100644
 +          const uf = pasiva.ultimaFrase || {};
 +          if (typeof uf.finHabla === 'number') crono.marca('finHabla', uf.finHabla);
 +          crono.marca('cierre', uf.cierreEn).marca('texto', uf.textoEn);
++          if (!tres) corpus.guardar(uf.audio, uf.texto, { llamada: callUuid, tipo: 'nombrado' });
 +        } else if (callActive) {
 +          await endpoint.play(await ttsService.generateSpeech(FRASES_PASIVA.despierta, voiceId));
 +        }
-       }
++      }
  
--      // Enable capture and wait for speech
--      session.setCaptureEnabled(true);
--      logger.info('Waiting for speech (press # to send immediately)', { callUuid });
+-      let utterance = null;
+-      try {
+-        utterance = await session.waitForUtterance({ timeoutMs: 30000 });
+-        logger.info('Got utterance', { callUuid, bytes: utterance.audio.length, reason: utterance.reason });
+-      } catch (err) {
+-        if (!callActive) break;
+-        logger.info('Utterance timeout', { callUuid, error: err.message });
 +      if (transcript === null) {
 +        // ============================================
 +        // READY BEEP: Signal "your turn to speak"
@@ -1236,20 +1549,11 @@ index ec1c60c..75f7fa4 100644
 +        }
 +        fueInterrupcion = interrumpio;
 +        interrumpio = false;
- 
--      let utterance = null;
--      try {
--        utterance = await session.waitForUtterance({ timeoutMs: 30000 });
--        logger.info('Got utterance', { callUuid, bytes: utterance.audio.length, reason: utterance.reason });
--      } catch (err) {
--        if (!callActive) break;
--        logger.info('Utterance timeout', { callUuid, error: err.message });
--      }
++
 +        // Enable capture and wait for speech
 +        session.setCaptureEnabled(true);
 +        logger.info('Waiting for speech (press # to send immediately)', { callUuid });
- 
--      session.setCaptureEnabled(false);
++
 +        let utterance = null;
 +        try {
 +          utterance = await session.waitForUtterance({
@@ -1261,49 +1565,27 @@ index ec1c60c..75f7fa4 100644
 +          if (!callActive) break;
 +          logger.info('Utterance timeout', { callUuid, error: err.message });
 +        }
- 
--      // Check if call ended during speech detection
--      if (!callActive) {
--        logger.info('Call ended during speech detection', { callUuid });
--        break;
--      }
++
 +        session.setCaptureEnabled(false);
- 
--      // Handle no speech
--      if (!utterance) {
--        const promptUrl = await ttsService.generateSpeech(
--          "I didn't hear anything. Are you still there?",
--          voiceId
--        );
--        if (callActive) await endpoint.play(promptUrl);
--        continue;
--      }
++
 +        // Check if call ended during speech detection
 +        if (!callActive) {
 +          logger.info('Call ended during speech detection', { callUuid });
 +          break;
 +        }
- 
--      // ============================================
--      // GOT-IT BEEP: Signal "I heard you, processing"
--      // ============================================
--      try {
--        if (callActive) await endpoint.play(GOTIT_BEEP_URL);
--      } catch (e) {
--        if (!callActive) break;
--        logger.warn('Got-it beep failed', { callUuid, error: e.message });
--      }
++
++        // Parche 59: no es silencio, es que hay algo que decirle.
++        if (!utterance && !pendienteConfirmar && trabajos.hayListo()) {
++          turnCount--;
++          continue;
++        }
++
 +        // Parche 22: tras contestar, si no le dices nada más, vuelve a dormirse sin preguntar.
 +        if (!utterance && pasiva.activa) {
 +          pasiva.dormir();
 +          continue;
 +        }
- 
--      // Transcribe
--      const transcript = await whisperClient.transcribe(utterance.audio, {
--        format: 'pcm',
--        sampleRate: 16000
--      });
++
 +        // Handle no speech
 +        if (!utterance) {
 +          silencios++;
@@ -1339,6 +1621,7 @@ index ec1c60c..75f7fa4 100644
 +        // Transcribe
 +        transcript = await transcribiendo;
 +        crono.marca('texto');
++        if (!tres) corpus.guardar(audioDeLaFrase, transcript, { llamada: callUuid, tipo: pendienteConfirmar ? 'respuesta' : 'turno' });
 +
 +        logger.info('Transcribed', { callUuid, transcript });
 +
@@ -1357,44 +1640,47 @@ index ec1c60c..75f7fa4 100644
 +          if (callActive) await endpoint.play(clarifyUrl);
 +          continue;
 +        }
-+      }
+       }
  
--      logger.info('Transcribed', { callUuid, transcript });
+-      session.setCaptureEnabled(false);
 +      // Parche 53: «cuelga», «déjanos solos»… en la llamada a tres, antes que nada.
 +      if (tres && tres.activa) {
 +        if (!llamado) tres.anotar('mikel', transcript);
 +        if (!pendienteConfirmar && await tres.orden(transcript)) continue;
 +      }
  
--      // Handle empty transcription
--      if (!transcript || transcript.trim().length < 2) {
--        const clarifyUrl = await ttsService.generateSpeech(
--          "Sorry, I didn't catch that. Could you repeat?",
--          voiceId
--        );
--        if (callActive) await endpoint.play(clarifyUrl);
+-      // Check if call ended during speech detection
+-      if (!callActive) {
+-        logger.info('Call ended during speech detection', { callUuid });
 +      // Parche 22: «modo coche», «modo normal», «gracias» (dormido otra vez)…
 +      // Parche 35: contestando a «¿lo hago?», «vale» es un sí, no «vuelve a dormirte».
 +      const ordenPasiva = (pendienteConfirmar && siONo(transcript, pendienteConfirmar.pregunta)) ? null : pasiva.orden(transcript);
 +      if (ordenPasiva) {
 +        if (callActive) await endpoint.play(await ttsService.generateSpeech(ordenPasiva.frase, voiceId));
-         continue;
-       }
- 
++        continue;
++      }
++
 +      // Alguien ha dicho algo que se entiende: hay una persona al otro lado.
 +      if (onUserTurn && !llamado) {
 +        try { onUserTurn(transcript); } catch (e) { /* contar no puede cortar la llamada */ }
 +      }
 +
-       // Handle goodbye
-       if (isGoodbye(transcript)) {
--        const byeUrl = await ttsService.generateSpeech("Goodbye! Call again anytime.", voiceId);
++      // Handle goodbye
++      if (isGoodbye(transcript)) {
 +        const byeUrl = await ttsService.generateSpeech("Hasta luego. Llámame cuando quieras.", voiceId);
-         if (callActive) await endpoint.play(byeUrl);
++        if (callActive) await endpoint.play(byeUrl);
 +        fin = 'goodbye';
          break;
        }
  
+-      // Handle no speech
+-      if (!utterance) {
+-        const promptUrl = await ttsService.generateSpeech(
+-          "I didn't hear anything. Are you still there?",
+-          voiceId
+-        );
+-        if (callActive) await endpoint.play(promptUrl);
+-        continue;
 +      // Parche 20: lo que contestas a «¿lo hago?» lo decide la voice-app, no Claude.
 +      if (pendienteConfirmar) {
 +        const pendiente = pendienteConfirmar;
@@ -1414,20 +1700,60 @@ index ec1c60c..75f7fa4 100644
 +        avisoLectura = rc.aviso + avisoLectura;
 +        // Parche 56: sigue en el aire un turno más (`gracia`), por si el sí llega ahora.
 +        pendienteConfirmar = rc.pendiente || null;
-+      }
-+
+       }
+ 
+-      // ============================================
+-      // GOT-IT BEEP: Signal "I heard you, processing"
+-      // ============================================
+-      try {
+-        if (callActive) await endpoint.play(GOTIT_BEEP_URL);
+-      } catch (e) {
+-        if (!callActive) break;
+-        logger.warn('Got-it beep failed', { callUuid, error: e.message });
++      // Parche 59: «toma nota»: se calla hasta que acabe y lo piensa todo junto.
++      if (!(tres && tres.activa)) {
++        // «Entrena el oído»: le dicta frases y guarda cómo las dice.
++        if (await entrenoOido.atender(transcript, {
++          session, whisperClient, endpoint, ttsService, voiceId, callUuid, pitido: READY_BEEP_URL,
++          log: (m) => logger.info(m, { callUuid }), sigueActiva: () => callActive
++        })) continue;
++        const dic = await dictado.atender(transcript, {
++          session, whisperClient, endpoint, ttsService, voiceId, pitido: GOTIT_BEEP_URL,
++          log: (m) => logger.info(m, { callUuid }), sigueActiva: () => callActive,
++          alOir: (audio, texto) => corpus.guardar(audio, texto, { llamada: callUuid, tipo: 'dictado' })
++        });
++        if (dic && dic.hecho) continue;
++        if (dic) {
++          transcript = dic.texto;
++          avisoLectura += dic.aviso;
++        }
+       }
+ 
+-      // Transcribe
+-      const transcript = await whisperClient.transcribe(utterance.audio, {
+-        format: 'pcm',
+-        sampleRate: 16000
 +      // Parche 24: «sigue», «siguiente», «ve a la de economía»… los cumple la llamada.
 +      const ordenLectura = await control.atender(transcript, {
 +        endpoint, session, ttsService, voiceId,
 +        log: (m) => logger.info(m, { callUuid }),
 +        sigueActiva: () => callActive
-+      });
+       });
 +      if (ordenLectura) {
 +        interrumpio = ordenLectura.interrumpio;
 +        avisoLectura = ordenLectura.aviso;
 +        continue;
 +      }
-+
+ 
+-      logger.info('Transcribed', { callUuid, transcript });
+-
+-      // Handle empty transcription
+-      if (!transcript || transcript.trim().length < 2) {
+-        const clarifyUrl = await ttsService.generateSpeech(
+-          "Sorry, I didn't catch that. Could you repeat?",
+-          voiceId
+-        );
+-        if (callActive) await endpoint.play(clarifyUrl);
 +      // Parche 47: «apunta eso»: lo oído en el último minuto y medio, al backend.
 +      if (await apunte.atender(transcript, {
 +        pasiva, endpoint, ttsService, voiceId,
@@ -1435,9 +1761,14 @@ index ec1c60c..75f7fa4 100644
 +      })) {
 +        crono.cerrar('reflejo', logCrono);
 +        pasiva.dormir();
-+        continue;
-+      }
-+
+         continue;
+       }
+ 
+-      // Handle goodbye
+-      if (isGoodbye(transcript)) {
+-        const byeUrl = await ttsService.generateSpeech("Goodbye! Call again anytime.", voiceId);
+-        if (callActive) await endpoint.play(byeUrl);
+-        break;
 +      // Parche 34: la tele y lo que no hace falta pensar, sin pasar por Claude.
 +      const reflejo = await reflejos.atender(transcript, {
 +        endpoint, session, ttsService, voiceId,
@@ -1449,12 +1780,10 @@ index ec1c60c..75f7fa4 100644
 +        interrumpio = reflejo.interrumpio;
 +        avisoLectura = reflejo.aviso;
 +        continue;
-+      }
-+
+       }
+ 
        // ============================================
-       // THINKING FEEDBACK
-       // ============================================
-@@ -339,36 +544,25 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+@@ -339,36 +610,26 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
        // Check if call still active before thinking feedback
        if (!callActive) break;
  
@@ -1495,7 +1824,8 @@ index ec1c60c..75f7fa4 100644
 +        consultar: () => claudeBridge.query(
 +          (tres && tres.activa ? tres.aviso() : (llamado ? AVISO_PASIVA : '')) +
 +          (avisoLectura || (fueInterrupcion ? AVISO_INTERRUPCION : '')) + transcript,
-+          { callId: callUuid, devicePrompt: devicePrompt }
++          { callId: callUuid, devicePrompt: devicePrompt,
++            trabajos: tres ? null : trabajos, fondoMs: fondoMs(), frase: transcript }
 +        ),
 +        endpoint,
 +        ttsService,
@@ -1503,13 +1833,13 @@ index ec1c60c..75f7fa4 100644
 +        voiceId,
 +        musicaUrl: HOLD_MUSIC_URL,
 +        sigueActiva: () => callActive,
-+        extraer: extractVoiceLine,
++        extraer: tonos.conTono(extractVoiceLine),
 +        alContestar: () => crono.marca('claudeListo')
 +      });
  
        // Check if call ended during Claude processing
        if (!callActive) {
-@@ -376,14 +570,51 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+@@ -376,14 +637,64 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
          break;
        }
  
@@ -1518,12 +1848,15 @@ index ec1c60c..75f7fa4 100644
 +      control.turnoDeClaude();
  
        // 5. Extract and play voice line
-       const voiceLine = extractVoiceLine(claudeResponse);
+-      const voiceLine = extractVoiceLine(claudeResponse);
++      const conAnimo = tonos.conTono(extractVoiceLine)(claudeResponse);
++      const voiceLine = tonos.separar(conAnimo).texto;
        logger.info('Voice line', { callUuid, voiceLine });
 +      if (tres && tres.activa) tres.anotar('jarvis', voiceLine);
  
-       const responseUrl = await ttsService.generateSpeech(voiceLine, voiceId);
+-      const responseUrl = await ttsService.generateSpeech(voiceLine, voiceId);
 -      if (callActive) await endpoint.play(responseUrl);
++      const responseUrl = await ttsService.generateSpeech(conAnimo, voiceId);
 +      crono.marca('suena').cerrar('claude', logCrono);
 +      if (callActive) {
 +        interrumpio = await decirInterrumpible(endpoint, session, responseUrl,
@@ -1551,6 +1884,18 @@ index ec1c60c..75f7fa4 100644
 +        pendienteConfirmar = pc.pendiente || pendienteConfirmar;
 +        interrumpio = pc.interrumpio;
 +      }
++      // Parche 59: grabarle o ponerle un audio de WhatsApp, y lo que Claude deja aparte.
++      if (callActive && !tres) {
++        await trabajos.encargarSiLoPide(claudeResponse, transcript, devicePrompt);
++        if (!interrumpio) {
++          const nv = await notaVoz.siLoPide(claudeResponse, {
++            session, whisperClient, endpoint, ttsService, voiceId, pitido: READY_BEEP_URL,
++            log: (m) => logger.info(m, { callUuid }), sigueActiva: () => callActive
++          });
++          interrumpio = nv.interrumpio;
++          avisoLectura += nv.aviso;
++        }
++      }
 +      // Parche 53: «📞 A TRES: Erik» → marca y, si descuelga, los mete en conferencia.
 +      if (callActive && !interrumpio && !tres) {
 +        tres = await aTres.empezarSiLoPide(claudeResponse, transcript, {
@@ -1562,7 +1907,7 @@ index ec1c60c..75f7fa4 100644
  
        logger.info('Turn complete', { callUuid, turn: turnCount });
      }
-@@ -391,15 +622,17 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+@@ -391,15 +702,17 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
      // Max turns reached
      if (turnCount >= maxTurns && callActive) {
        const maxUrl = await ttsService.generateSpeech(
@@ -1582,7 +1927,7 @@ index ec1c60c..75f7fa4 100644
      logger.error('Conversation loop error', {
        callUuid,
        error: error.message,
-@@ -409,7 +642,7 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+@@ -409,7 +722,7 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
      try {
        if (session) session.setCaptureEnabled(false);
        if (callActive) {
@@ -1591,19 +1936,20 @@ index ec1c60c..75f7fa4 100644
          await endpoint.play(errUrl);
        }
      } catch (e) {
-@@ -418,6 +651,11 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+@@ -417,6 +730,12 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+     }
    } finally {
      logger.info('Conversation loop cleanup', { callUuid });
- 
++    trabajos.cerrar();     // parche 59: lo que falte, lo cuenta el puente llamándole
++
 +    // Parche 53: si había llamada a tres, se cuelga al otro y se suelta la línea.
 +    if (tres) {
 +      try { await tres.terminar(); } catch (e) { /* la limpieza no puede fallar */ }
 +    }
-+
+ 
      // Remove dialog listener
      dialog.off('destroy', onDialogDestroy);
- 
-@@ -447,6 +685,7 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+@@ -447,6 +766,7 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
        }
      }
    }
@@ -2075,10 +2421,16 @@ index 14573a0..d285abb 100644
 +  quienContesta: quienContesta
  };
 diff --git a/voice-app/lib/outbound-routes.js b/voice-app/lib/outbound-routes.js
-index 1f93c9b..91c6048 100644
+index 1f93c9b..d0a2200 100644
 --- a/voice-app/lib/outbound-routes.js
 +++ b/voice-app/lib/outbound-routes.js
-@@ -11,6 +11,8 @@ const logger = require('./logger');
+@@ -6,11 +6,14 @@
+  */
+ 
+ const express = require('express');
++var tonos = require('./tonos');
+ const router = express.Router();
+ const logger = require('./logger');
  const { OutboundSession, getSession, getAllSessions } = require('./outbound-session');
  const { initiateOutboundCall, playMessage, hangupCall } = require('./outbound-handler');
  const { runConversationLoop } = require('./conversation-loop');
@@ -2087,7 +2439,7 @@ index 1f93c9b..91c6048 100644
  
  // Dependencies injected via setupRoutes()
  var srf = null;
-@@ -21,6 +23,7 @@ var whisperClient = null;
+@@ -21,6 +24,7 @@ var whisperClient = null;
  var claudeBridge = null;
  var ttsService = null;
  var wsPort = 3001;
@@ -2095,7 +2447,7 @@ index 1f93c9b..91c6048 100644
  
  /**
   * Validate phone number format
-@@ -64,8 +67,30 @@ function validateRequest(body) {
+@@ -64,8 +68,30 @@ function validateRequest(body) {
      return { valid: false, error: 'Field "callerId" must be a valid E.164 phone number if provided' };
    }
  
@@ -2128,7 +2480,7 @@ index 1f93c9b..91c6048 100644
    }
  
    if (body.device !== undefined && typeof body.device !== 'string') {
-@@ -86,6 +111,25 @@ function validateRequest(body) {
+@@ -86,6 +112,25 @@ function validateRequest(body) {
      }
    }
  
@@ -2154,7 +2506,7 @@ index 1f93c9b..91c6048 100644
    return { valid: true };
  }
  
-@@ -101,6 +145,8 @@ function validateRequest(body) {
+@@ -101,6 +146,8 @@ function validateRequest(body) {
   *   - device: Device extension or name for voice/personality (optional)
   *   - callerId: Caller ID (optional)
   *   - timeoutSeconds: Ring timeout (optional, default: 30)
@@ -2163,7 +2515,7 @@ index 1f93c9b..91c6048 100644
   */
  router.post('/outbound-call', async function(req, res) {
    var startTime = Date.now();
-@@ -129,7 +175,21 @@ router.post('/outbound-call', async function(req, res) {
+@@ -129,7 +176,21 @@ router.post('/outbound-call', async function(req, res) {
      var deviceParam = req.body.device;
      var callerId = req.body.callerId;
      var timeoutSeconds = req.body.timeoutSeconds || 30;
@@ -2185,7 +2537,7 @@ index 1f93c9b..91c6048 100644
  
      // Look up device configuration
      var deviceConfig = null;
-@@ -162,9 +222,17 @@ router.post('/outbound-call', async function(req, res) {
+@@ -162,9 +223,17 @@ router.post('/outbound-call', async function(req, res) {
        });
      }
  
@@ -2205,7 +2557,7 @@ index 1f93c9b..91c6048 100644
          logger.error('Conversation mode dependencies not ready', {
            audioForkServer: !!audioForkServer,
            whisperClient: !!whisperClient,
-@@ -212,26 +280,113 @@ router.post('/outbound-call', async function(req, res) {
+@@ -212,27 +281,118 @@ router.post('/outbound-call', async function(req, res) {
  
      // Continue asynchronously
      (async function() {
@@ -2318,10 +2670,16 @@ index 1f93c9b..91c6048 100644
  
          // Play the initial message with device voice
 -        var voiceId = (deviceConfig && deviceConfig.voiceId) ? deviceConfig.voiceId : null;
-         await playMessage(endpoint, message, { voiceId: voiceId });
+-        await playMessage(endpoint, message, { voiceId: voiceId });
++        // Parche 59: con su tono si lo trae, y con la pregunta del saludo detrás.
++        var tono = tonos.valido(req.body.tono);
++        var pregunta = (mode === 'conversation' && saludoTrae(req.body.confirmar)) || null;
++        await playMessage(endpoint, tonos.marcar(message + (pregunta ? ' ' + pregunta.pregunta : ''), tono),
++          { voiceId: voiceId });
  
          if (mode === 'announce') {
-@@ -247,7 +402,7 @@ router.post('/outbound-call', async function(req, res) {
+           await hangupCall(dialog, endpoint, callId);
+@@ -247,7 +407,7 @@ router.post('/outbound-call', async function(req, res) {
            session.transition('CONVERSING');
  
            try {
@@ -2330,13 +2688,14 @@ index 1f93c9b..91c6048 100644
                audioForkServer: audioForkServer,
                whisperClient: whisperClient,
                claudeBridge: claudeBridge,
-@@ -257,11 +412,19 @@ router.post('/outbound-call', async function(req, res) {
+@@ -257,11 +417,20 @@ router.post('/outbound-call', async function(req, res) {
                initialContext: message,
                context: context,           // NEW: pass structured context
                skipGreeting: true,
 -              maxTurns: 20
 +              maxTurns: 20,
 +              escuchaPasiva: escuchaPasiva,
++              confirmar: pregunta,
 +              onUserTurn: function() { session.userTurns++; }
              });
  
@@ -2352,7 +2711,7 @@ index 1f93c9b..91c6048 100644
  
            } catch (convError) {
              logger.error('Conversation loop error', {
-@@ -285,8 +448,22 @@ router.post('/outbound-call', async function(req, res) {
+@@ -285,8 +454,22 @@ router.post('/outbound-call', async function(req, res) {
          else if (error.message === 'no_answer') reason = 'no_answer';
          else if (error.message === 'not_found') reason = 'not_found';
          else if (error.message === 'service_unavailable') reason = 'service_unavailable';
@@ -2376,7 +2735,20 @@ index 1f93c9b..91c6048 100644
        }
      })();
  
-@@ -395,6 +572,7 @@ function setupRoutes(deps) {
+@@ -304,6 +487,12 @@ router.post('/outbound-call', async function(req, res) {
+   }
+ });
+ 
++/** Parche 59: la pregunta con la que el backend abre la llamada, si viene entera. */
++function saludoTrae(c) {
++  return c && typeof c.id === 'string' && /^[0-9a-f-]{36}$/.test(c.id) && typeof c.pregunta === 'string'
++    ? { id: c.id, frase: String(c.frase || ''), pregunta: c.pregunta.slice(0, 300) } : null;
++}
++
+ /**
+  * GET /api/call/:callId
+  */
+@@ -395,6 +584,7 @@ function setupRoutes(deps) {
    claudeBridge = deps.claudeBridge || null;
    ttsService = deps.ttsService || null;
    wsPort = deps.wsPort || 3001;
@@ -2384,7 +2756,7 @@ index 1f93c9b..91c6048 100644
  
    var conversationReady = !!(audioForkServer && whisperClient && claudeBridge && ttsService);
  
-@@ -408,5 +586,6 @@ function setupRoutes(deps) {
+@@ -408,5 +598,6 @@ function setupRoutes(deps) {
  
  module.exports = {
    router: router,
@@ -2473,10 +2845,10 @@ index 7447c27..f568659 100644
  
      // Include conversation stats for conversation mode
 diff --git a/voice-app/lib/sip-handler.js b/voice-app/lib/sip-handler.js
-index 3fd7e7b..349decd 100644
+index 3fd7e7b..6d2b3a0 100644
 --- a/voice-app/lib/sip-handler.js
 +++ b/voice-app/lib/sip-handler.js
-@@ -4,32 +4,41 @@
+@@ -4,32 +4,49 @@
   */
  
  const { setTimeout: sleep } = require('node:timers/promises');
@@ -2498,6 +2870,14 @@ index 3fd7e7b..349decd 100644
 +const apunte = require('./apunte');
 +// Parche 53: «Jarvis, ponme con Erik»: la llamada a tres.
 +const aTres = require('./a-tres');
++// Parche 59: tono de la voz, dictado, audios de WhatsApp, trabajos aparte y el corpus.
++const tonos = require('./tonos');
++const dictado = require('./dictado');
++const notaVoz = require('./nota-voz');
++const corpus = require('./corpus');
++const entrenoOido = require('./entreno-oido');
++const { Trabajos, avisoDe, frasePara, fondoMs } = require('./trabajos');
++const saludo = require('./saludo');
  
  // Audio cue URLs
 -const READY_BEEP_URL = 'http://127.0.0.1:3000/static/ready-beep.wav';
@@ -2536,7 +2916,7 @@ index 3fd7e7b..349decd 100644
  ];
  
  function getRandomThinkingPhrase() {
-@@ -59,7 +68,7 @@ function extractDialedExtension(req) {
+@@ -59,7 +76,7 @@ function extractDialedExtension(req) {
  
  function isGoodbye(transcript) {
    const lower = transcript.toLowerCase().trim();
@@ -2545,7 +2925,16 @@ index 3fd7e7b..349decd 100644
    return goodbyePhrases.some(function(phrase) {
      return lower === phrase || lower.includes(' ' + phrase) ||
             lower.startsWith(phrase + ' ') || lower.endsWith(' ' + phrase);
-@@ -113,18 +122,29 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
+@@ -109,25 +126,46 @@ function extractVoiceLine(response) {
+  * @param {Object} deviceConfig - Device configuration (name, prompt, voiceId, etc.) or null for default
+  */
+ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfig) {
+-  const { ttsService, whisperClient, claudeBridge, wsPort, audioForkServer } = options;
++  const { whisperClient, claudeBridge, wsPort, audioForkServer } = options;
++  // Parche 59: de madrugada y en casa, la llamada entera va en voz baja (lo dice el saludo).
++  let tonoLlamada = null;
++  const ttsService = tonos.ttsConTono(options.ttsService, function () { return tonoLlamada; });
++  const trabajos = new Trabajos(callUuid, { log: function (m) { console.log('[' + new Date().toISOString() + '] ' + m); } });
  
    let session = null;
    let forkRunning = false;
@@ -2576,9 +2965,20 @@ index 3fd7e7b..349decd 100644
 +    }
 +
      // Play device-specific greeting with device voice
-     const greetingUrl = await ttsService.generateSpeech(greeting, voiceId);
-     await endpoint.play(greetingUrl);
-@@ -146,105 +166,290 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
+-    const greetingUrl = await ttsService.generateSpeech(greeting, voiceId);
+-    await endpoint.play(greetingUrl);
++    // Parche 59: si se adivina a qué llama, el saludo ya es la respuesta.
++    const pedidoSaludo = saludo.pedir(callUuid);
++    pedidoSaludo.then(function (s) { if (s && s.tono) tonoLlamada = tonos.valido(s.tono); });
++    const saludado = await saludo.saludar({
++      pedido: pedidoSaludo, deSiempre: greeting,
++      decir: async function (t) { await endpoint.play(await ttsService.generateSpeech(t, voiceId)); },
++      log: function (m) { console.log('[' + new Date().toISOString() + '] ' + m); }
++    });
+ 
+     // Start fork for entire call
+     const wsUrl = 'ws://127.0.0.1:' + wsPort + '/' + encodeURIComponent(callUuid);
+@@ -146,105 +184,360 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
      // Main conversation loop
      let turnCount = 0;
      const MAX_TURNS = 20;
@@ -2588,9 +2988,9 @@ index 3fd7e7b..349decd 100644
 +    // ni oído nuevo, se espera la frase que ya está entrando.
 +    let interrumpio = false;
 +    // Lo que pasó con la última lectura (parche 18), para anteponerlo a la pregunta.
-+    let avisoLectura = '';
++    let avisoLectura = saludado.aviso;
 +    // Lo que espera un sí o un no de viva voz (parche 20), o null.
-+    let pendienteConfirmar = null;
++    let pendienteConfirmar = saludado.pendiente;
 +    // Parche 24: por dónde va la lectura, para seguirla o saltar sin pasar por Claude.
 +    const control = new ControlLectura();
 +    const logTurno = function (m) { console.log('[' + new Date().toISOString() + '] ' + m); };
@@ -2599,6 +2999,7 @@ index 3fd7e7b..349decd 100644
 +    const musica = new MusicaPasiva(endpoint, logTurno);
 +    armarAnticipo(session, whisperClient, { activo: function (pausa) { return pasiva.anticipar(pausa, whisperClient); } });
 +    let viva = true;
++    trabajos.alAcabar = function () { if (!pendienteConfirmar) session.interrumpirEspera(); };
 +    // Parche 53: para no quedarse esperando a la llamada a tres si cuelga Mikel.
 +    let alColgar = function () {};
 +    const colgado = new Promise(function (r) { alColgar = r; });
@@ -2632,6 +3033,39 @@ index 3fd7e7b..349decd 100644
 -        console.log('[' + new Date().toISOString() + '] LISTEN Timeout: ' + err.message);
 +      if (tres && !pendienteConfirmar) pasiva.dormir();
 +
++      // Parche 59: lo que se quedó haciendo aparte ya está: se le dice ahora, entre frases.
++      if (!tres && !pendienteConfirmar && !interrumpio && trabajos.hayListo()) {
++        const t = trabajos.siguiente();
++        const dicho = frasePara(t, extractVoiceLine);
++        interrumpio = await decirInterrumpible(endpoint, session, await ttsService.generateSpeech(dicho, voiceId), logTurno);
++        avisoLectura = avisoDe(t, dicho) + avisoLectura;
++        pasiva.despertar();
++        // Lo que tardaba puede acabar en «se lo leo», «se lo busco» o un audio, como cualquier turno.
++        const c59 = {
++          session, whisperClient, endpoint, ttsService, voiceId, control, pitido: READY_BEEP_URL,
++          musicaUrl: HOLD_MUSIC_URL, log: logTurno, sigueActiva: () => viva
++        };
++        for (const hacer of [leerSiLoPide, notaVoz.siLoPide]) {
++          if (interrumpio || !viva) break;
++          const h = await hacer(t.respuesta, c59);
++          interrumpio = h.interrumpio;
++          avisoLectura += h.aviso;
++        }
++        if (!interrumpio && viva) {
++          const pt = await preguntarSiLoPide(t.respuesta, {
++            endpoint, session, ttsService, voiceId, log: logTurno, sigueActiva: () => viva
++          });
++          pendienteConfirmar = pt.pendiente;
++          interrumpio = pt.interrumpio;
++        }
+       }
+ 
+-      session.setCaptureEnabled(false);
+-
+-      if (!utterance) {
+-        const promptUrl = await ttsService.generateSpeech("I didn't hear anything. Are you still there?", voiceId);
+-        await endpoint.play(promptUrl);
+-        continue;
 +      // Parche 22: dormido, el turno no empieza hasta que alguien le nombra.
 +      let transcript = null;
 +      let llamado = false;
@@ -2651,6 +3085,7 @@ index 3fd7e7b..349decd 100644
 +        });
 +        await musica.callar();
 +        if (!oido) break;
++        if (oido.interrumpida) continue;
 +        if (oido.tope) {
 +          await endpoint.play(await ttsService.generateSpeech(FRASES_PASIVA.tope, voiceId));
 +          break;
@@ -2663,17 +3098,17 @@ index 3fd7e7b..349decd 100644
 +          const uf = pasiva.ultimaFrase || {};
 +          if (typeof uf.finHabla === 'number') crono.marca('finHabla', uf.finHabla);
 +          crono.marca('cierre', uf.cierreEn).marca('texto', uf.textoEn);
++          if (!tres) corpus.guardar(uf.audio, uf.texto, { llamada: callUuid, tipo: 'nombrado' });
 +        } else {
 +          await endpoint.play(await ttsService.generateSpeech(FRASES_PASIVA.despierta, voiceId));
 +        }
        }
  
--      session.setCaptureEnabled(false);
--
--      if (!utterance) {
--        const promptUrl = await ttsService.generateSpeech("I didn't hear anything. Are you still there?", voiceId);
--        await endpoint.play(promptUrl);
--        continue;
+-      // GOT-IT BEEP
+-      try {
+-        await endpoint.play(GOTIT_BEEP_URL);
+-      } catch (e) {
+-        console.log('[' + new Date().toISOString() + '] BEEP: Got-it beep failed, continuing');
 +      if (transcript === null) {
 +        // READY BEEP
 +        if (!interrumpio) {
@@ -2702,6 +3137,12 @@ index 3fd7e7b..349decd 100644
 +
 +        session.setCaptureEnabled(false);
 +
++        // Parche 59: no es silencio, es que hay algo que decirle.
++        if (!utterance && !pendienteConfirmar && trabajos.hayListo()) {
++          turnCount--;
++          continue;
++        }
++
 +        // Parche 22: tras contestar, si no le dices nada más, vuelve a dormirse sin preguntar.
 +        if (!utterance && pasiva.activa) {
 +          pasiva.dormir();
@@ -2729,6 +3170,7 @@ index 3fd7e7b..349decd 100644
 +        // Transcribe
 +        transcript = await transcribiendo;
 +        crono.marca('texto');
++        if (!tres) corpus.guardar(audioDeLaFrase, transcript, { llamada: callUuid, tipo: pendienteConfirmar ? 'respuesta' : 'turno' });
 +
 +        console.log('[' + new Date().toISOString() + '] WHISPER: "' + transcript + '"');
 +
@@ -2745,17 +3187,6 @@ index 3fd7e7b..349decd 100644
 +        }
        }
  
--      // GOT-IT BEEP
--      try {
--        await endpoint.play(GOTIT_BEEP_URL);
--      } catch (e) {
--        console.log('[' + new Date().toISOString() + '] BEEP: Got-it beep failed, continuing');
-+      // Parche 53: «cuelga», «déjanos solos»… en la llamada a tres, antes que nada.
-+      if (tres && tres.activa) {
-+        if (!llamado) tres.anotar('mikel', transcript);
-+        if (!pendienteConfirmar && await tres.orden(transcript)) continue;
-       }
- 
 -      // Transcribe
 -      const transcript = await whisperClient.transcribe(utterance.audio, {
 -        format: 'pcm',
@@ -2763,7 +3194,12 @@ index 3fd7e7b..349decd 100644
 -      });
 -
 -      console.log('[' + new Date().toISOString() + '] WHISPER: "' + transcript + '"');
--
++      // Parche 53: «cuelga», «déjanos solos»… en la llamada a tres, antes que nada.
++      if (tres && tres.activa) {
++        if (!llamado) tres.anotar('mikel', transcript);
++        if (!pendienteConfirmar && await tres.orden(transcript)) continue;
++      }
+ 
 -      if (!transcript || transcript.trim().length < 2) {
 -        const clarifyUrl = await ttsService.generateSpeech("Sorry, I didn't catch that. Could you repeat?", voiceId);
 -        await endpoint.play(clarifyUrl);
@@ -2806,6 +3242,25 @@ index 3fd7e7b..349decd 100644
 +        avisoLectura = rc.aviso + avisoLectura;
 +        // Parche 56: sigue en el aire un turno más (`gracia`), por si el sí llega ahora.
 +        pendienteConfirmar = rc.pendiente || null;
++      }
++
++      // Parche 59: «toma nota»: se calla hasta que acabe y lo piensa todo junto.
++      if (!(tres && tres.activa)) {
++        // «Entrena el oído»: le dicta frases y guarda cómo las dice.
++        if (await entrenoOido.atender(transcript, {
++          session, whisperClient, endpoint, ttsService, voiceId, callUuid, pitido: READY_BEEP_URL,
++          log: logTurno, sigueActiva: () => viva
++        })) continue;
++        const dic = await dictado.atender(transcript, {
++          session, whisperClient, endpoint, ttsService, voiceId, pitido: GOTIT_BEEP_URL,
++          log: logTurno, sigueActiva: () => viva,
++          alOir: (audio, texto) => corpus.guardar(audio, texto, { llamada: callUuid, tipo: 'dictado' })
++        });
++        if (dic && dic.hecho) continue;
++        if (dic) {
++          transcript = dic.texto;
++          avisoLectura += dic.aviso;
++        }
 +      }
  
 -      // Hold music in background
@@ -2867,7 +3322,8 @@ index 3fd7e7b..349decd 100644
 +          return claudeBridge.query(
 +            (tres && tres.activa ? tres.aviso() : (llamado ? AVISO_PASIVA : '')) +
 +            (avisoLectura || (fueInterrupcion ? AVISO_INTERRUPCION : '')) + transcript,
-+            { callId: callUuid, devicePrompt: devicePrompt }
++            { callId: callUuid, devicePrompt: devicePrompt,
++              trabajos: tres ? null : trabajos, fondoMs: fondoMs(), frase: transcript }
 +          );
 +        },
 +        endpoint: endpoint,
@@ -2875,7 +3331,7 @@ index 3fd7e7b..349decd 100644
 +        frase: thinkingPhrase,
 +        voiceId: voiceId,
 +        musicaUrl: HOLD_MUSIC_URL,
-+        extraer: extractVoiceLine,
++        extraer: tonos.conTono(extractVoiceLine),
 +        alContestar: function () { crono.marca('claudeListo'); }
 +      });
 +
@@ -2884,12 +3340,15 @@ index 3fd7e7b..349decd 100644
 +      control.turnoDeClaude();
  
        // Extract and play voice line with device voice
-       const voiceLine = extractVoiceLine(claudeResponse);
+-      const voiceLine = extractVoiceLine(claudeResponse);
++      const conAnimo = tonos.conTono(extractVoiceLine)(claudeResponse);
++      const voiceLine = tonos.separar(conAnimo).texto;
        console.log('[' + new Date().toISOString() + '] VOICE: "' + voiceLine + '"');
 +      if (tres && tres.activa) tres.anotar('jarvis', voiceLine);
  
-       const responseUrl = await ttsService.generateSpeech(voiceLine, voiceId);
+-      const responseUrl = await ttsService.generateSpeech(voiceLine, voiceId);
 -      await endpoint.play(responseUrl);
++      const responseUrl = await ttsService.generateSpeech(conAnimo, voiceId);
 +      crono.marca('suena').cerrar('claude', logTurno);
 +      interrumpio = await decirInterrumpible(endpoint, session, responseUrl, function (m) {
 +        console.log('[' + new Date().toISOString() + '] ' + m);
@@ -2914,6 +3373,18 @@ index 3fd7e7b..349decd 100644
 +        pendienteConfirmar = pc.pendiente || pendienteConfirmar;
 +        interrumpio = pc.interrumpio;
 +      }
++      // Parche 59: grabarle o ponerle un audio de WhatsApp, y lo que Claude deja aparte.
++      if (viva && !tres) {
++        await trabajos.encargarSiLoPide(claudeResponse, transcript, devicePrompt);
++        if (!interrumpio) {
++          const nv = await notaVoz.siLoPide(claudeResponse, {
++            session, whisperClient, endpoint, ttsService, voiceId, pitido: READY_BEEP_URL,
++            log: logTurno, sigueActiva: () => viva
++          });
++          interrumpio = nv.interrumpio;
++          avisoLectura += nv.aviso;
++        }
++      }
 +      // Parche 53: «📞 A TRES: Erik» → marca y, si descuelga, los mete en conferencia.
 +      if (viva && !interrumpio && !tres) {
 +        tres = await aTres.empezarSiLoPide(claudeResponse, transcript, {
@@ -2932,7 +3403,7 @@ index 3fd7e7b..349decd 100644
        await endpoint.play(maxUrl);
      }
  
-@@ -252,12 +457,17 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
+@@ -252,11 +545,17 @@ async function conversationLoop(endpoint, dialog, callUuid, options, deviceConfi
      console.error('[' + new Date().toISOString() + '] CONVERSATION Error:', error.message);
      try {
        if (session) session.setCaptureEnabled(false);
@@ -2942,20 +3413,20 @@ index 3fd7e7b..349decd 100644
      } catch (e) {}
    } finally {
      console.log('[' + new Date().toISOString() + '] CONVERSATION Cleanup...');
- 
++    trabajos.cerrar();     // parche 59: lo que falte, lo cuenta el puente llamándole
++
 +    // Parche 53: si había llamada a tres, se cuelga al otro y se suelta la línea.
 +    if (tres) {
 +      try { await tres.terminar(); } catch (e) { /* la limpieza no puede fallar */ }
 +    }
-+
+ 
      try {
        await claudeBridge.endSession(callUuid);
-     } catch (e) {}
 diff --git a/voice-app/lib/tts-service.js b/voice-app/lib/tts-service.js
-index 234b7b5..9aa64a3 100644
+index 234b7b5..e5491fd 100644
 --- a/voice-app/lib/tts-service.js
 +++ b/voice-app/lib/tts-service.js
-@@ -1,12 +1,36 @@
+@@ -1,20 +1,126 @@
  /**
 - * ElevenLabs Text-to-Speech Service
 + * Text-to-Speech Service
@@ -2991,9 +3462,11 @@ index 234b7b5..9aa64a3 100644
  const crypto = require('crypto');
 +const { EventEmitter } = require('events');
  const logger = require('./logger');
++// Parche 59: la frase puede traer su tono pegado («⟦susurro⟧…»).
++const tonos = require('./tonos');
  
  const ELEVENLABS_API_KEY = process.env.ELEVENLABS_API_KEY;
-@@ -14,7 +38,84 @@ const ELEVENLABS_API_URL = 'https://api.elevenlabs.io/v1';
+ const ELEVENLABS_API_URL = 'https://api.elevenlabs.io/v1';
  
  // Default voice IDs (can be customized)
  const DEFAULT_VOICE_ID = 'JAgnJveGGUh4qy4kh6dF'; // Morpheus voice
@@ -3022,6 +3495,9 @@ index 234b7b5..9aa64a3 100644
 +const VOZ_URL       = (process.env.VOZ_URL || '').replace(/\/+$/, '');
 +const VOZ_TOKEN     = process.env.VOZ_TOKEN || '';
 +const VOZ_VOZ       = process.env.VOZ_VOZ || '';
++// Parche 59: las voces de Piper entrenadas para cada tono, con {tono} en el nombre
++// (piper:es_ES-jarvis-{tono}-medium). Vacía = los dice Fish.
++const VOZ_ANIMOS    = process.env.VOZ_ANIMOS || '';
 +const VOZ_VELOCIDAD = parseFloat(process.env.VOZ_VELOCIDAD || '1') || 1;
 +// Más corto que el de las de fuera: Piper tarda ~0,1-0,3 s por frase, así que pasar de
 +// esto es que jacobo o su red no están, y hay otra voz esperando.
@@ -3079,7 +3555,7 @@ index 234b7b5..9aa64a3 100644
  
  // Audio output directory (set via setAudioDir)
  let audioDir = path.join(__dirname, '../audio-temp');
-@@ -38,100 +139,365 @@ function setAudioDir(dir) {
+@@ -38,100 +144,372 @@ function setAudioDir(dir) {
   * @param {string} text - Text being converted
   * @returns {string} Filename (without path)
   */
@@ -3117,9 +3593,10 @@ index 234b7b5..9aa64a3 100644
 +  return Buffer.from(response.data);
 +}
 +
-+async function sintetizarJacobo(text) {
++async function sintetizarJacobo(text, voiceId, tono) {
 +  const datos = { texto: text, velocidad: VOZ_VELOCIDAD };
-+  if (VOZ_VOZ) datos.voz = VOZ_VOZ;
++  if (tono && VOZ_ANIMOS) datos.voz = VOZ_ANIMOS.replace('{tono}', tono);
++  else if (VOZ_VOZ) datos.voz = VOZ_VOZ;
 +  const response = await axios({
 +    method: 'POST',
 +    url: `${VOZ_URL}/decir`,
@@ -3175,8 +3652,8 @@ index 234b7b5..9aa64a3 100644
 +}
 +
 +// Aquí no hay marcado: el texto va como campo de un JSON.
-+function peticionFish(text) {
-+  const datos = { text: text, format: 'mp3', latency: FISH_AUDIO_LATENCIA };
++function peticionFish(text, tono) {
++  const datos = { text: (tonos.ETIQUETAS[tono] || '') + text, format: 'mp3', latency: FISH_AUDIO_LATENCIA };
 +  if (FISH_AUDIO_VOICE) datos.reference_id = FISH_AUDIO_VOICE;
 +  return {
 +    method: 'POST',
@@ -3190,8 +3667,8 @@ index 234b7b5..9aa64a3 100644
 +// Una voz con `peticion` y sin `sintetizar` se sintetiza entera igual, si no va en directo
 +for (const v of Object.keys(VOCES)) {
 +  if (!VOCES[v].sintetizar && VOCES[v].peticion) {
-+    VOCES[v].sintetizar = async function (text, voiceId) {
-+      const cfg = VOCES[v].peticion(text, v === 'azure' ? vozPedida(voiceId) : null);
++    VOCES[v].sintetizar = async function (text, voiceId, tono) {
++      const cfg = VOCES[v].peticion(text, v === 'azure' ? vozPedida(voiceId) : tono);
 +      cfg.responseType = 'arraybuffer';
 +      cfg.timeout = TTS_TIMEOUT_MS;
 +      const response = await axios(cfg);
@@ -3218,9 +3695,9 @@ index 234b7b5..9aa64a3 100644
 -  try {
 -    if (!ELEVENLABS_API_KEY) {
 -      throw new Error('ELEVENLABS_API_KEY environment variable not set');
-+function abrirEnDirecto(voz, text, voiceId) {
++function abrirEnDirecto(voz, text, voiceId, tono) {
 +  return new Promise(function (resolve, reject) {
-+    const cfg = VOCES[voz].peticion(text, voz === 'azure' ? vozPedida(voiceId) : null);
++    const cfg = VOCES[voz].peticion(text, voz === 'azure' ? vozPedida(voiceId) : tono);
 +    cfg.responseType = 'stream';
 +    cfg.timeout = TTS_PRIMER_BYTE_MS;
 +    let resuelto = false;
@@ -3447,10 +3924,17 @@ index 234b7b5..9aa64a3 100644
 +  }
 +  return generar(text, voiceId);
 +}
-+
-+async function generar(text, voiceId = DEFAULT_VOICE_ID) {
+ 
+-    throw new Error(`TTS generation failed: ${error.message}`);
++async function generar(frase, voiceId = DEFAULT_VOICE_ID) {
 +  const startTime = Date.now();
++  const { tono, texto: text } = tonos.separar(frase);
 +  let orden = ordenDeVoces().filter(function (v) { return VOCES[v].configurada(); });
++  // Parche 59: con tono va delante quien sabe ponerlo. Si falla, las de siempre sin él.
++  const conAnimo = tono && !vozPedida(voiceId) ? (VOZ_ANIMOS ? 'jacobo' : 'fish') : null;
++  if (conAnimo && VOCES[conAnimo].configurada()) {
++    orden = [conAnimo].concat(orden.filter(function (v) { return v !== conAnimo; }));
++  }
 +  // Parche 45: con una voz pedida, Azure va delante. Si falla, las de siempre detrás:
 +  // cambiar de voz a media llamada es mejor que quedarse mudo.
 +  if (vozPedida(voiceId) && VOCES.azure.configurada()) {
@@ -3458,9 +3942,8 @@ index 234b7b5..9aa64a3 100644
 +  }
 +  if (!orden.length) {
 +    throw new Error('TTS generation failed: no hay ninguna voz configurada (ELEVENLABS_API_KEY o AZURE_SPEECH_*)');
-+  }
- 
--    throw new Error(`TTS generation failed: ${error.message}`);
+   }
++
 +  // Las apartadas van al final, no fuera: si todas lo están, se prueban igual antes
 +  // que dejar la llamada muda.
 +  const ahora = Date.now();
@@ -3473,14 +3956,14 @@ index 234b7b5..9aa64a3 100644
 +    try {
 +      logger.info('Generating speech', { proveedor: voz, textLength: text.length, voiceId });
 +      if (enDirecto(voz)) {
-+        const id = await abrirEnDirecto(voz, text, voiceId);
++        const id = await abrirEnDirecto(voz, text, voiceId, tono);
 +        delete apartadaHasta[voz];
 +        logger.info('Speech generation successful', {
 +          proveedor: voz, enDirecto: true, id, latency: Date.now() - startTime, textLength: text.length
 +        });
 +        return `shout://127.0.0.1:${process.env.HTTP_PORT || 3000}/tts-stream/${id}.mp3`;
 +      }
-+      const audio = await VOCES[voz].sintetizar(text, voiceId);
++      const audio = await VOCES[voz].sintetizar(text, voiceId, tono);
 +      if (!audio || !audio.length) throw new Error('respuesta sin audio');
 +
 +      const filename = generateFilename(text, VOCES[voz].ext);
@@ -3513,13 +3996,13 @@ index 234b7b5..9aa64a3 100644
 +        apartadaMs: pausa
 +      });
 +    }
-   }
++  }
 +
 +  throw new Error(`TTS generation failed: ninguna voz ha podido (${ultimo && ultimo.message})`);
  }
  
  /**
-@@ -145,7 +511,7 @@ function cleanupOldFiles(maxAgeMs = 60 * 60 * 1000) {
+@@ -145,7 +523,7 @@ function cleanupOldFiles(maxAgeMs = 60 * 60 * 1000) {
  
      let deletedCount = 0;
      files.forEach(file => {
@@ -3528,7 +4011,7 @@ index 234b7b5..9aa64a3 100644
          return;
        }
  
-@@ -197,14 +563,38 @@ async function getAvailableVoices() {
+@@ -197,14 +575,38 @@ async function getAvailableVoices() {
  // Initialize audio directory
  setAudioDir(audioDir);
  
@@ -3909,3 +4392,15 @@ index fae405d..a9673a7 100644
 +  isAvailable,
 +  oidoDisponible
  };
+diff --git a/voice-app/package.json b/voice-app/package.json
+index 848887a..23e4999 100644
+--- a/voice-app/package.json
++++ b/voice-app/package.json
+@@ -17,6 +17,7 @@
+     "drachtio-srf": "^4.5.0",
+     "express": "^4.18.2",
+     "openai": "^4.20.0",
++    "opusscript": "^0.1.1",
+     "uuid": "^9.0.0",
+     "wavefile": "^11.0.0",
+     "ws": "^8.14.0"
