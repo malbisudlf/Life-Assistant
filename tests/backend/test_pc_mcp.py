@@ -177,6 +177,28 @@ def test_cada_peticion_cuenta_como_uso(pc, monkeypatch):
     assert pc.sin_uso_hace() == pytest.approx(0)
 
 
+def test_sin_el_token_no_cuenta_como_uso(pc, monkeypatch):
+    """Issue #288: con el token mal no se mantiene abierto el puerto."""
+    import asyncio
+    usos, dentro, codigos = [], [], []
+    monkeypatch.setattr(pc, "marcar_uso", lambda: usos.append(1))
+
+    class Mcp:
+        def streamable_http_app(self):
+            async def app(scope, receive, send):
+                dentro.append(1)
+            return app
+
+    async def enviar(m):
+        if m["type"] == "http.response.start":
+            codigos.append(m["status"])
+
+    app = pc.app_http(Mcp(), "bueno")
+    for cabecera in (b"", b"Bearer malo", b"Bearer bueno"):
+        asyncio.run(app({"type": "http", "headers": [(b"authorization", cabecera)]}, None, enviar))
+    assert codigos == [401, 401] and len(usos) == 1 and len(dentro) == 1
+
+
 def test_espera_a_que_el_puerto_se_pueda_usar(pc):
     """Dos arranques seguidos murieron con «could not bind» el 2026-10-28: se reintenta."""
     intentos = []

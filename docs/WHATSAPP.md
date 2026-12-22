@@ -115,7 +115,11 @@ Pedido el 2026-11-02.
 1. **El texto se queda en `caja`.** El puente lo guarda 30 días
    (`PUENTE_RETENCION_DIAS`) y lo purga cada hora. El backend lo pide cuando Jarvis lo
    necesita, lo usa y lo olvida, como el cuerpo de un correo. En Supabase no hay tabla de
-   WhatsApp ni la habrá.
+   WhatsApp ni la habrá. **Una excepción, acotada:** lo que se propone (el chat y el texto,
+   también dentro de un lote) está en `jarvis_preguntas` mientras espera tu «sí», porque es
+   lo que se manda. Al contestar se vacía en la misma escritura (`_sin_texto_ajeno`), y lo que
+   nadie contesta lo barre el tick cada hora cuando caduca (`_olvidar_whatsapps`). Hasta el
+   2026-12-22 no se borraba nunca (issue #297).
 2. **Enviar se confirma.** Es la única acción de Jarvis que le llega a otra persona. La
    frase del botón la escribe el backend con un nombre seguro (regla 7) y el texto entero
    (`_describir_whatsapp_enviar`): lo que lees es lo que se manda. Por teléfono también
@@ -237,8 +241,8 @@ en una y cambia `[audio]` por `[audio] lo que dice`. Una nota de 22 s tarda 1,5 
 como cualquier mensaje. Hasta 5 minutos y 16 MB. Las del historial del vínculo no se transcriben.
 Se transcriben las de tus contactos por privado y, desde el 2026-11-07, **todas las de tus
 grupos**, sea quien sea quien la mande: las pediste para leerlas con Jarvis. La vigilancia sigue
-mirando solo los chats individuales, así que el texto de un grupo no va al clasificador; solo lo lee
-el modelo cuando le pides ese grupo. Bajarla no la marca como escuchada: eso solo lo manda
+mirando solo los chats individuales y los grupos de `WHATSAPP_VIGILAR_GRUPOS`: el texto de los demás
+grupos no va al clasificador, y solo lo lee el modelo cuando le pides ese grupo. Bajarla no la marca como escuchada: eso solo lo manda
 `MarkRead`, que el puente no llama nunca, y el micrófono sigue gris para quien la mandó.
 
 La ráfaga espera a la transcripción: si lleva un `[audio]` a secas, se atiende cuando llega el

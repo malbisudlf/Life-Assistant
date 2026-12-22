@@ -1640,6 +1640,26 @@ def _extract_service_token(request: Request, token_qs: str = "") -> str:
 _token_por_query_visto: set = set()
 
 
+class _SinTokenEnAccesos(logging.Filter):
+    """Tapa los secretos de la query en el registro de accesos de uvicorn.
+
+    Mientras quede un cliente que mande `?token=` (el Atajo de salud del iPhone), uvicorn
+    escribía la ruta entera, token incluido, en `docker logs` cada vez que llamaba
+    (visto el 2026-12-22). Se tapa el valor y se deja el resto: qué ruta y qué código.
+    """
+    _SECRETO = re.compile(r"([?&](?:token|key|apikey|api_key|clave|llave|secret|password)=)[^&\s\"]+",
+                          re.IGNORECASE)
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            record.args = tuple(self._SECRETO.sub(r"\1***", a) if isinstance(a, str) else a
+                                for a in record.args)
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(_SinTokenEnAccesos())
+
+
 def _token_ok(provided: str, expected: str) -> bool:
     """Comparación en tiempo constante; falsa si el token esperado no está configurado."""
     if not expected or not provided:
@@ -7853,9 +7873,11 @@ def _cliente_http(request: Request) -> str:
     del envoltorio, un paso más atrás: registrar el error no sirve de nada si no
     identifica al cliente que hay que arreglar.
 
-    Se recorta porque va a app_logs y el UA lo escribe el cliente.
+    Se recorta, y sin caracteres de control, porque va a app_logs y al registro de texto
+    y el UA lo escribe el cliente.
     """
-    return (request.headers.get("user-agent") or "?")[:120]
+    ua = (request.headers.get("user-agent") or "?")[:120]
+    return "".join(c if c.isprintable() else " " for c in ua)
 
 
 def _forma_cuerpo(request: Request, raw: bytes, body) -> dict:
@@ -14356,6 +14378,8 @@ def ha_brief_tick(request: Request, token: str = ""):
                **paso(_retomar_llamada_despliegue_segura),
                # El WhatsApp programado que el puente no pudo mandar, para contártelo.
                **paso(_avisar_whatsapp_programados_seguro),
+               # Y el texto de los que se propusieron, fuera de Supabase cuando ya no hace falta.
+               **paso(_olvidar_whatsapps_seguro),
                # Los recados: la siguiente llamada de un asunto, o preguntarte si se hace.
                **paso(_recados_tick_seguro),
                # Las misiones: respuestas recogidas, plazos y, como mucho, un paso (en su hilo).
@@ -19211,7 +19235,7 @@ def borrar_alarma(alarma_id: str = _uuid_path(),
 # ── Alarma automática del entreno temprano ───────────────────────────────────
 # Si en el calendario hay un evento cuyo título contiene ALARMA_ENTRENO_TITULO y empieza
 # a ALARMA_ENTRENO_HORA, se pone sola una alarma de respaldo ese día a
-# ALARMA_ENTRENO_ALARMA. Pedido el 2026-10-21 para «entrenamiento gente» a las 7:15 →
+# ALARMA_ENTRENO_ALARMA. Pedido el 2026-10-21 para una clase a las 7:15 →
 # alarma a las 6:45. Va en el brief-tick (cada 5 min, mira cada ALARMA_ENTRENO_CADA_MIN)
 # y no en las reglas: una alarma no es un aviso y no puede depender de REGLAS_PROACTIVAS.
 #
@@ -24511,17 +24535,40 @@ def _terceros_hoy() -> int:
         return sum(1 for m in _terceros.values() if m["dia"] == hoy and not m.get("propio"))
 
 
+def _tercero_en_la_linea() -> Optional[dict]:
+    """Quién ocupa la línea fija. Con `_terceros_lock` ya cogido."""
+    ahora = time.time()
+    for m in _terceros.values():
+        # Parche 53: una llamada a tres de la que la voice-app no dio el final (un
+        # reinicio a mitad) no ocupa la línea para siempre.
+        if (m.get("a_tres") and m["estado"] in ("llamando", "hablando")
+                and ahora - m["creada"] > A_TRES_CADUCA_SEG):
+            m.update(estado="fallida", fin="sin noticias de la voice-app")
+    return next((m for m in _terceros.values() if m["estado"] in ("llamando", "hablando")),
+                None)
+
+
 def _tercero_en_curso() -> Optional[dict]:
     with _terceros_lock:
-        ahora = time.time()
-        for m in _terceros.values():
-            # Parche 53: una llamada a tres de la que la voice-app no dio el final (un
-            # reinicio a mitad) no ocupa la línea para siempre.
-            if (m.get("a_tres") and m["estado"] in ("llamando", "hablando")
-                    and ahora - m["creada"] > A_TRES_CADUCA_SEG):
-                m.update(estado="fallida", fin="sin noticias de la voice-app")
-        return next((m for m in _terceros.values() if m["estado"] in ("llamando", "hablando")),
-                    None)
+        return _tercero_en_la_linea()
+
+
+def _tercero_reservar(mision: dict) -> Optional[dict]:
+    """Ocupa la línea con esta llamada, o devuelve la que ya la ocupa (y no hace nada).
+
+    Mirar y ocupar van bajo el mismo cerrojo. Entre el primer `_tercero_en_curso` y apuntar
+    la llamada se buscan los contactos por red (iCloud, hasta 40 s): dos peticiones casi a
+    la vez pasaban las dos la comprobación y marcaban las dos por la misma línea."""
+    with _terceros_lock:
+        ocupada = _tercero_en_la_linea()
+        if ocupada:
+            return ocupada
+        _terceros[mision["tid"]] = mision
+        # Las más viejas fuera: en memoria se queda lo justo para «¿qué ha dicho Erik?».
+        for viejo in sorted(_terceros, key=lambda k: _terceros[k]["creada"])[:-TERCEROS_RECIENTES_MAX]:
+            if _terceros[viejo]["estado"] not in ("llamando", "hablando"):
+                del _terceros[viejo]
+    return None
 
 
 def _apertura_tercero(nombre: str, mensaje: str, propio: bool = False) -> str:
@@ -24620,15 +24667,6 @@ def _j_llamar_a_alguien(nombre: str, mensaje: str, objetivo: str, contexto: str 
         return {"ok": False, "error": destino["error"]}
     c, propio = destino["contacto"], destino["propio"]
     tel = c["telefono"]
-    if not propio and not recado:
-        # «La próxima vez que hables con Erik, dile…»: se lo dice Jarvis en esta llamada, y a
-        # Mikel le llega el aviso de que se lo ha dicho (ver «Recordatorios por sitio o por
-        # persona»). Lo escribió Mikel, así que va en el encargo y no como dato ajeno.
-        recuerdos = _recordar_por_persona(tel, c["nombre"], "llamada")
-        if recuerdos:
-            objetivo += (" Además, de parte de Mikel, díselo en cuanto encaje: "
-                         + "; ".join(f"«{r}»" for r in recuerdos) + ".")
-
     tid = str(uuid.uuid4())
     apertura = _apertura_tercero(c["pila"], mensaje, propio)
     mision = {"tid": tid, "nombre": c["nombre"], "telefono": tel, "objetivo": objetivo,
@@ -24640,12 +24678,19 @@ def _j_llamar_a_alguien(nombre: str, mensaje: str, objetivo: str, contexto: str 
               "recado": recado,
               "claude": "abriendo" if _tercero_con_claude() else "", "dia": _ahora_local().date().isoformat(), "turnos": [{"quien": "jarvis", "texto": apertura}],
               "resultado": "", "call_id": "", "fin": "", "guion": {}, "aciertos": 0}
-    with _terceros_lock:
-        _terceros[tid] = mision
-        # Las más viejas fuera: en memoria se queda lo justo para «¿qué ha dicho Erik?».
-        for viejo in sorted(_terceros, key=lambda k: _terceros[k]["creada"])[:-TERCEROS_RECIENTES_MAX]:
-            if _terceros[viejo]["estado"] not in ("llamando", "hablando"):
-                del _terceros[viejo]
+    en_curso = _tercero_reservar(mision)
+    if en_curso:
+        return {"ok": False, "error": f"Ya estoy en una llamada con {en_curso['nombre']}: "
+                                      "la línea fija es una."}
+    if not propio and not recado:
+        # «La próxima vez que hables con Erik, dile…»: se lo dice Jarvis en esta llamada, y a
+        # Mikel le llega el aviso de que se lo ha dicho (ver «Recordatorios por sitio o por
+        # persona»). Lo escribió Mikel, así que va en el encargo y no como dato ajeno.
+        # Con la línea ya reservada: mirarlos los da por dichos.
+        recuerdos = _recordar_por_persona(tel, c["nombre"], "llamada")
+        if recuerdos:
+            mision["objetivo"] += (" Además, de parte de Mikel, díselo en cuanto encaje: "
+                                   + "; ".join(f"«{r}»" for r in recuerdos) + ".")
     if mision["claude"]:
         _terceros_claude_listo[tid] = threading.Event()
         threading.Thread(target=_abrir_tercero_claude, args=(mision,), daemon=True,
@@ -25101,11 +25146,9 @@ def telefono_a_tres(request: Request, body: ATresIn):
               "devolver": False, "recado": "", "claude": "",
               "dia": _ahora_local().date().isoformat(), "turnos": [], "resultado": "",
               "call_id": body.call_id, "fin": "", "guion": {}, "aciertos": 0}
-    with _terceros_lock:
-        _terceros[tid] = mision
-        for viejo in sorted(_terceros, key=lambda k: _terceros[k]["creada"])[:-TERCEROS_RECIENTES_MAX]:
-            if _terceros[viejo]["estado"] not in ("llamando", "hablando"):
-                del _terceros[viejo]
+    en_curso = _tercero_reservar(mision)
+    if en_curso:
+        return {"ok": False, "frase": f"La línea fija está ocupada con {en_curso['nombre']}, señor."}
     logger.info("A tres: llamando a un contacto (%s)", tid)
     # Lo que Mikel pidió recordar al hablar con esta persona: le llega al móvil, y va en la
     # respuesta para que la voice-app pueda decírselo al conectar (hoy no lo lee: parche
@@ -26398,6 +26441,8 @@ def _mision_contexto(fila: dict) -> str:
 def _mision_rastro(nombre: str, args: dict) -> str:
     """Lo que queda en la bitácora de una herramienta usada: el nombre y su argumento
     principal, recortado. Para que él vea qué hizo, no para repetirlo."""
+    if nombre in _PREGUNTAS_CON_WHATSAPP:
+        return nombre     # la bitácora va a Supabase, y el texto de un WhatsApp no
     for clave in ("consulta", "q", "query", "tema", "url", "texto", "titulo", "nombre", "buscar"):
         valor = (args or {}).get(clave)
         if isinstance(valor, str) and valor.strip():
@@ -26434,9 +26479,14 @@ def _mision_herramienta(fila: dict, nombre: str, args: dict, permitidas: set,
                                titulo=f"🛰 {_mision_titulo(fila)}")
         if not r.get("ok"):
             return {"ok": False, "error": r.get("motivo") or "No se ha podido proponer."}
-        propuestas.append({"id": r["id"], "texto": r["lo_que_se_hara"],
+        # Lo que queda en la misión (Supabase), sin el texto del WhatsApp: «Mandar por
+        # WhatsApp a Aimar» basta para saber qué propuso.
+        dicho = r["lo_que_se_hara"]
+        if nombre in _PREGUNTAS_CON_WHATSAPP:
+            dicho = dicho.split(": «", 1)[0]
+        propuestas.append({"id": r["id"], "texto": dicho,
                            "cuando": datetime.now(timezone.utc).isoformat()})
-        apuntar(f"Le propuse en el móvil: {r['lo_que_se_hara']}")
+        apuntar(f"Le propuse en el móvil: {dicho}")
         return {"ok": True, "estado": "propuesto_en_su_movil", "lo_que_se_hara": r["lo_que_se_hara"],
                 "nota": "NO está hecho: depende de que pulse «Sí». En el siguiente paso verás si "
                         "contestó. Apúntalo en tus notas como propuesto."}
@@ -29112,7 +29162,9 @@ def _responder_pregunta(pid: str, n: int) -> dict:
         r = http.patch(f"{PREGUNTAS_URL}?id=eq.{pid}&respuesta=is.null",
                        headers={**supabase_headers(), "Prefer": "return=representation"},
                        json={"respuesta": eleccion,
-                             "respondido_at": datetime.now(timezone.utc).isoformat()})
+                             "respondido_at": datetime.now(timezone.utc).isoformat(),
+                             # Con un «no» ya no hace falta el mensaje que no se manda.
+                             **(_sin_texto_ajeno(filas[0].get("accion")) if n != 1 else {})})
         if r.status_code >= 300:
             raise _supabase_error(r)
         hecho = bool(r.json())
@@ -29511,6 +29563,61 @@ def _args_de(herramienta: str, args: dict) -> dict:
     return limpios
 
 
+# Lo que lleva dentro el texto de un WhatsApp. Tiene que estar en la fila mientras espera el
+# «sí», porque es lo que se manda, pero `docs/WHATSAPP.md` promete que en Supabase no se
+# queda: contestada o caducada, la fila conserva qué era, qué se contestó y cómo fue, y
+# pierde a quién y qué. Un lote («tome nota») puede llevar WhatsApps y va entero.
+_PREGUNTAS_CON_WHATSAPP = ("whatsapp_enviar", "whatsapp_programar", "encargos_lote")
+_PREGUNTA_OLVIDADA      = "(texto borrado)"
+PREGUNTAS_OLVIDO_CADA_S = 3600
+_preguntas_olvido_ultima = 0.0
+
+
+def _sin_texto_ajeno(accion) -> dict:
+    """Los campos que vacían la fila de una propuesta con WhatsApp; {} si no lo es."""
+    if not isinstance(accion, dict) or accion.get("herramienta") not in _PREGUNTAS_CON_WHATSAPP:
+        return {}
+    return {"texto": _PREGUNTA_OLVIDADA, "accion": {**accion, "argumentos": {}}}
+
+
+def _olvidar_whatsapps() -> dict:
+    """Cada hora, lo que no borró su propia respuesta: las que nadie contestó y ya no se
+    pueden confirmar, y las contestadas a las que se les falló la escritura.
+
+    Las de una misión caducan a su hora (`accion.caduca`), no a la media hora: borrarlas
+    antes dejaría un botón vivo que ya no sabe qué mandar."""
+    global _preguntas_olvido_ultima
+    if not SUPABASE_URL or time.time() - _preguntas_olvido_ultima < PREGUNTAS_OLVIDO_CADA_S:
+        return {}
+    _preguntas_olvido_ultima = time.time()
+    ahora  = datetime.now(timezone.utc)
+    margen = (ahora - timedelta(minutes=10)).isoformat()
+    viejas = (ahora - timedelta(minutes=PREGUNTA_ACCION_VIGENCIA_MIN + 10)).isoformat()
+    for herramienta in _PREGUNTAS_CON_WHATSAPP:
+        r = http.patch(
+            PREGUNTAS_URL,
+            params={"accion->>herramienta": f"eq.{herramienta}",
+                    "texto": f"neq.{_PREGUNTA_OLVIDADA}",
+                    "or": f'(respondido_at.lt."{margen}",'
+                          f'and(respuesta.is.null,accion->>caduca.lt."{margen}"),'
+                          f'and(respuesta.is.null,accion->>caduca.is.null,creado.lt."{viejas}"))'},
+            headers={**supabase_headers(), "Prefer": "return=minimal"},
+            json={"texto": _PREGUNTA_OLVIDADA,
+                  "accion": {"herramienta": herramienta, "argumentos": {}}})
+        if r.status_code >= 300:
+            raise RuntimeError(f"Supabase devolvió {r.status_code}")
+    return {}
+
+
+def _olvidar_whatsapps_seguro() -> dict:
+    try:
+        return _olvidar_whatsapps()
+    except Exception as e:   # noqa: BLE001 — es limpieza: se repite en una hora
+        logger.warning("WhatsApp: no se pudo borrar el texto de las propuestas viejas (%s)",
+                       type(e).__name__)
+        return {}
+
+
 def _guardar_pregunta_con_accion(pid: str, texto: str, opciones: list, herramienta: str,
                                  argumentos: dict, caduca: Optional[datetime] = None,
                                  extra: Optional[dict] = None) -> bool:
@@ -29665,7 +29772,7 @@ def _ejecutar_accion_guardada(pid: str, fila: dict) -> dict:
     try:
         http.patch(f"{PREGUNTAS_URL}?id=eq.{pid}",
                    headers={**supabase_headers(), "Prefer": "return=minimal"},
-                   json={"resultado": resultado})
+                   json={"resultado": resultado, **_sin_texto_ajeno(accion)})
     except Exception as e:
         # Ya está hecho (o no): fallar aquí solo deja a Jarvis sin saberlo.
         logger.warning("Jarvis: no se pudo apuntar el resultado de %s (%s)", pid, e)
@@ -35353,7 +35460,8 @@ def _lote_relevar(pid: str) -> None:
         http.patch(f"{PREGUNTAS_URL}?id=eq.{viejo}&respuesta=is.null",
                    headers={**supabase_headers(), "Prefer": "return=minimal"},
                    json={"respuesta": "Cambiado por otro",
-                         "respondido_at": datetime.now(timezone.utc).isoformat()})
+                         "respondido_at": datetime.now(timezone.utc).isoformat(),
+                         **_sin_texto_ajeno({"herramienta": "encargos_lote"})})
         _retirar_del_movil(viejo)
     except Exception as e:   # noqa: BLE001 — el nuevo se propone igual
         logger.warning("Lote: no se pudo retirar el anterior (%s)", type(e).__name__)
@@ -42026,12 +42134,54 @@ def _vida_doc_archivo(it: dict) -> Optional[dict]:
             "quien": quien[:80], "extra": extra}
 
 
+def _od_apuntar_carpeta(it: dict) -> None:
+    ident = str(it.get("id") or "")
+    if not ident or it.get("root") is not None:
+        return
+    if it.get("deleted") is not None:
+        _od_carpetas.pop(ident, None)
+    elif "folder" in it:
+        _od_carpetas[ident] = (str(it.get("name") or "")[:120],
+                               str(((it.get("parentReference") or {}).get("id")) or ""))
+
+
+def _od_ligero(it: dict) -> Optional[dict]:
+    """Lo que `_vida_doc_archivo` necesita de un fichero, y nada más; None si ya se ve que
+    no entra.
+
+    Un repaso entero son ~149.000 elementos para ~31.000 documentos: casi todo es
+    node_modules, .git y compañía. Guardarlos tal como llegan de Graph hasta el final
+    costaba unos 450 MB en cada arranque, que el proceso ya no devolvía (medido en caja
+    el 2026-12-22). Una carpeta excluida se reconoce aunque falten las de más arriba."""
+    nombre = str(it.get("name") or "")
+    padre  = str(((it.get("parentReference") or {}).get("id")) or "")
+    if _drive_extension(nombre) in _VIDA_EXT_FUERA or _VIDA_DRIVE_FUERA.search(_od_ruta(padre)):
+        return None
+    quien = str(((((it.get("createdBy") or {}).get("user")) or {}).get("displayName")) or "")
+    return {"id": it.get("id"), "name": nombre, "parentReference": {"id": sys.intern(padre)},
+            "size": it.get("size"), "lastModifiedDateTime": it.get("lastModifiedDateTime"),
+            "createdBy": {"user": {"displayName": sys.intern(quien)}}, "webUrl": it.get("webUrl"),
+            "cTag": it.get("cTag") or it.get("eTag")}
+
+
+def _od_pagina(url: str, token: str) -> tuple:
+    """(respuesta, token). El token vale menos de lo que puede durar un repaso entero: si
+    caduca a mitad, se pide otro y se repite esta página, no el repaso."""
+    r = http.get(url, headers={"Authorization": f"Bearer {token}"})
+    if r.status_code == 401:
+        token = _drive_token()
+        r = http.get(url, headers={"Authorization": f"Bearer {token}"})
+    return r, token
+
+
 def _vida_archivos(fuentes: dict) -> int:
     """Los ficheros de OneDrive, por `delta`. Entero si toca (ver arriba); si no, lo nuevo.
 
     Un recorrido que no cabe en una pasada (`_VIDA_DRIVE_PAGINAS`) sigue en la siguiente
     desde la página en que se quedó (`_od_siguiente`). Antes volvía a empezar, y con
-    149.000 elementos no acababa nunca: el catálogo estuvo congelado del 29/11 al 06/12."""
+    149.000 elementos no acababa nunca: el catálogo estuvo congelado del 29/11 al 06/12.
+    Lo mismo si una página falla cuando ya hay otras leídas: se manda lo que hay y se sigue
+    desde ella. En un repaso entero eran veinte minutos a la basura por un ReadTimeout."""
     global _od_delta, _od_completa, _od_pasada, _od_siguiente, _od_siguiente_completa, _od_vistos
     if not ONEDRIVE:
         return 0
@@ -42045,19 +42195,35 @@ def _vida_archivos(fuentes: dict) -> int:
             _od_carpetas.clear()
             _od_pasada = _vida_iso(datetime.now(timezone.utc))
             _od_vistos = 0
-    items, fin = [], ""
-    for _ in range(_VIDA_DRIVE_PAGINAS):
-        r = http.get(url, headers={"Authorization": f"Bearer {token}"})
+    ficheros, borrados, vistos, fin = [], [], 0, ""
+    for pagina in range(_VIDA_DRIVE_PAGINAS):
+        try:
+            r, token = _od_pagina(url, token)
+        except requests.RequestException as e:
+            if not pagina:
+                raise
+            logger.warning("Vida: OneDrive se cortó a medias (%s); sigue desde ahí", type(e).__name__)
+            break
         if r.status_code == 410:              # el delta caducó: la próxima, entero
             _od_delta = _od_siguiente = ""
             return 0
         motivo = _drive_fallo(r, "catálogo")
         if motivo:
-            # Lo de esta pasada no se ha mandado: la próxima repite desde `_od_siguiente`.
             logger.warning("Vida: OneDrive no se pudo recorrer (%s)", motivo)
-            return 0
+            if not pagina:
+                return 0
+            break
         datos = r.json() or {}
-        items.extend(datos.get("value") or [])
+        for it in datos.get("value") or []:
+            vistos += 1
+            _od_apuntar_carpeta(it)
+            if it.get("deleted") is not None:
+                if it.get("id"):
+                    borrados.append("od:" + str(it["id"])[:190])
+            elif "file" in it:
+                ligero = _od_ligero(it)
+                if ligero:
+                    ficheros.append(ligero)
         if datos.get("@odata.deltaLink"):
             fin = datos["@odata.deltaLink"]
             break
@@ -42065,37 +42231,25 @@ def _vida_archivos(fuentes: dict) -> int:
         if not url.startswith("https://graph.microsoft.com/"):
             url = ""
             break
-    # Primero todas las carpetas (un hijo puede llegar antes que su padre), luego los ficheros.
-    for it in items:
-        ident = str(it.get("id") or "")
-        if not ident or it.get("root") is not None:
-            continue
-        if it.get("deleted") is not None:
-            _od_carpetas.pop(ident, None)
-        elif "folder" in it:
-            _od_carpetas[ident] = (str(it.get("name") or "")[:120],
-                                   str(((it.get("parentReference") or {}).get("id")) or ""))
-    docs, borrados = [], []
-    for it in items:
-        if it.get("deleted") is not None and it.get("id"):
-            borrados.append("od:" + str(it["id"])[:190])
-        elif "file" in it:
-            d = _vida_doc_archivo(it)
-            if d:
-                docs.append(d)
-    total = _vida_mandar(docs)
+    # Los documentos, con todas las carpetas ya vistas (un hijo puede llegar antes que su
+    # padre), y por tandas: juntos ocupan más que los ficheros de los que salen.
+    total = n_docs = 0
+    for k in range(0, len(ficheros), 2000):
+        docs = [d for d in map(_vida_doc_archivo, ficheros[k:k + 2000]) if d]
+        n_docs += len(docs)
+        total  += _vida_mandar(docs)
     for k in range(0, len(borrados), 1000):
         _vida("/olvidar", {"ids": borrados[k:k + 1000]})
     if completa:
-        _od_vistos += len(docs)
+        _od_vistos += n_docs
     if not fin:
         if url:
             _od_siguiente, _od_siguiente_completa = url, completa
             logger.info("Vida: OneDrive a medias (%d elementos en esta pasada); sigue en la próxima",
-                        len(items))
+                        vistos)
         else:
             _od_siguiente = ""
-            logger.warning("Vida: OneDrive no terminó de recorrerse (%d elementos); se repite", len(items))
+            logger.warning("Vida: OneDrive no terminó de recorrerse (%d elementos); se repite", vistos)
         return total
     _od_siguiente = ""
     _od_delta = fin
@@ -44390,7 +44544,7 @@ WHATSAPP_PREPARADOR_GRUPOS = frozenset(
 WA_PREP_MODELO = os.getenv("WA_PREP_MODELO", "").strip() or JARVIS_MODEL
 WA_PREP_FICHERO = os.getenv("WA_PREP_FICHERO", "/datos-wa/preparador.json").strip()
 WA_PREP_TITULO = (os.getenv("WA_PREP_TITULO", "").strip()
-                  or ALARMA_ENTRENO_TITULO or "entrenamiento gente").lower()
+                  or ALARMA_ENTRENO_TITULO or "entrenamiento").lower()
 WA_PREP_ARRANQUE_H = 24       # la primera vez: la convocatoria del domingo entra
 WA_PREP_HORAS_MAX = 7 * 24    # lo más que se pide al puente
 WA_PREP_CONTEXTO = 15         # «¿puedes?» y el «sí» llegan en ráfagas distintas
