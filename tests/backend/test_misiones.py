@@ -187,6 +187,20 @@ class TestPaso:
         _paso(mis, mid)
         assert not mis.hechas and [p[0] for p in mis.propuestas] == ["poner_alarma"]
 
+    def test_el_texto_de_un_whatsapp_no_se_queda_en_la_mision(self, mis, monkeypatch):
+        """La misión y su bitácora van a Supabase; el texto de un WhatsApp no (#297)."""
+        main._JARVIS_HERRAMIENTAS["whatsapp_enviar"] = {
+            **main._JARVIS_HERRAMIENTAS["crear_evento"], "descripcion": "whatsapp_enviar"}
+        monkeypatch.setattr(main, "_proponer_en_movil", lambda *a, **k: {
+            "ok": True, "id": "p-1", "lo_que_se_hara": "Mandar por WhatsApp a Aimar: «llego tarde»"})
+        mid = _nueva(mis)
+        mis.guion += [_dice(_llamada("whatsapp_enviar", texto="llego tarde")),
+                      _dice(_llamada("mision_esperar", minutos=60, notas="Propuesto"))]
+        fila = _paso(mis, mid)
+        assert fila["propuestas"][0]["texto"] == "Mandar por WhatsApp a Aimar"
+        assert "llego tarde" not in json.dumps(fila["bitacora"], ensure_ascii=False)
+        assert main._mision_rastro("whatsapp_enviar", {"texto": "llego tarde"}) == "whatsapp_enviar"
+
     def test_de_noche_no_se_propone(self, mis, monkeypatch):
         monkeypatch.setattr(main, "_ahora_local", lambda: datetime.now(main.LOCAL_TZ).replace(hour=3))
         mid = _nueva(mis)

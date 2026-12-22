@@ -493,3 +493,67 @@ class TestLecturaWhatsapp:
         main._lectura_guardar({"que": "whatsapp", "n": 1, "chat": AIMAR})
         cuerpo = mock_requests.called("POST", "lecturas_telefono")[0][2]["json"]
         assert "chat" not in cuerpo and cuerpo["que"] == "whatsapp"
+
+
+class TestOlvidarElTexto:
+    """Issue #297: lo propuesto está en `jarvis_preguntas` solo mientras espera el sí
+    (regla 1 de docs/WHATSAPP.md). Hasta el 2026-12-22 no se borraba nunca."""
+    PID = "00000000-0000-4000-8000-000000000001"
+
+    def _fila(self, herramienta="whatsapp_enviar", argumentos=None, **accion):
+        return {"id": self.PID, "texto": "Mandar por WhatsApp a Aimar: «llego tarde»",
+                "opciones": [main.PREGUNTA_SI, main.PREGUNTA_NO], "respuesta": None,
+                "creado": datetime.now(timezone.utc).isoformat(),
+                "accion": {"herramienta": herramienta, **accion,
+                           "argumentos": argumentos or {"chat": AIMAR, "texto": "llego tarde"}}}
+
+    def _contestar(self, monkeypatch, mock_requests, fila, n):
+        mandados = []
+        monkeypatch.setattr(main, "_acusar_recibo", lambda *a, **k: None)
+        monkeypatch.setattr(main, "_jarvis_despachar",
+                            lambda h, a: mandados.append((h, a)) or {"ok": True, "hora": "10:00"})
+        mock_requests.add("GET", "jarvis_preguntas", FakeResponse([fila]))
+        mock_requests.add("PATCH", "jarvis_preguntas", FakeResponse([fila]))
+        main._responder_pregunta(self.PID, n)
+        return mandados, [c[2]["json"] for c in mock_requests.called("PATCH", "jarvis_preguntas")]
+
+    @pytest.mark.parametrize("herramienta", main._PREGUNTAS_CON_WHATSAPP)
+    def test_con_el_si_se_manda_entero_y_luego_se_vacia(self, monkeypatch, mock_requests, herramienta):
+        fila = self._fila(herramienta, caduca="2099-01-01T00:00:00+00:00")
+        mandados, escrito = self._contestar(monkeypatch, mock_requests, fila, 1)
+        assert mandados == [(herramienta, {"chat": AIMAR, "texto": "llego tarde"})]
+        assert escrito[-1]["resultado"]["ok"] and escrito[-1]["accion"]["argumentos"] == {}
+        assert escrito[-1]["accion"]["herramienta"] == herramienta
+        assert "llego tarde" not in str(escrito)
+
+    def test_con_el_no_tambien(self, monkeypatch, mock_requests):
+        mandados, escrito = self._contestar(monkeypatch, mock_requests, self._fila(), 2)
+        assert not mandados and len(escrito) == 1
+        assert escrito[0]["respuesta"] == main.PREGUNTA_NO
+        assert escrito[0]["accion"]["argumentos"] == {} and AIMAR not in str(escrito)
+
+    def test_lo_que_no_es_whatsapp_no_se_toca(self, monkeypatch, mock_requests):
+        fila = self._fila("crear_tarea", {"titulo": "Comprar pan"})
+        _, escrito = self._contestar(monkeypatch, mock_requests, fila, 1)
+        assert not [e for e in escrito if "accion" in e or "texto" in e]
+
+    def test_el_barrido_respeta_lo_que_aun_se_puede_confirmar(self, monkeypatch, mock_requests):
+        """Una misión propone a horas vista (`accion.caduca`): barrerla a la media hora
+        dejaría en el móvil un botón que ya no sabe qué mandar."""
+        monkeypatch.setattr(main, "_preguntas_olvido_ultima", 0.0)
+        mock_requests.add("PATCH", "jarvis_preguntas", FakeResponse(None, 204))
+        main._olvidar_whatsapps()
+        llamadas = [c[2] for c in mock_requests.called("PATCH", "jarvis_preguntas")]
+        assert [c["params"]["accion->>herramienta"] for c in llamadas] == \
+            [f"eq.{h}" for h in main._PREGUNTAS_CON_WHATSAPP]
+        filtro = llamadas[0]["params"]["or"]
+        assert "and(respuesta.is.null,accion->>caduca.lt." in filtro
+        assert "and(respuesta.is.null,accion->>caduca.is.null,creado.lt." in filtro
+        # Y una vez por hora: el tick pasa cada pocos minutos.
+        main._olvidar_whatsapps()
+        assert len(mock_requests.called("PATCH", "jarvis_preguntas")) == len(llamadas)
+
+    def test_si_supabase_falla_el_tick_sigue(self, monkeypatch, mock_requests):
+        monkeypatch.setattr(main, "_preguntas_olvido_ultima", 0.0)
+        mock_requests.add("PATCH", "jarvis_preguntas", FakeResponse(None, 500))
+        assert main._olvidar_whatsapps_seguro() == {}

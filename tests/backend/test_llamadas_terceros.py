@@ -279,6 +279,25 @@ class TestLlamar:
                             lambda: datetime(2026, 10, 31, 23, 0, tzinfo=main.LOCAL_TZ))
         assert _llamar()["ok"] is False
 
+    def test_dos_a_la_vez_mientras_se_busca_el_contacto(self, terceros, monkeypatch):
+        """Issue #311: la segunda llega cuando la primera ya miró la línea pero aún busca
+        el contacto por red. Solo una marca, y la otra no gasta sus recordatorios."""
+        de_verdad, dentro, recordados = main._tercero_destino, [], []
+        monkeypatch.setattr(main, "_recordar_por_persona",
+                            lambda *a, **k: recordados.append(a) or [])
+
+        def lenta(nombre):
+            if not dentro:
+                dentro.append(1)
+                dentro.append(_llamar(nombre="Erika"))
+            return de_verdad(nombre)
+
+        monkeypatch.setattr(main, "_tercero_destino", lenta)
+        primera = _llamar()
+        assert dentro[1]["ok"] is True
+        assert primera["ok"] is False and "la línea fija es una" in primera["error"]
+        assert len(terceros.called("POST", "/api/outbound-call")) == 1 and len(recordados) == 1
+
     def test_una_a_la_vez(self, terceros):
         assert _llamar()["ok"] is True
         r = _llamar()

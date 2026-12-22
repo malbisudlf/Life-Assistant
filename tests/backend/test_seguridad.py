@@ -13,6 +13,7 @@
 
 (A2 es una migración SQL: `supabase/migrations/20260729_rls_jobs.sql`.)
 """
+import logging
 from datetime import datetime, timedelta, timezone
 
 from jose import jwt as jose_jwt
@@ -400,6 +401,25 @@ class TestEnableBankingCallbackStateReutilizaLaMismaGuardia:
         token_dashboard = main.create_token()
         r = client.get("/auth/enablebanking/callback", params={"code": "abc", "state": token_dashboard})
         assert r.status_code == 403
+
+
+class TestTokenFueraDelRegistroDeAccesos:
+    """uvicorn escribe la ruta con su query: el token del Atajo de salud salía en claro en
+    `docker logs` en cada envío (visto el 2026-12-22)."""
+
+    def test_se_tapa_el_valor_y_queda_lo_demas(self, caplog):
+        with caplog.at_level("INFO", logger="uvicorn.access"):
+            logging.getLogger("uvicorn.access").info(
+                '%s - "%s %s HTTP/%s" %d', "1.2.3.4:5", "POST",
+                "/health/ingest?dia=hoy&token=secreto-largo&x=1", "1.1", 200)
+        (linea,) = [r.getMessage() for r in caplog.records if r.name == "uvicorn.access"]
+        assert "secreto-largo" not in linea
+        assert linea == '1.2.3.4:5 - "POST /health/ingest?dia=hoy&token=***&x=1 HTTP/1.1" 200'
+
+    def test_el_user_agent_no_mete_lineas_en_el_registro(self):
+        class Peticion:
+            headers = {"user-agent": "malo\r\n2026 ERROR inventado\x1b[31m"}
+        assert main._cliente_http(Peticion()) == "malo  2026 ERROR inventado [31m"
 
 
 class TestSuperficieQueNoHaceFalta:
