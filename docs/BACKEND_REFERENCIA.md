@@ -279,6 +279,8 @@ huecos; no se aplica al comprobar choques). Las tres son de `huecos_libres` y
 `reservar_bloques` — ver «Organizar el día» en `docs/JARVIS.md`.
 
 **Opcionales**: `PRESENCE_TTL_MINUTES`, `PRESENCE_MAX_GAP_HOURS`,
+`UBICACION_FRESCA_MIN`, `UBICACION_ESPERA_S`, `UBICACION_PEDIR_CADA_S` (la ubicación
+pedida al móvil — ver «La ubicación, al momento» en `docs/JARVIS.md`),
 `ZONAS_GIMNASIO`, `ZONAS_UNI`, `LUGAR_ESTABLE_MIN`, `GIMNASIO_SESION_MIN`,
 `GIMNASIO_SESION_HORAS`, `SALIR_YA_ESTAS_MIN`, `VUELTA_CASA_ENTIDADES`, `VUELTA_CASA_PC`
 (los lugares — ver «Lugares» en `docs/JARVIS.md`), `RECORDAR_CUANDO`,

@@ -33,6 +33,8 @@ os.environ.setdefault("FISH_AUDIO_API_KEY", "")
 # registre un warning, y reventaría los asertos de "cuántas llamadas se hicieron". Los
 # tests del registro llaman a _registro.volcar() a mano, que es lo que hace el hilo.
 os.environ.setdefault("LOG_PERSIST", "0")
+# Esperar al móvil es dormir de verdad: los tests que lo prueban ponen su propio plazo.
+os.environ["UBICACION_ESPERA_S"] = "0"
 # Mismo motivo que LOG_PERSIST: GASTO_PERSIST vale "1" por defecto en main.py, y con
 # SUPABASE_URL ya fijado arriba el hilo de fondo `volcado-registro` arrancaría en toda
 # la suite e intentaría un POST real a jarvis_gasto cada LOG_FLUSH_SECONDS.
@@ -359,6 +361,7 @@ def _limpiar_estado():
     # Telegram: lo ya atendido, la ventana de la conversación y los botones pendientes.
     # Sin vaciarlos, un update_id de un test se daría por repetido en el siguiente, y la
     # conversación de uno viajaría como historial del otro.
+    main._ubicacion_pedida.update(ts=0.0, marca="")
     main._telegram_vistos.clear()
     main._telegram_pendientes.clear()
     main._telegram_olvidar()

@@ -99,12 +99,12 @@ class TestLosDatos:
         assert r["items"] == [{"a": "15:00", "b": "Clase"}, {"a": "24/12 todo el día", "b": "Cena"}]
 
     def test_el_trafico_es_una_cifra(self, client, auth_headers, monkeypatch):
-        monkeypatch.setattr(main, "_j_trafico", lambda destino="": {
-            "ok": True, "a": "uni", "rutas": [{"via": "AP-8", "minutos": 29, "retraso_min": 7}]})
+        monkeypatch.setattr(main, "_j_trafico", lambda destino="", preguntar=True: {
+            "ok": not preguntar, "a": "uni", "rutas": [{"via": "AP-8", "minutos": 29, "retraso_min": 7}]})
         r = client.get("/hud/datos", headers=auth_headers, params={"fuente": "trafico", "destino": "uni"}).json()
         assert r == {"clase": "cifra", "nombre": "A uni", "valor": 29, "unidad": "min",
                      "nota": "+7 min sobre lo normal · AP-8"}
-        monkeypatch.setattr(main, "_j_trafico", lambda destino="": {"ok": False, "error": "No sé a dónde."})
+        monkeypatch.setattr(main, "_j_trafico", lambda destino="", preguntar=True: {"ok": False, "error": "No sé a dónde."})
         r = client.get("/hud/datos", headers=auth_headers, params={"fuente": "trafico"}).json()
         assert r["valor"] is None and r["nota"] == "No sé a dónde."
 

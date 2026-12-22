@@ -9045,6 +9045,147 @@ def coords_presencia() -> tuple[float, float] | None:
     return float(p["lat"]), float(p["lon"])
 
 
+# ── La ubicación, pedida al momento ──────────────────────────────────────────
+# Mikel, el 2026-12-22: «cada vez que Jarvis necesita mi ubicación, que se la pida a mi
+# móvil». La presencia de arriba llega cada quince minutos, pero eso es HA repitiendo lo
+# último que sabe: el iPhone solo informa cuando cambia de zona o de antena, y entre dos
+# avisos suyos pasan horas (medido ese día: el 10 % de los huecos, más de tres). Así que
+# una «presencia de hace 4 min» podía ser una posición de por la mañana.
+#
+# Aquí se lee el `device_tracker` en vivo, con SU hora; si es viejo se le pide al iPhone
+# (`request_location_update`, una notificación muda de la app de HA) y se espera un poco.
+# **Es un intento, no una garantía**: iOS decide si despierta la app, y sin cobertura no
+# contesta. Entonces se devuelve lo último que se sabe, con su edad de verdad, y quien lo
+# cuenta tiene que decirla.
+#
+# Solo cuando Mikel pregunta algo que depende de dónde está. NADA periódico (el tick, los
+# paneles que se refrescan) puede llamar a esto: gasta batería, y a una app que recibe
+# muchas de estas iOS deja de despertarla.
+UBICACION_FRESCA_MIN    = float(os.getenv("UBICACION_FRESCA_MIN", "2"))     # más vieja, se pide
+UBICACION_ESPERA_S      = float(os.getenv("UBICACION_ESPERA_S", "8"))       # cuánto se espera
+UBICACION_PEDIR_CADA_S  = float(os.getenv("UBICACION_PEDIR_CADA_S", "20"))  # entre dos peticiones
+UBICACION_VIEJA_MIN     = 10     # a partir de aquí, el tráfico dice de cuándo es el origen
+UBICACION_SONDEO_S      = 0.5
+# `marca`: la hora que tenía el dato al pedir otro. Cuando cambia, el móvil ha contestado.
+_ubicacion_pedida: dict = {"ts": 0.0, "marca": ""}
+_ubicacion_lock = threading.Lock()
+
+
+def _movil_marca(e: dict) -> str:
+    return str(e.get("last_reported") or e.get("last_updated") or "")
+
+
+def _movil_edad_min(e: dict) -> Optional[float]:
+    """Minutos desde que el MÓVIL informó (no desde que HA lo repitió), o None."""
+    vistos = [f for f in (_fecha_utc(e.get("last_updated")), _fecha_utc(e.get("last_reported"))) if f]
+    if not vistos:
+        return None
+    return max(0.0, (datetime.now(timezone.utc) - max(vistos)).total_seconds() / 60)
+
+
+def _ubicacion_pedir(movil: Optional[dict] = None) -> bool:
+    """Le pide al iPhone que mande su ubicación ya. No espera: eso es `_ubicacion_esperar`.
+    True si hay una petición en marcha, sea esta o una de hace nada."""
+    if not _GARAJE_NOTIFY_RE.match(GARAJE_PEDIR_UBICACION):
+        return False
+    movil = movil or _ha_entidad(GARAJE_MOVIL) or {}
+    with _ubicacion_lock:
+        if time.time() - _ubicacion_pedida["ts"] < UBICACION_PEDIR_CADA_S:
+            return True
+        _ubicacion_pedida.update(ts=time.time(), marca=_movil_marca(movil))
+    servicio = GARAJE_PEDIR_UBICACION.partition(".")[2]
+    try:
+        r = http.post(f"{HA_URL}/api/services/notify/{quote(servicio, safe='')}",
+                      headers=_ha_cabeceras(), json={"message": "request_location_update"}, timeout=5)
+        if r.status_code < 300:
+            return True
+        motivo = str(r.status_code)
+    except Exception as e:   # noqa: BLE001 — es un extra
+        motivo = type(e).__name__
+    logger.warning("Ubicación: no se pudo pedir al móvil (%s)", motivo)
+    with _ubicacion_lock:
+        _ubicacion_pedida["ts"] = 0.0
+    return False
+
+
+def _ubicacion_esperar() -> Optional[dict]:
+    """El `device_tracker` en cuanto el móvil conteste a la última petición, o None si se
+    acaba `UBICACION_ESPERA_S`. El plazo cuenta desde que se pidió, no desde esta llamada:
+    dos preguntas seguidas no esperan dos veces."""
+    with _ubicacion_lock:
+        ts, marca = _ubicacion_pedida["ts"], _ubicacion_pedida["marca"]
+    if not ts or UBICACION_ESPERA_S <= 0:
+        return None
+    while True:
+        movil = _ha_entidad(GARAJE_MOVIL)
+        if movil and _movil_marca(movil) != marca:
+            logger.info("Ubicación: el móvil ha contestado en %.1f s", time.time() - ts)
+            return movil
+        if time.time() - ts >= UBICACION_ESPERA_S:
+            return None
+        time.sleep(UBICACION_SONDEO_S)
+
+
+def ubicacion_al_momento(esperar: bool = True) -> Optional[dict]:
+    """Dónde está Mikel según su móvil, pidiéndoselo si el dato es viejo.
+
+    {zona, en_casa, lat, lon, minutos, al_momento}, o None si HA no lo sabe (y entonces
+    queda la presencia de siempre). `al_momento` es False cuando el móvil no ha contestado
+    y esto es lo último que dijo, hace `minutos`. Sin `esperar`, se pide para la próxima.
+    """
+    if not (_ha_directo() and _GARAJE_MOVIL_RE.match(GARAJE_MOVIL)):
+        return None
+    movil = _ha_entidad(GARAJE_MOVIL)
+    if not movil or movil.get("state") in (None, "", "unknown", "unavailable"):
+        return None
+    edad = _movil_edad_min(movil)
+    if edad is None or edad > UBICACION_FRESCA_MIN:
+        if _ubicacion_pedir(movil) and esperar:
+            nuevo = _ubicacion_esperar()
+            if nuevo and nuevo.get("state") not in (None, "", "unknown", "unavailable"):
+                movil, edad = nuevo, _movil_edad_min(nuevo)
+    if edad is None:
+        return None
+    zona, a = str(movil["state"]), movil.get("attributes") or {}
+    try:
+        lat, lon = float(a["latitude"]), float(a["longitude"])
+    except (KeyError, TypeError, ValueError):
+        lat = lon = None
+    return {"zona": zona, "en_casa": zona.lower() in ZONAS_CASA, "lat": lat, "lon": lon,
+            "minutos": round(edad), "al_momento": edad <= UBICACION_FRESCA_MIN}
+
+
+def _j_donde_estoy() -> dict:
+    """La presencia, con el móvil preguntado en este momento. Sin coordenadas, como siempre."""
+    u = ubicacion_al_momento()
+    if not u:
+        return _presencia_panel()
+    return {
+        "conocida":     True,
+        "zona":         u["zona"],
+        "en_casa":      u["en_casa"],
+        "lugar":        lugar_de_zona(u["zona"], u["en_casa"]),
+        "hace_minutos": u["minutos"],
+        "al_momento":   u["al_momento"],
+        "tiene_coords": u["lat"] is not None,
+    }
+
+
+def _origen_actual(esperar: bool = True) -> Optional[tuple]:
+    """(«lat,lon», cómo decirlo) para salir de donde está, o None si no se sabe."""
+    u = ubicacion_al_momento(esperar)
+    if u and u["lat"] is not None:
+        if u["minutos"] <= UBICACION_VIEJA_MIN:
+            return f"{u['lat']},{u['lon']}", "donde estás"
+        # Viejo no es falso: quieto en un sitio, el iPhone calla durante horas. Se usa, y se
+        # dice de cuándo es.
+        hace = (f"{u['minutos']} minutos" if u["minutos"] < 90
+                else f"{round(u['minutos'] / 60)} horas")
+        return f"{u['lat']},{u['lon']}", f"donde estabas hace {hace}"
+    coords = coords_presencia()
+    return (f"{coords[0]},{coords[1]}", "donde estás") if coords else None
+
+
 def _trozos_por_dia(inicio: datetime, fin: datetime) -> list[tuple[str, datetime, datetime]]:
     """Trocea [inicio, fin) por día LOCAL → [(YYYY-MM-DD, desde, hasta), ...].
 
@@ -27644,7 +27785,7 @@ def _j_parking_deusto() -> dict:
     return dato
 
 
-def _j_trafico(destino: str = "", origen: str = "") -> dict:
+def _j_trafico(destino: str = "", origen: str = "", preguntar: bool = True) -> dict:
     if not GOOGLE_MAPS_API_KEY:
         return {"ok": False, "error": "No hay clave de Google Maps configurada."}
     cita = None
@@ -27660,9 +27801,14 @@ def _j_trafico(destino: str = "", origen: str = "") -> dict:
     if str(origen or "").strip():
         de_google, desde = _trafico_sitio(origen)
     else:
-        coords = coords_presencia()
-        if coords:
-            de_google, desde = f"{coords[0]},{coords[1]}", "donde estás"
+        # Los paneles que se refrescan solos no le preguntan al móvil (`preguntar=False`).
+        if preguntar:
+            actual = _origen_actual()
+        else:
+            coords = coords_presencia()
+            actual = (f"{coords[0]},{coords[1]}", "donde estás") if coords else None
+        if actual:
+            de_google, desde = actual
         elif HOME_ADDRESS:
             de_google, desde = HOME_ADDRESS, "casa"
         else:
@@ -27676,6 +27822,8 @@ def _j_trafico(destino: str = "", origen: str = "") -> dict:
         return {"ok": False, "error": f"Google no encuentra una ruta en coche a «{a_donde[:60]}»."}
     salida = {"ok": True, "a": a_donde[:80], "desde": desde[:80],
               "rutas": rutas[:3], "frase": _trafico_frase(a_donde[:80], rutas)}
+    if desde.startswith("donde estabas"):
+        salida["frase"] += f" Contando desde {desde}: el móvil no me ha contestado."
     if cita:
         llegada = _ahora_local() + timedelta(minutes=rutas[0]["minutos"])
         salida["cita"] = {"hora": cita["ini"].strftime("%H:%M"),
@@ -27695,8 +27843,9 @@ def _copiloto_apertura() -> str:
         cita = _proxima_cita_con_sitio(COPILOTO_VENTANA_MIN)
         if not cita:
             return ""
-        coords = coords_presencia()
-        origen = f"{coords[0]},{coords[1]}" if coords else HOME_ADDRESS
+        # Sin esperar: esto va delante de una llamada que está sonando.
+        actual = _origen_actual(esperar=False)
+        origen = actual[0] if actual else HOME_ADDRESS
         if not origen:
             return ""
         rutas = _trafico_rutas(origen, cita["location"].strip()[:300], espera=COPILOTO_SEG)
@@ -33211,7 +33360,7 @@ def _hud_datos(fuente: str, dias: int = 14, destino: str = "", param: str = "") 
             {"a": ("" if e["dia"] == hoy else e["dia"][8:10] + "/" + e["dia"][5:7] + " ")
                   + ("todo el día" if e.get("todo_el_dia") else e["hora"]),
              "b": str(e.get("titulo") or "")[:80]} for e in eventos[:12]]}
-    r = _j_trafico(destino)
+    r = _j_trafico(destino, preguntar=False)
     if not r.get("ok"):
         return {"clase": "cifra", "nombre": nombre, "valor": None, "unidad": "", "nota": r.get("error", "")[:140]}
     mejor = r["rutas"][0]
@@ -37804,19 +37953,6 @@ def _metros_entre(lat1, lon1, lat2, lon2) -> float:
     return 2 * 6371000 * math.asin(math.sqrt(min(1.0, a)))
 
 
-def _garaje_pedir_ubicacion() -> None:
-    """Le pide al iPhone que mande su ubicación ya (la app de HA lo hace en silencio).
-    Sirve para el segundo intento: «acabo de llegar» y el último dato es de la rotonda."""
-    if not _GARAJE_NOTIFY_RE.match(GARAJE_PEDIR_UBICACION):
-        return
-    _, _, servicio = GARAJE_PEDIR_UBICACION.partition(".")
-    try:
-        http.post(f"{HA_URL}/api/services/notify/{quote(servicio, safe='')}",
-                  headers=_ha_cabeceras(), json={"message": "request_location_update"}, timeout=5)
-    except Exception as e:   # noqa: BLE001 — es un extra
-        logger.warning("Garaje: no se pudo pedir la ubicación al móvil (%s)", type(e).__name__)
-
-
 def _garaje_cerca() -> tuple:
     """(está cerca, por qué no, metros). Lo que lo sostiene todo: ver la cabecera."""
     movil, casa = _ha_entidad(GARAJE_MOVIL), _ha_entidad("zone.home")
@@ -37828,22 +37964,20 @@ def _garaje_cerca() -> tuple:
         clat, clon = float(c["latitude"]), float(c["longitude"])
     except (KeyError, TypeError, ValueError):
         return False, "Su móvil no da coordenadas, así que no abro.", None
-    vistos = [f for f in (_fecha_utc(movil.get("last_updated")),
-                          _fecha_utc(movil.get("last_reported"))) if f]
-    edad = ((datetime.now(timezone.utc) - max(vistos)).total_seconds() / 60) if vistos else None
+    edad = _movil_edad_min(movil)
     if edad is None or edad > GARAJE_UBICACION_MIN:
-        _garaje_pedir_ubicacion()
+        _ubicacion_pedir(movil)
         hace = f"desde hace {int(edad)} minutos" if edad is not None else "desde no sé cuándo"
         return False, (f"Su móvil no da la ubicación {hace}. Se la he pedido: dígamelo otra "
                        "vez en unos segundos."), None
     precision = float(a.get("gps_accuracy") or 0)
     if precision > GARAJE_PRECISION_M:
-        _garaje_pedir_ubicacion()
+        _ubicacion_pedir(movil)
         return False, (f"Su ubicación es imprecisa (±{int(precision)} m). Le he pedido otra: "
                        "dígamelo otra vez en unos segundos."), None
     metros = _metros_entre(lat, lon, clat, clon)
     if metros > GARAJE_RADIO_M:
-        _garaje_pedir_ubicacion()
+        _ubicacion_pedir(movil)
         lejos = f"{metros / 1000:.1f} km".replace(".", ",") if metros >= 1000 else f"{int(metros)} m"
         return False, (f"Su móvil está a {lejos} de casa, y solo abro a menos de "
                        f"{GARAJE_RADIO_M} m. Si acaba de llegar, le he pedido la ubicación: "
@@ -37865,6 +37999,10 @@ def _garaje_previo(accion: str) -> dict:
     if not (_ha_directo() and _garaje_configurado()):
         return {"error": "El garaje no está conectado (faltan HA_URL/HA_TOKEN o GARAJE_*)."}
     cerca, motivo, metros = _garaje_cerca()
+    # Si no, ya se le ha pedido otra al móvil: se le da un momento y se mira con las mismas
+    # reglas, en vez de hacerle repetir la orden delante de la puerta.
+    if not cerca and _ubicacion_esperar():
+        cerca, motivo, metros = _garaje_cerca()
     if not cerca:
         return {"error": motivo}
     abierta = _garaje_abierta()
@@ -47527,9 +47665,12 @@ _JARVIS_HERRAMIENTAS = {
     },
     "donde_estoy": {
         "confirmar":   False,
-        "fn":          lambda: get_presencia(credentials=None),
-        "descripcion": "Ubicación actual según Home Assistant (zona y si está en casa). "
-                       "Comprueba 'vigente': si es falso, el dato está caducado y no sirve.",
+        "fn":          _j_donde_estoy,
+        "descripcion": "Dónde está Mikel ahora (zona y si está en casa): si el dato es viejo se "
+                       "lo pide a su móvil en ese momento, y puede tardar unos segundos. Si "
+                       "'al_momento' es falso, el móvil no ha contestado y esto es lo último que "
+                       "dijo, hace 'hace_minutos': dilo así, no como si fuera de ahora. Si trae "
+                       "'vigente' y es falso, está caducado y no sirve.",
         "parametros":  {},
     },
     "entrenamiento": {

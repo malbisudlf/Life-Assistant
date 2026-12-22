@@ -952,6 +952,18 @@ está en la sección «Lugares» de `backend/main.py`, y la lógica pura del das
   (`ZONAS_UNI`, por defecto `uni,universidad`) y `fuera` para todo lo demás. Una zona que
   no está en ninguna lista no se adivina por su nombre. **Para que funcione hay que crear
   las dos zonas en HA** con uno de esos nombres; sin ellas todo se comporta como antes.
+- **La ubicación, al momento** (2026-12-22). Lo que HA empuja cada 15 minutos es lo último
+  que dijo el iPhone, repetido: el móvil solo informa al cambiar de zona o de antena, y
+  puede pasar horas callado mientras `updated_at` parece recién hecho. Por eso lo que
+  Mikel pregunta y depende de dónde está (`donde_estoy`, `trafico` sin origen, `garaje`)
+  va por `ubicacion_al_momento()`: lee el `device_tracker` de `GARAJE_MOVIL` en vivo, con
+  su hora; si tiene más de `UBICACION_FRESCA_MIN` (2 min) le pide otra al móvil
+  (`request_location_update` a `GARAJE_PEDIR_UBICACION`) y espera hasta
+  `UBICACION_ESPERA_S` (8 s). **Es un intento**: iOS decide si despierta la app, y sin
+  cobertura no contesta; entonces se usa lo último y **se dice de cuándo es**
+  (`al_momento: false`, «contando desde donde estabas hace 40 minutos»). Nada periódico
+  (el tick, los paneles del HUD, las reglas) puede llamarla: iOS deja de despertar a la
+  app que recibe muchas, y gasta batería. El aviso del modo coche la pide sin esperar.
 - **Un lugar no cuenta hasta que llevas un rato** (`LUGAR_ESTABLE_MIN`, 5 min). Hay dos
   estados en memoria: el *crudo* (lo último que dijo HA) y el *firme* (el que ha aguantado
   ese rato). Las llegadas y las salidas son cambios del firme, así que pasar andando por
@@ -2129,7 +2141,8 @@ de ahora), pero solo para la hora de salida de una cita. `trafico` lo dice de fr
 Directions y alternativas: cuánto se tarda ahora, cuántos minutos de más y, si la ruta de
 siempre hoy no es la mejor, cuál lo es.
 
-- **Sale de donde estás** (la presencia de HA, redondeada como en la hora de salida) y, si
+- **Sale de donde estás** (preguntándoselo al móvil, ver «La ubicación, al momento» en
+  «Lugares»; redondeado como en la hora de salida) y, si
   no se sabe, de casa. La dirección no vuelve en la respuesta: «desde donde estás».
 - **`destino`**: «casa» (`HOME_ADDRESS`), los de `TRAFICO_LUGARES` («uni=…;gimnasio=…»,
   con sus alias) o lo que digas, tal cual a Google. Vacío = tu próxima cita con sitio en
@@ -2160,8 +2173,9 @@ sea seguro» y «que pueda vigilar las cámaras cuando yo se lo pida».
   (300 m) de `zone.home`, con un dato de hace menos de `GARAJE_UBICACION_MIN` (10 min) y
   una precisión mejor que `GARAJE_PRECISION_M` (150 m). Se mira al proponer y otra vez al
   hacerlo. Si falla por vieja o lejana, le pide la ubicación al iPhone
-  (`GARAJE_PEDIR_UBICACION`, `request_location_update`) y le dice que lo repita en unos
-  segundos: es el caso de llegar en coche con el último dato en la rotonda.
+  (`GARAJE_PEDIR_UBICACION`, `request_location_update`), espera hasta `UBICACION_ESPERA_S`
+  y vuelve a mirar con las mismas reglas; si no contesta, le dice que lo repita en unos
+  segundos. Es el caso de llegar en coche con el último dato en la rotonda.
 - **Herramienta propia con la entidad fija** (`GARAJE_SCRIPT`), no `casa_ordenar`: el modelo
   solo elige abrir o cerrar. Por teléfono, `casa_ordenar` sobre el garaje se rechaza y le
   manda a `garaje`; en el chat sigue con su botón.
