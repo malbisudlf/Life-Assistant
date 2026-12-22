@@ -9,6 +9,7 @@ y que el taller reciba los pendientes y devuelva sus resúmenes.
 import base64
 
 import pytest
+import requests
 
 import main
 from conftest import FakeResponse
@@ -151,6 +152,46 @@ class TestArchivos:
         assert main._od_vistos == 3 and main._od_siguiente == "" and main._od_delta == DELTA
         (_, _, kw), = vida.called("POST", "/podar")         # 3 de 4: sí poda
         assert kw["json"]["pasada"] == pasada
+
+    def test_el_token_que_caduca_a_mitad_no_tira_el_repaso(self, vida, monkeypatch, caplog):
+        # Issue #367: el 401 de media vuelta salía como error y se perdía lo recorrido.
+        p2 = "https://graph.microsoft.com/v1.0/me/drive/root/delta?p=2"
+        tokens = iter(["viejo", "nuevo"])
+        monkeypatch.setattr(main, "_drive_token", lambda: next(tokens))
+        vida.add("GET", "delta?p=2", lambda url, **kw: (
+            FakeResponse({"value": ARBOL[4:], "@odata.deltaLink": DELTA})
+            if kw["headers"]["Authorization"] == "Bearer nuevo" else FakeResponse({}, 401)))
+        vida.add("GET", "/root/delta", FakeResponse({"value": ARBOL[:4], "@odata.nextLink": p2}))
+        vida.add("POST", "/indexar", FakeResponse({"guardados": 1}))
+        vida.add("POST", "/podar", FakeResponse({"borrados": 0}))
+        main._vida_archivos({})
+        assert {d["id"] for d in _enviados(vida)} == {"od:F1", "od:F4", "od:F5"}
+        assert main._od_delta == DELTA
+        assert not [r for r in caplog.records if r.levelname == "ERROR"]
+
+    @pytest.mark.parametrize("fallo", [requests.ReadTimeout("lento"), FakeResponse({}, 503)])
+    def test_un_fallo_a_medias_sigue_desde_esa_pagina(self, vida, fallo):
+        p2 = "https://graph.microsoft.com/v1.0/me/drive/root/delta?p=2"
+
+        def segunda(url, **kw):
+            if isinstance(fallo, Exception):
+                raise fallo
+            return fallo
+        vida.add("GET", "delta?p=2", segunda)
+        vida.add("GET", "/root/delta", FakeResponse({"value": ARBOL[:4], "@odata.nextLink": p2}))
+        vida.add("POST", "/indexar", FakeResponse({"guardados": 1}))
+        main._vida_archivos({})
+        assert [d["id"] for d in _enviados(vida)] == ["od:F1"]
+        assert main._od_siguiente == p2 and main._od_siguiente_completa and main._od_delta == ""
+        assert not vida.called("POST", "/podar")
+
+    def test_lo_que_no_entra_no_se_guarda_en_memoria(self, vida, monkeypatch):
+        monkeypatch.setattr(main, "_od_carpetas", {"C2": ("node_modules", "NO-VISTA")})
+        assert main._od_ligero(_fichero("F2", "index.js", "C2")) is None
+        assert main._od_ligero(_fichero("F3", "cosa.pyc", "C1")) is None
+        entero = {**_fichero("F1", "cv.pdf", "C1"), "file": {"hashes": {"quickXorHash": "x" * 40}}}
+        assert "file" not in main._od_ligero(entero)
+        assert main._vida_doc_archivo(main._od_ligero(entero)) == main._vida_doc_archivo(entero)
 
     def test_onedrive_apagado_no_hace_nada(self, vida, monkeypatch):
         monkeypatch.setattr(main, "ONEDRIVE", False)

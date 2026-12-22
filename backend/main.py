@@ -42134,12 +42134,54 @@ def _vida_doc_archivo(it: dict) -> Optional[dict]:
             "quien": quien[:80], "extra": extra}
 
 
+def _od_apuntar_carpeta(it: dict) -> None:
+    ident = str(it.get("id") or "")
+    if not ident or it.get("root") is not None:
+        return
+    if it.get("deleted") is not None:
+        _od_carpetas.pop(ident, None)
+    elif "folder" in it:
+        _od_carpetas[ident] = (str(it.get("name") or "")[:120],
+                               str(((it.get("parentReference") or {}).get("id")) or ""))
+
+
+def _od_ligero(it: dict) -> Optional[dict]:
+    """Lo que `_vida_doc_archivo` necesita de un fichero, y nada más; None si ya se ve que
+    no entra.
+
+    Un repaso entero son ~149.000 elementos para ~31.000 documentos: casi todo es
+    node_modules, .git y compañía. Guardarlos tal como llegan de Graph hasta el final
+    costaba unos 450 MB en cada arranque, que el proceso ya no devolvía (medido en caja
+    el 2026-12-22). Una carpeta excluida se reconoce aunque falten las de más arriba."""
+    nombre = str(it.get("name") or "")
+    padre  = str(((it.get("parentReference") or {}).get("id")) or "")
+    if _drive_extension(nombre) in _VIDA_EXT_FUERA or _VIDA_DRIVE_FUERA.search(_od_ruta(padre)):
+        return None
+    quien = str(((((it.get("createdBy") or {}).get("user")) or {}).get("displayName")) or "")
+    return {"id": it.get("id"), "name": nombre, "parentReference": {"id": sys.intern(padre)},
+            "size": it.get("size"), "lastModifiedDateTime": it.get("lastModifiedDateTime"),
+            "createdBy": {"user": {"displayName": sys.intern(quien)}}, "webUrl": it.get("webUrl"),
+            "cTag": it.get("cTag") or it.get("eTag")}
+
+
+def _od_pagina(url: str, token: str) -> tuple:
+    """(respuesta, token). El token vale menos de lo que puede durar un repaso entero: si
+    caduca a mitad, se pide otro y se repite esta página, no el repaso."""
+    r = http.get(url, headers={"Authorization": f"Bearer {token}"})
+    if r.status_code == 401:
+        token = _drive_token()
+        r = http.get(url, headers={"Authorization": f"Bearer {token}"})
+    return r, token
+
+
 def _vida_archivos(fuentes: dict) -> int:
     """Los ficheros de OneDrive, por `delta`. Entero si toca (ver arriba); si no, lo nuevo.
 
     Un recorrido que no cabe en una pasada (`_VIDA_DRIVE_PAGINAS`) sigue en la siguiente
     desde la página en que se quedó (`_od_siguiente`). Antes volvía a empezar, y con
-    149.000 elementos no acababa nunca: el catálogo estuvo congelado del 29/11 al 06/12."""
+    149.000 elementos no acababa nunca: el catálogo estuvo congelado del 29/11 al 06/12.
+    Lo mismo si una página falla cuando ya hay otras leídas: se manda lo que hay y se sigue
+    desde ella. En un repaso entero eran veinte minutos a la basura por un ReadTimeout."""
     global _od_delta, _od_completa, _od_pasada, _od_siguiente, _od_siguiente_completa, _od_vistos
     if not ONEDRIVE:
         return 0
@@ -42153,19 +42195,35 @@ def _vida_archivos(fuentes: dict) -> int:
             _od_carpetas.clear()
             _od_pasada = _vida_iso(datetime.now(timezone.utc))
             _od_vistos = 0
-    items, fin = [], ""
-    for _ in range(_VIDA_DRIVE_PAGINAS):
-        r = http.get(url, headers={"Authorization": f"Bearer {token}"})
+    ficheros, borrados, vistos, fin = [], [], 0, ""
+    for pagina in range(_VIDA_DRIVE_PAGINAS):
+        try:
+            r, token = _od_pagina(url, token)
+        except requests.RequestException as e:
+            if not pagina:
+                raise
+            logger.warning("Vida: OneDrive se cortó a medias (%s); sigue desde ahí", type(e).__name__)
+            break
         if r.status_code == 410:              # el delta caducó: la próxima, entero
             _od_delta = _od_siguiente = ""
             return 0
         motivo = _drive_fallo(r, "catálogo")
         if motivo:
-            # Lo de esta pasada no se ha mandado: la próxima repite desde `_od_siguiente`.
             logger.warning("Vida: OneDrive no se pudo recorrer (%s)", motivo)
-            return 0
+            if not pagina:
+                return 0
+            break
         datos = r.json() or {}
-        items.extend(datos.get("value") or [])
+        for it in datos.get("value") or []:
+            vistos += 1
+            _od_apuntar_carpeta(it)
+            if it.get("deleted") is not None:
+                if it.get("id"):
+                    borrados.append("od:" + str(it["id"])[:190])
+            elif "file" in it:
+                ligero = _od_ligero(it)
+                if ligero:
+                    ficheros.append(ligero)
         if datos.get("@odata.deltaLink"):
             fin = datos["@odata.deltaLink"]
             break
@@ -42173,37 +42231,25 @@ def _vida_archivos(fuentes: dict) -> int:
         if not url.startswith("https://graph.microsoft.com/"):
             url = ""
             break
-    # Primero todas las carpetas (un hijo puede llegar antes que su padre), luego los ficheros.
-    for it in items:
-        ident = str(it.get("id") or "")
-        if not ident or it.get("root") is not None:
-            continue
-        if it.get("deleted") is not None:
-            _od_carpetas.pop(ident, None)
-        elif "folder" in it:
-            _od_carpetas[ident] = (str(it.get("name") or "")[:120],
-                                   str(((it.get("parentReference") or {}).get("id")) or ""))
-    docs, borrados = [], []
-    for it in items:
-        if it.get("deleted") is not None and it.get("id"):
-            borrados.append("od:" + str(it["id"])[:190])
-        elif "file" in it:
-            d = _vida_doc_archivo(it)
-            if d:
-                docs.append(d)
-    total = _vida_mandar(docs)
+    # Los documentos, con todas las carpetas ya vistas (un hijo puede llegar antes que su
+    # padre), y por tandas: juntos ocupan más que los ficheros de los que salen.
+    total = n_docs = 0
+    for k in range(0, len(ficheros), 2000):
+        docs = [d for d in map(_vida_doc_archivo, ficheros[k:k + 2000]) if d]
+        n_docs += len(docs)
+        total  += _vida_mandar(docs)
     for k in range(0, len(borrados), 1000):
         _vida("/olvidar", {"ids": borrados[k:k + 1000]})
     if completa:
-        _od_vistos += len(docs)
+        _od_vistos += n_docs
     if not fin:
         if url:
             _od_siguiente, _od_siguiente_completa = url, completa
             logger.info("Vida: OneDrive a medias (%d elementos en esta pasada); sigue en la próxima",
-                        len(items))
+                        vistos)
         else:
             _od_siguiente = ""
-            logger.warning("Vida: OneDrive no terminó de recorrerse (%d elementos); se repite", len(items))
+            logger.warning("Vida: OneDrive no terminó de recorrerse (%d elementos); se repite", vistos)
         return total
     _od_siguiente = ""
     _od_delta = fin
