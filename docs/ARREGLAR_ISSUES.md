@@ -32,11 +32,11 @@ terminar).
   el CI se pone en verde lo recoge `pr-listo.yml` como cualquier arreglo.
 - **No abre issues.** Cada issue del dueño la vuelve a lanzar, así que uno suyo sería un
   bucle.
-- **Convive con el botón «Arreglarlo».** Los issues de la revisión nocturna y del
-  vigilante tienen ya su camino (`docs/REVISION_NOCTURNA.md`). Este se lanza antes, al
-  abrirse el issue; si luego se pulsa el botón, las dos sesiones pueden coincidir. La
-  skill sale si ya hay un PR abierto que cita el issue, pero esa comprobación no cubre a
-  dos sesiones que arranquen a la vez.
+- **Sustituye al botón «Arreglarlo».** Los avisos de la revisión nocturna y del vigilante
+  lo llevaban, y el turno de noche (`NOCHE_ARREGLA`) lo pulsaba solo. Con esta routine
+  lanzaban una segunda sesión contra el mismo issue, así que desde el 2026-12-06 el aviso
+  trae «Vale» y «Hablarlo», y el atajo de la noche ya no arregla. Pedírselo a Jarvis de
+  palabra («arregla la revisión») sigue funcionando, a propósito.
 - **Gasta el tope diario de routines**, el mismo que usa la revisión nocturna.
 - **Para dejar uno fuera**, la etiqueta `sin-arreglo` al abrirlo (tiene que ir puesta al
   crear el issue: ponerla después no para una sesión ya lanzada).

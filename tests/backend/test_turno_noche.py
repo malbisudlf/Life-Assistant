@@ -655,10 +655,11 @@ class TestElAtajoDelCodigo:
         assert r.json()["avisado"] is True
         assert lanzados == []
 
-    def test_encendido_de_noche_arregla_sin_preguntar_y_no_mergea(self, client, monkeypatch,
-                                                                  mock_requests):
-        """La instrucción es la única diferencia con el camino de siempre, y dice lo que
-        no se puede dejar a criterio de nadie: que el PR se queda abierto."""
+    def test_encendido_de_noche_ya_no_lanza_un_segundo_arreglo(self, client, monkeypatch,
+                                                               mock_requests):
+        """Desde el 2026-12-06 el issue lanza solo la routine «Arreglar issue» al abrirse
+        (docs/ARREGLAR_ISSUES.md). Si el atajo también lanzara su sesión, habría dos PR
+        del mismo arreglo: aunque `NOCHE_ARREGLA` esté encendido, solo se avisa."""
         from datetime import datetime
 
         self._hallazgo(mock_requests)
@@ -676,9 +677,9 @@ class TestElAtajoDelCodigo:
         r = client.post("/revision/hallazgos", headers={"X-Auth-Token": main.REVISION_TOKEN},
                         json={"numero": 7, "titulo": "algo"})
 
-        assert r.json()["arreglando"] is True
-        assert apuntados == []
-        assert "no lo mergees" in lanzados[0]["instruccion"].lower()
+        assert "arreglando" not in r.json()
+        assert lanzados == []
+        assert len(apuntados) == 1
 
     def test_de_dia_no_ataja_nada(self, client, monkeypatch, mock_requests):
         """La condición no es la hora del reloj sino «este aviso iba a esperar de todas

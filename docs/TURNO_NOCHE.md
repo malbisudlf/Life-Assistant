@@ -178,6 +178,11 @@ de «añadirlo»:
 08:30      «Arreglarlo» → _revision_decidir → _disparar_arreglo → PR → merge
 ```
 
+> **Desde el 2026-12-06 este atajo está quitado** y el botón «Arreglarlo» también: cada
+> issue del dueño lanza solo la routine «Arreglar issue» al abrirse
+> (`docs/ARREGLAR_ISSUES.md`), y el atajo lanzaba una segunda sesión contra el mismo issue.
+> `NOCHE_ARREGLA` ya no hace nada en la revisión. Lo de abajo queda como historia.
+
 Lo único que le faltaba para ser un turno de noche era **no esperar a las 08:30 para
 preguntar**. Con `NOCHE_ARREGLA=1`, `revision_hallazgos()` llama a `_arreglar_de_noche()`,
 que reusa entero el camino que ya existía —la misma tabla, el mismo estado `arreglando`, la
