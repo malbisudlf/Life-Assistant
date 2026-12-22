@@ -833,11 +833,13 @@ def app_http(mcp, token: str):
 
     async def con_token(scope, receive, send):
         if scope["type"] == "http":
-            marcar_uso()
             recibido = dict(scope.get("headers") or []).get(b"authorization", b"")
             if not token or not hmac.compare_digest(recibido, esperado):
                 await JSONResponse({"error": "Token inválido"}, status_code=401)(scope, receive, send)
                 return
+            # Solo cuenta como uso lo que trae el token: si no, cualquiera que llame al
+            # puerto lo mantiene abierto sin acertarlo nunca.
+            marcar_uso()
         await app(scope, receive, send)
 
     return con_token
