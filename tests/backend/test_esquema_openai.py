@@ -11,7 +11,7 @@ import main
 def _todo():
     """El esquema con todas las herramientas del registro, como si todo estuviera configurado."""
     return [{"type": "function", "function": {"name": n}} for n, h in main._JARVIS_HERRAMIENTAS.items()
-            if not h.get("interna")]
+            if not h.get("interna") and not h.get("solo_telefono")]
 
 
 def test_esquema_openai_cabe():
@@ -31,6 +31,18 @@ def test_solo_quita_lo_que_sobra_y_por_orden():
     presentes = [n for n in main._PRESCINDIBLES_OPENAI if n in {h["function"]["name"] for h in esquema}]
     assert quitadas == set(presentes[:2])
     assert main._esquema_openai(esquema[:10]) == esquema[:10]
+
+
+def test_con_todo_encendido_no_se_corta_a_ciegas():
+    """Sin bastantes prescindibles se cortaba por el final del registro, y ahí están
+    `crear_evento`, `editar_evento` y `crear_tarea`: con Claude caído, Jarvis no podía apuntar
+    nada en el calendario (2026-12-24, 138 herramientas en producción)."""
+    esquema = _todo()
+    quedan = [h for h in esquema if h["function"]["name"] not in main._PRESCINDIBLES_OPENAI]
+    assert len(quedan) <= main.JARVIS_OPENAI_MAX_HERRAMIENTAS
+    nombres = {h["function"]["name"] for h in main._esquema_openai(esquema)}
+    assert {"crear_evento", "editar_evento", "borrar_evento", "crear_tarea", "casa_cuando",
+            "mis_alarmas", "whatsapp_programar", "parking_deusto"} <= nombres
 
 
 def test_los_prescindibles_existen():

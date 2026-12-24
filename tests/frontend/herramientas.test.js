@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { ESLint } from 'eslint'
 import { describe, expect, it } from 'vitest'
-import configVite, { esDeOtraCopia } from '../../vite.config.js'
+import configVite, { conexionConElBackend, esDeOtraCopia } from '../../vite.config.js'
 
 const RAIZ = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
 
@@ -71,5 +71,14 @@ describe('Vite', () => {
     // Sin entradas explícitas, Vite toma todo `**/*.html` como entrada, y eso incluía el
     // index.html de cada copia del repositorio de .claude/worktrees.
     expect(configVite.optimizeDeps.entries).toEqual(['index.html'])
+  })
+
+  it('el index.html abre por adelantado la conexión con el backend', () => {
+    const [etiqueta] = conexionConElBackend('https://api.ejemplo.test/lo-que-sea?x=1')
+    // Solo el origen, y con crossorigin: sin él se abre una conexión con credenciales que
+    // las llamadas del dashboard (cabecera Bearer, sin cookies) no reutilizan.
+    expect(etiqueta.attrs).toEqual({ rel: 'preconnect', href: 'https://api.ejemplo.test', crossorigin: '' })
+    // Un VITE_API_URL mal escrito no puede tumbar el build por una optimización.
+    expect(conexionConElBackend('esto no es una url')).toEqual([])
   })
 })

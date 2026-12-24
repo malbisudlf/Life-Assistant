@@ -103,6 +103,41 @@ test('el dashboard se pinta también en móvil', async ({ page }) => {
   expect(page.erroresDeNavegador).toEqual([])
 })
 
+test.describe('las ventanas que se bajan aparte', () => {
+  // Sin service worker: lo que pide él no pasa por `page.route`.
+  test.use({ serviceWorkers: 'block' })
+
+  test('no van en la carga inicial, y luego se abren en el acto y sin red', async ({ page, context }) => {
+    const trozos = []
+    page.on('request', r => { if (/\/assets\/ventanas-/.test(r.url())) trozos.push(r.url()) })
+    await entrar(page)
+    // Se bajan solas, cuando ya hay dashboard: es lo que hace que abrirlas no se note.
+    await expect.poll(() => trozos.length, { timeout: 15_000 }).toBe(1)
+    // En el HTML servido y no en el DOM: al importarlo, Vite añade su propio modulepreload.
+    expect(await (await page.request.get('/')).text()).not.toContain('ventanas-')
+
+    await page.waitForLoadState('networkidle')
+    await context.setOffline(true)
+    await page.getByRole('button', { name: 'Ajustes', exact: true }).click()
+    await expect(page.getByText('Modo de vista')).toBeVisible()
+    await context.setOffline(false)
+  })
+
+  test('si el trozo no llega se dice, y volver a abrirla lo reintenta', async ({ page }) => {
+    let hayTrozo = false
+    await page.route(/\/assets\/ventanas-/, r => (hayTrozo ? r.continue() : r.abort()))
+    await entrar(page)
+    await page.getByRole('button', { name: 'Ajustes', exact: true }).click()
+    await expect(page.getByText('No se ha podido cargar esta ventana')).toBeVisible()
+    await page.getByRole('button', { name: 'Cerrar', exact: true }).click()
+    await expect(page.getByText('No se ha podido cargar esta ventana')).toHaveCount(0)
+
+    hayTrozo = true
+    await page.getByRole('button', { name: 'Ajustes', exact: true }).click()
+    await expect(page.getByText('Modo de vista')).toBeVisible()
+  })
+})
+
 test('Jarvis consulta la agenda y deja una acción por confirmar', async ({ page }) => {
   await entrar(page)
 

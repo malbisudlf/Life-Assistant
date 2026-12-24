@@ -120,6 +120,11 @@ backend está en `docs/BACKEND_PATRONES.md`.
   Envío por `smtplib` (librería estándar, sin dependencias nuevas). Todos los
   disparadores usan tokens de servicio: un JWT de usuario caducaría a los 30 días y el
   correo dejaría de llegar sin avisar.
+- **El parking de la uni** (`_brief_parking`, 2026-12-23): los días con clase o examen en
+  Deusto, una línea debajo de las clases con las plazas que se esperan al llegar y, si va a
+  ir justo, a qué hora salir. Va dentro de «CLASES DE HOY» y no en una sección suya para que
+  la rutina que redacta el briefing no tenga que aprender nada. No le pregunta a la web de la
+  universidad: usa lo que ya midió el tick. Ver «El parking de Deusto» en `docs/JARVIS.md`.
 - **Cuando el envío falla** (`_fallo_de_correo`, `_correo_espera`). El 2026-09-27 Gmail
   rechazó la contraseña de aplicación y el tick de la hora tope montó el correo entero
   para fallar en el login cada cinco minutos, el día entero (#244). Un fallo de envío no

@@ -21,13 +21,12 @@ import {
   revisionDeUrl, DIAS_SEMANA,
   agruparParteNoche, fraseParteNoche, motivoNoResponder,
   hostStreaming, rescateNotaDeVoz, textoErrorMicro, permisoNotificaciones,
-  cierreDeJob, textoEstadoCaja, agenteSinArrancar, AGENTE_ARRANQUE_MAX_MS,
+  cierreDeJob, textoEstadoCaja, agenteSinArrancar,
   jarvisHistorial, jarvisEtiquetaAccion, jarvisMotivoError,
   elegirVozEspanola, textoHablable, esFinDeLlamada, JARVIS_SILENCIO_MS,
   esConfirmacionHablada, esNegacionHablada,
   fusionarConfigWidgets,
-  tramo, TRAMOS_SUENO, TRAMOS_BIENESTAR, TRAMOS_PASOS, sleepHistory, desgloseNoche,
-  rejillaCalendario, estadoCelda, fechaLargaCorta, fechaDiaMes, rachaSueno, rachaPasos,
+  tramo, TRAMOS_SUENO, TRAMOS_BIENESTAR, sleepHistory, desgloseNoche, rachaSueno, rachaPasos,
   colorTipoEvento,
 } from "../lib/helpers";
 import { agruparLibros, terminadosEnAnio, fechaLibro, textoDuracion, puedeBuscar } from "../lib/libros";
@@ -50,6 +49,9 @@ import { vigilarInterrupcion } from "../lib/vozMicro";
 import { textoErrorApi, detalleDeError, mensajeErrorLogin, leerCalendario, borradoConfirmado, leerEscritura, SIN_CONEXION } from "../lib/respuestas";
 import { API, authHeaders, jsonHeaders, apiFetch } from "../lib/api";
 import { comoBoton } from "../lib/teclado";
+import { conReintento, enReposo, perezoso } from "../lib/perezoso";
+import { AvisoEscritura, DateInput, TimeInput } from "./comunes";
+import { INPUT_STYLE, COLOR_TRAMO, STAGE_TIPS, HEALTH_MIN_MUESTRA_PATRONES } from "../lib/estilos";
 // `src/lib/dev.js` NO se importa aquí de forma estática, aunque el panel ⚙ use su
 // `resumenEstado`: un import estático metía el módulo entero —casi todo lógica de la zona
 // dev— en el chunk principal, y lo pagaba cada carga del dashboard. Se pide al abrir ⚙
@@ -115,6 +117,55 @@ const RouterChat = lazy(() =>
   import("./router/RouterChat").catch(() => ({ default: JarvisHUDSinCargar })),
 );
 
+// Las ventanas que se abren encima del dashboard (`src/components/ventanas/`): no se ven al
+// cargar, así que van en su propio trozo, que se baja en reposo cuando ya hay algo en
+// pantalla (ver el efecto de `arrancando`). Abrirlas antes de que llegue enseña su fondo.
+const traerVentanas = conReintento(() => import("./ventanas"));
+const ventana = nombre => perezoso(
+  () => traerVentanas().then(m => m[nombre]),
+  { Espera: VentanaCargando, SinCargar: VentanaSinCargar },
+);
+const AnalisisSalud = ventana("AnalisisSalud");
+const VentanaStreaming = ventana("VentanaStreaming");
+const VentanaEntrega = ventana("VentanaEntrega");
+const VentanaEvento = ventana("VentanaEvento");
+const Ajustes = ventana("Ajustes");
+
+function VentanaCargando({ onCerrar }) {
+  return (
+    <div onClick={onCerrar} style={{
+      position: "fixed", inset: 0, background: "rgba(0,0,0,0.6)", backdropFilter: "blur(6px)", zIndex: 200,
+    }} />
+  );
+}
+
+// «Recargar» y no una recarga sola, como hace la zona dev: aquí debajo puede haber una
+// llamada con Jarvis en marcha. Cerrar y volver a abrir también lo reintenta.
+function VentanaSinCargar({ onCerrar }) {
+  return (
+    <div onClick={onCerrar} style={{
+      position: "fixed", inset: 0, background: "rgba(0,0,0,0.6)", backdropFilter: "blur(6px)", zIndex: 200,
+      display: "grid", placeItems: "center", padding: 24,
+    }}>
+      <div role="alert" onClick={e => e.stopPropagation()} style={{
+        background: "#161719", border: "0.5px solid rgba(255,255,255,0.1)", borderRadius: 16,
+        padding: "24px 26px", maxWidth: 340, textAlign: "center", fontSize: 13, color: "var(--muted)", lineHeight: 1.5,
+      }}>
+        <p>No se ha podido cargar esta ventana. O no hay conexión, o hay una versión nueva del dashboard.</p>
+        <div style={{ display: "flex", gap: 10, marginTop: 16 }}>
+          {[["Cerrar", onCerrar], ["Recargar", () => window.location.reload()]].map(([texto, alPulsar]) => (
+            <button key={texto} onClick={alPulsar} style={{
+              flex: 1, padding: "9px 0", background: "transparent",
+              border: "0.5px solid rgba(255,255,255,0.12)", borderRadius: 8,
+              color: "var(--text)", fontSize: 13, cursor: "pointer", fontFamily: "'DM Sans', sans-serif",
+            }}>{texto}</button>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function JarvisHUDSinCargar({ onSalir }) {
   return (
     <div style={{ position: "fixed", inset: 0, zIndex: 95, display: "grid", placeItems: "center", background: "#02060b", color: "#9fdcef", padding: 24, textAlign: "center" }}>
@@ -162,14 +213,17 @@ const JOB_POLL_MAX_MS    = 60 * 60 * 1000;
 // de un fichero local del backend, sin Supabase ni nada de pago: puede ir a este ritmo.
 const PC_ESTADO_POLL_MS  = 4_000;
 
+// Cuánto se espera a la agenda cuando el resto del dashboard ya tiene datos. Es la petición
+// más lenta de la carga (el backend pregunta a Graph calendario por calendario, uno detrás
+// de otro) y era la única que quitaba el skeleton, así que las otras veinte respuestas
+// esperaban detrás. Con una agenda rápida no se nota: llega dentro de este margen y sale
+// todo de una vez, como antes.
+const AGENDA_GRACIA_MS = 300;
+
 // Ventana del panel de patrones. Es el máximo que acepta /health/metrics: los cruces
 // entre series ganan mucho con meses de respaldo — con 30 días un grupo de 3 noches
 // ya cuenta como "hallazgo" y suele ser casualidad.
 const HEALTH_DIAS_PATRONES = 365;
-// Muestra mínima por grupo en la ventana larga. Muy por encima del 3 que usan las
-// conclusiones del día a día, justamente porque aquí sí hay datos de sobra.
-const HEALTH_MIN_MUESTRA_PATRONES = 10;
-
 // /auth/login ahora exige el JWT del dashboard (ver backend/main.py): un <a href>
 // directo al backend no manda cabeceras, así que se pide con fetch autenticado y se
 // navega a la auth_url que devuelve — esa sí es la pantalla de consentimiento de
@@ -192,7 +246,7 @@ function LoginScreen() {
 
   useEffect(() => {
     const style = document.createElement("style");
-    style.textContent = `@import url('https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=DM+Sans:wght@300;400;500&display=swap'); *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; } input, button { outline: none !important; box-shadow: none !important; -webkit-appearance: none; }`;
+    style.textContent = `*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; } input, button { outline: none !important; box-shadow: none !important; -webkit-appearance: none; }`;
     document.head.appendChild(style);
     return () => document.head.removeChild(style);
   }, []);
@@ -344,370 +398,6 @@ function Sparkline({ data, color = "var(--accent)", height = 40, objetivo = null
         <circle key={i} cx={px(i)} cy={py(Number(d.value))} r="2" fill={colorMarca} opacity="0.85" />
       ) : null)}
     </svg>
-  );
-}
-
-// ── TU AÑO (mapa de calor del modal de salud) ────────────────────
-// Lógica pura en helpers (rejillaCalendario, estadoCelda, rachas); aquí solo se pinta.
-const ANIO_MODOS     = [["bienestar", "Bienestar"], ["sueno", "Sueño"], ["pasos", "Pasos"]];
-const ANIO_CORTES    = { bienestar: TRAMOS_BIENESTAR, sueno: TRAMOS_SUENO, pasos: TRAMOS_PASOS };
-const ANIO_ETIQUETAS = {
-  bienestar: ["Día excelente", "Buen día", "Día regular", "Día flojo"],
-  sueno:     ["Excelente", "Bueno", "Regular", "Mejorable"],
-  pasos:     ["10.000 o más", "8.000 o más", "6.000 o más", "menos de 6.000"],
-};
-const ANIO_CLAVE_MODO = "la_anio_modo";
-// Geometría en unidades del viewBox: celda de 10 con 2 de separación, margen a la
-// izquierda para «L X V» y arriba para los meses y la marca del cambio de aparato.
-const ANIO_CELDA = 10, ANIO_PASO = 12, ANIO_X0 = 16, ANIO_Y0 = 20;
-// Los colores salen de STAGE_TIPS al pintar, no aquí: STAGE_TIPS se declara más abajo en
-// el fichero y leerlo al cargar el módulo reventaría (zona muerta de `const`).
-const ANIO_FASES = [["deep", "Profundo"], ["rem", "REM"], ["core", "Core"], ["awake", "Despierto"]];
-
-// Separador de miles fijo: `toLocaleString("es")` deja 6000 sin punto y 10.000 con él.
-const milesAnio = n => String(Math.round(Number(n) || 0)).replace(/\B(?=(\d{3})+(?!\d))/g, ".");
-
-function leerModoAnio() {
-  try {
-    const m = localStorage.getItem(ANIO_CLAVE_MODO);
-    return ANIO_CORTES[m] ? m : "bienestar";
-  } catch { return "bienestar"; }
-}
-
-function textoRachaAnio(r, neutras) {
-  if (!r) return "";
-  const rango = !r.maximaDesde ? ""
-    : r.maximaDesde === r.maximaHasta ? ` (${fechaDiaMes(r.maximaDesde)})`
-    : ` (${fechaDiaMes(r.maximaDesde)} – ${fechaDiaMes(r.maximaHasta)})`;
-  if (r.actual > 0) {
-    return `racha actual ${r.actual} · la más larga ${r.maxima}${rango}`
-      + (r.neutrasActual > 0 ? ` · ${r.neutrasActual} ${neutras}, no cuentan` : "");
-  }
-  return r.maxima > 0 ? `sin racha ahora · la más larga ${r.maxima}${rango}` : "sin racha ahora · aún ninguna en el año";
-}
-
-function textoRelojAnio(reloj, fecha) {
-  const est = reloj?.dias?.[fecha];
-  if (relojPuesto(est)) return "reloj puesto";
-  if (est === "sin_reloj") return "sin reloj: solo el móvil";
-  return "sin datos de uso del reloj";
-}
-
-function FilaDesgloseAnio({ label, detail, pts, max, gris = false, indent = false }) {
-  const color = gris ? "var(--muted2)"
-    : pts < 0 ? "#d4645a" : pts === max && max > 0 ? "var(--green)" : pts > 0 ? "var(--accent)" : "var(--muted)";
-  return (
-    <div style={{ display: "flex", justifyContent: "space-between", gap: 12, paddingLeft: indent ? 12 : 0, opacity: gris ? 0.7 : 1 }}>
-      <span style={{ color: gris || indent ? "var(--muted2)" : "var(--muted)", fontSize: indent ? 11 : 12, minWidth: 0 }}>{label}</span>
-      <span style={{ display: "flex", gap: 8, flexShrink: 0, alignItems: "baseline" }}>
-        {detail && <span style={{ color: gris ? "var(--muted2)" : "var(--text)", fontSize: 11 }}>{detail}</span>}
-        <span style={{ fontFamily: "'DM Mono', monospace", minWidth: 34, textAlign: "right", fontSize: indent ? 11 : 12, color }}>
-          {gris ? "" : pts > 0 && max > 0 ? `${pts}/${max}` : pts || ""}
-        </span>
-      </span>
-    </div>
-  );
-}
-
-function AnioEnCuadritos({ rejilla, historico, pasos, reloj, corte, rachas }) {
-  const [modo, setModo] = useState(leerModoAnio);
-  const [sel, setSel]   = useState(null);
-  // Un id por instancia: el patrón de rayas se referencia por url(#id) y dos mapas en la
-  // página (o un remontaje) no pueden pisarse el suyo.
-  const idRayas = "anio-rayas-" + React.useId().replace(/[^a-zA-Z0-9_-]/g, "");
-
-  const mapas = useMemo(() => ({
-    bienestar: new Map((historico?.bienestar || []).map(p => [p.date, p])),
-    sueno:     new Map((historico?.sueno || []).map(n => [n.date, n])),
-    pasos:     new Map((pasos || []).filter(d => d && Number(d.value) > 0).map(d => [d.date, Number(d.value)])),
-  }), [historico, pasos]);
-
-  const columnas = useMemo(() => rejilla?.semanas || [], [rejilla]);
-  const celdas = useMemo(
-    () => columnas.flat().filter(c => !c.futuro).map(c => ({ ...c, ...estadoCelda(modo, c.fecha, { ...mapas, reloj }) })),
-    [columnas, modo, mapas, reloj],
-  );
-  const porFecha  = useMemo(() => new Map(celdas.map(c => [c.fecha, c])), [celdas]);
-  const conValor  = celdas.filter(c => c.estado !== "vacio").length;
-
-  const cambiarModo = m => {
-    setModo(m);
-    try { localStorage.setItem(ANIO_CLAVE_MODO, m); } catch { /* sin storage: el modo dura lo que la sesión */ }
-  };
-
-  const W = ANIO_X0 + columnas.length * ANIO_PASO + 6;
-  const H = ANIO_Y0 + 7 * ANIO_PASO;
-  const xDe = col  => ANIO_X0 + col * ANIO_PASO;
-  const yDe = fila => ANIO_Y0 + fila * ANIO_PASO;
-
-  // UN solo manejador para todo el mapa, que elige la celda más cercana al toque. En un
-  // móvil la celda mide unos 5-6 px: exigir acertar dentro de un <rect> haría el mapa
-  // inusable con el dedo, y partirlo en trozos para agrandarla rompería el año de un
-  // vistazo, que es lo único que este mapa tiene que dar.
-  const alTocar = e => {
-    const r = e.currentTarget.getBoundingClientRect();
-    if (!r.width || !r.height || !columnas.length) return;
-    const x = (e.clientX - r.left) * (W / r.width);
-    const y = (e.clientY - r.top) * (H / r.height);
-    const col  = Math.min(columnas.length - 1, Math.max(0, Math.round((x - ANIO_X0 - ANIO_CELDA / 2) / ANIO_PASO)));
-    const fila = Math.min(6, Math.max(0, Math.round((y - ANIO_Y0 - ANIO_CELDA / 2) / ANIO_PASO)));
-    const celda = columnas[col]?.[fila];
-    if (!celda || celda.futuro) return;
-    setSel(s => (s === celda.fecha ? null : celda.fecha));
-  };
-
-  const corteISO  = corte ? String(corte).slice(0, 10) : null;
-  const celdaCorte = corteISO ? porFecha.get(corteISO) : null;
-
-  const tituloCelda = c => {
-    const f = fechaLargaCorta(c.fecha);
-    if (c.estado === "vacio")    return `${f} · sin datos`;
-    if (c.estado === "anulada")  return `${f} · noche anulada`;
-    if (modo === "pasos")        return `${f} · ${milesAnio(c.valor)} pasos${c.estado === "sin_reloj" ? " (solo el móvil)" : ""}`;
-    if (c.valor == null)         return `${f} · sin reloj`;
-    return `${f} · ${c.valor}${modo === "sueno" ? " pts" : ""}${c.estado === "sin_reloj" ? " (sin reloj)" : ""}`;
-  };
-
-  const cortes = ANIO_CORTES[modo];
-  const fmtCorte = n => (modo === "pasos" ? milesAnio(n) : String(n));
-  const umbrales = [`<${fmtCorte(cortes[2])}`, fmtCorte(cortes[2]), fmtCorte(cortes[1]), `${fmtCorte(cortes[0])}+`];
-
-  // Navegación del desglose: días del mapa en orden, sin salir del rango ni ir al futuro.
-  const idxSel = sel ? celdas.findIndex(c => c.fecha === sel) : -1;
-  const celdaSel = idxSel >= 0 ? celdas[idxSel] : null;
-  const muestra = (fill, extra = null) => (
-    <svg width="10" height="10" viewBox="0 0 10 10" style={{ display: "inline-block", verticalAlign: "-1px" }} aria-hidden="true">
-      <rect x="0.5" y="0.5" width="9" height="9" rx="2" style={fill} />
-      {extra}
-    </svg>
-  );
-
-  const lineaRacha = { fontSize: 13, color: "var(--text)", lineHeight: 1.5 };
-  const botonNav = activo => ({
-    background: "transparent", border: "0.5px solid var(--border2)", borderRadius: 6,
-    color: activo ? "var(--muted)" : "var(--border2)", fontSize: 13, lineHeight: 1,
-    padding: "3px 9px", cursor: activo ? "pointer" : "default", fontFamily: "'DM Mono', monospace",
-  });
-
-  const desglose = () => {
-    if (!celdaSel) return null;
-    const fecha = celdaSel.fecha;
-    const vacioTexto = reloj?.dias?.[fecha] && reloj.dias[fecha] !== "sin_datos"
-      ? (modo === "sueno" ? "Esa noche no hay sueño que puntuar." : modo === "pasos" ? "Ese día no hay pasos registrados." : "Ese día no hay nada que puntuar.")
-      : "Ese día no llegó nada del reloj ni del móvil";
-    let cuerpo;
-    if (modo === "bienestar") {
-      const p = mapas.bienestar.get(fecha);
-      if (!p || !p.desglose) cuerpo = <div style={{ color: "var(--muted)" }}>{vacioTexto}</div>;
-      else {
-        const total = scoreFromBreakdown(p.desglose).score;
-        const t = tramo(total, TRAMOS_BIENESTAR);
-        cuerpo = (
-          <>
-            {p.desglose.map((b, i) => (
-              <FilaDesgloseAnio key={i} label={b.label} detail={b.sinDatos ? "sin datos" : b.detail}
-                pts={b.pts} max={b.max} gris={b.sinDatos} />
-            ))}
-            <div style={{ borderTop: "0.5px solid var(--border)", marginTop: 3, paddingTop: 5, display: "flex", justifyContent: "space-between" }}>
-              <span style={{ color: "var(--muted)" }}>Total{t != null ? ` · ${ANIO_ETIQUETAS.bienestar[t]}` : ""}</span>
-              <span style={{ fontFamily: "'DM Mono', monospace", fontWeight: 600, color: t != null ? COLOR_TRAMO[t] : "var(--muted)" }}>{total ?? "—"}</span>
-            </div>
-            {p.sinReloj && (
-              <div style={{ color: "var(--muted2)", fontSize: 11, marginTop: 4 }}>
-                Puntuado sin el reloj puesto: menos sensores, no peor día.
-              </div>
-            )}
-          </>
-        );
-      }
-    } else if (modo === "sueno") {
-      const n = mapas.sueno.get(fecha);
-      if (n && n.anulada) {
-        cuerpo = <div style={{ color: "var(--muted)" }}>Noche anulada: no puntúa ni cuenta para la racha.</div>;
-      } else if (!n || n.score == null) {
-        cuerpo = <div style={{ color: "var(--muted)" }}>{celdaSel.estado === "sin_reloj" ? "Esa noche no se llevó el reloj: no hay sueño que puntuar." : vacioTexto}</div>;
-      } else {
-        const fases = ANIO_FASES
-          .map(([k, label]) => [label, k === "awake" ? "var(--muted2)" : STAGE_TIPS[k].color, Number(n.fases[k]) || 0])
-          .filter(f => f[2] > 0);
-        // Si el reloj no dio todas las fases (sin core, p. ej.), lo que falta hasta las
-        // horas dormidas se deja en gris: repartir la barra entre las que hay haría
-        // parecer que el profundo y el REM ocuparon la noche entera.
-        const sumaFases = fases.reduce((s, f) => s + f[2], 0);
-        const anchoBarra = Math.max(sumaFases, (Number(n.horas) || 0) + (Number(n.fases.awake) || 0));
-        const t = tramo(n.score, TRAMOS_SUENO);
-        cuerpo = (
-          <>
-            <div style={{ display: "flex", justifyContent: "space-between", color: "var(--muted2)", fontSize: 11, fontFamily: "'DM Mono', monospace" }}>
-              <span>{n.sleepStart ? `se acostó ${String(n.sleepStart).slice(0, 5)}` : ""}</span>
-              <span style={{ color: "var(--text)" }}>{hoursToHM(n.horas)}</span>
-              <span>{n.sleepEnd ? `se levantó ${n.sleepEnd}` : ""}</span>
-            </div>
-            {sumaFases > 0 && (
-              <>
-                <div style={{ display: "flex", height: 8, borderRadius: 4, overflow: "hidden", margin: "4px 0 4px", background: "var(--border2)" }}>
-                  {fases.map(([label, color, h]) => (
-                    <div key={label} title={`${label}: ${hoursToHM(h)}`} style={{ width: `${(h / anchoBarra) * 100}%`, background: color }} />
-                  ))}
-                </div>
-                <div style={{ display: "flex", gap: 10, flexWrap: "wrap", fontSize: 11, color: "var(--muted)", marginBottom: 4 }}>
-                  {fases.map(([label, color, h]) => (
-                    <span key={label}><span style={{ color }}>●</span> {label} {hoursToHM(h)}</span>
-                  ))}
-                </div>
-              </>
-            )}
-            {desgloseNoche(n).map((b, i) => (
-              <FilaDesgloseAnio key={i} label={b.label} detail={b.detail} pts={b.pts} max={b.max} indent={b.indent} />
-            ))}
-            <div style={{ borderTop: "0.5px solid var(--border)", marginTop: 3, paddingTop: 5, display: "flex", justifyContent: "space-between" }}>
-              <span style={{ color: "var(--muted)" }}>Total{t != null ? ` · ${ANIO_ETIQUETAS.sueno[t]}` : ""}</span>
-              <span style={{ fontFamily: "'DM Mono', monospace", fontWeight: 600, color: COLOR_TRAMO[t] }}>{n.score}</span>
-            </div>
-          </>
-        );
-      }
-    } else {
-      const v = mapas.pasos.get(fecha);
-      if (!v) cuerpo = <div style={{ color: "var(--muted)" }}>{vacioTexto}</div>;
-      else {
-        const filaPasos = mapas.bienestar.get(fecha)?.desglose?.find(b => b.label === "🚶 Pasos");
-        const t = tramo(v, TRAMOS_PASOS);
-        cuerpo = (
-          <>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
-              <span style={{ fontFamily: "'DM Mono', monospace", fontSize: 18, color: COLOR_TRAMO[t] }}>{milesAnio(v)} pasos</span>
-              <span style={{ color: "var(--muted2)", fontSize: 11 }}>{ANIO_ETIQUETAS.pasos[t]}</span>
-            </div>
-            {filaPasos && !filaPasos.sinDatos && (
-              <div style={{ color: "var(--muted)", fontSize: 12 }}>{filaPasos.pts}/{filaPasos.max} pts en el bienestar de ese día</div>
-            )}
-            {celdaSel.estado === "sin_reloj" && (
-              <div style={{ color: "var(--muted2)", fontSize: 11 }}>Contados solo con el móvil: el reloj no estaba puesto, así que seguramente fueron más.</div>
-            )}
-          </>
-        );
-      }
-    }
-    return (
-      <div style={{ marginTop: 10, background: "var(--surface2)", border: "0.5px solid var(--border)", borderRadius: 8, padding: "10px 12px", fontSize: 12, display: "flex", flexDirection: "column", gap: 4 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 4, flexWrap: "wrap" }}>
-          <button type="button" aria-label="Día anterior" disabled={idxSel <= 0} style={botonNav(idxSel > 0)}
-            onClick={() => idxSel > 0 && setSel(celdas[idxSel - 1].fecha)}>‹</button>
-          <span style={{ fontFamily: "'DM Mono', monospace", fontSize: 12, color: "var(--text)" }}>{fechaLargaCorta(fecha)}</span>
-          <button type="button" aria-label="Día siguiente" disabled={idxSel >= celdas.length - 1} style={botonNav(idxSel < celdas.length - 1)}
-            onClick={() => idxSel < celdas.length - 1 && setSel(celdas[idxSel + 1].fecha)}>›</button>
-          <span style={{ marginLeft: "auto", fontSize: 11, color: "var(--muted2)" }}>{textoRelojAnio(reloj, fecha)}</span>
-        </div>
-        {cuerpo}
-      </div>
-    );
-  };
-
-  return (
-    <div>
-      {rachas && (
-        <div style={{ display: "flex", flexDirection: "column", gap: 2, marginBottom: 12 }}>
-          <div style={lineaRacha}>😴 Noches de 7 h o más: <span style={{ color: "var(--muted)" }}>{textoRachaAnio(rachas.sueno, "sin reloj, anuladas o sin datos")}</span></div>
-          <div style={lineaRacha}>🚶 Días de 8.000 pasos o más: <span style={{ color: "var(--muted)" }}>{textoRachaAnio(rachas.pasos, "sin reloj o sin datos")}</span></div>
-        </div>
-      )}
-
-      <div style={{ display: "flex", gap: 6, marginBottom: 10 }}>
-        {ANIO_MODOS.map(([m, label]) => {
-          const activo = m === modo;
-          return (
-            <button key={m} type="button" onClick={() => { if (!activo) cambiarModo(m); }} style={{
-              flex: 1, padding: "6px 0",
-              background: activo ? "rgba(200,169,110,0.15)" : "var(--surface2)",
-              border: `0.5px solid ${activo ? "var(--accent)" : "var(--border2)"}`,
-              borderRadius: 6, color: activo ? "var(--accent)" : "var(--muted)",
-              fontSize: 12, fontWeight: activo ? 600 : 400,
-              cursor: "pointer", fontFamily: "'DM Sans', sans-serif",
-            }}>{label}</button>
-          );
-        })}
-      </div>
-
-      <svg viewBox={`0 0 ${W} ${H}`} width="100%" onClick={alTocar} role="img"
-        aria-label={`Mapa del año: ${ANIO_MODOS.find(([m]) => m === modo)[1].toLowerCase()} por día`}
-        style={{ display: "block", cursor: "pointer", fontFamily: "'DM Mono', monospace", touchAction: "manipulation" }}>
-        <defs>
-          <pattern id={idRayas} width="3" height="3" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
-            <rect width="3" height="3" style={{ fill: "var(--surface2)" }} />
-            <line x1="0" y1="0" x2="0" y2="3" style={{ stroke: "var(--muted2)", strokeWidth: 1.2 }} />
-          </pattern>
-        </defs>
-        {(rejilla?.meses || []).map(m => (
-          <text key={`${m.col}-${m.etiqueta}`} x={xDe(m.col)} y={15} fontSize="9" style={{ fill: "var(--muted2)" }}>{m.etiqueta}</text>
-        ))}
-        {[[0, "L"], [2, "X"], [4, "V"]].map(([fila, letra]) => (
-          <text key={letra} x={ANIO_X0 - 4} y={yDe(fila) + 8} fontSize="8" textAnchor="end" style={{ fill: "var(--muted2)" }}>{letra}</text>
-        ))}
-        {celdas.map(c => {
-          const x = xDe(c.col), y = yDe(c.fila);
-          const titulo = <title>{tituloCelda(c)}</title>;
-          if (c.estado === "medido") return (
-            <rect key={c.fecha} x={x} y={y} width={ANIO_CELDA} height={ANIO_CELDA} rx="2"
-              style={{ fill: COLOR_TRAMO[c.tramo], fillOpacity: OPACIDAD_TRAMO_MAPA[c.tramo] }}>{titulo}</rect>
-          );
-          if (c.estado === "sin_reloj") return (
-            <rect key={c.fecha} x={x} y={y} width={ANIO_CELDA} height={ANIO_CELDA} rx="2" style={{ fill: `url(#${idRayas})` }}>{titulo}</rect>
-          );
-          if (c.estado === "anulada") return (
-            <g key={c.fecha}>
-              <rect x={x} y={y} width={ANIO_CELDA} height={ANIO_CELDA} rx="2" style={{ fill: "var(--surface2)" }}>{titulo}</rect>
-              <line x1={x + 2.5} y1={y + 2.5} x2={x + ANIO_CELDA - 2.5} y2={y + ANIO_CELDA - 2.5} style={{ stroke: "var(--muted2)", strokeWidth: 1.2 }} />
-              <line x1={x + ANIO_CELDA - 2.5} y1={y + 2.5} x2={x + 2.5} y2={y + ANIO_CELDA - 2.5} style={{ stroke: "var(--muted2)", strokeWidth: 1.2 }} />
-            </g>
-          );
-          // Vacío: solo el borde. Con --border (7% de blanco) no se veía a 5 px de celda.
-          return (
-            <rect key={c.fecha} x={x + 0.5} y={y + 0.5} width={ANIO_CELDA - 1} height={ANIO_CELDA - 1} rx="2"
-              style={{ fill: "none", stroke: "var(--border2)", strokeWidth: 0.8 }}>{titulo}</rect>
-          );
-        })}
-        {celdaCorte && (() => {
-          const x = xDe(celdaCorte.col) - 1;
-          const alFinal = celdaCorte.col > columnas.length - 10;
-          return (
-            <g>
-              <line x1={x} y1={9} x2={x} y2={H - 1} style={{ stroke: "var(--accent)", strokeWidth: 1 }} />
-              <text x={alFinal ? x - 2 : x + 2} y={7} fontSize="7" textAnchor={alFinal ? "end" : "start"} style={{ fill: "var(--accent)" }}>aparato nuevo</text>
-            </g>
-          );
-        })()}
-        {celdaSel && (
-          <rect x={xDe(celdaSel.col) - 0.75} y={yDe(celdaSel.fila) - 0.75} width={ANIO_CELDA + 1.5} height={ANIO_CELDA + 1.5} rx="2.5"
-            style={{ fill: "none", stroke: "var(--text)", strokeWidth: 1.5, pointerEvents: "none" }} />
-        )}
-      </svg>
-
-      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "4px 10px", fontSize: 11, color: "var(--muted2)", marginTop: 8, lineHeight: 1.5 }}>
-        <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-          menos
-          {[3, 2, 1, 0].map(t => <span key={t}>{muestra({ fill: COLOR_TRAMO[t], fillOpacity: OPACIDAD_TRAMO_MAPA[t] })}</span>)}
-          más
-        </span>
-        <span style={{ fontFamily: "'DM Mono', monospace" }}>{umbrales.join(" · ")}</span>
-        <span>{muestra({ fill: `url(#${idRayas})` })} sin reloj: menos sensores, no peor día</span>
-        <span>{muestra({ fill: "var(--surface2)" }, (
-          <>
-            <line x1="2.5" y1="2.5" x2="7.5" y2="7.5" style={{ stroke: "var(--muted2)", strokeWidth: 1.2 }} />
-            <line x1="7.5" y1="2.5" x2="2.5" y2="7.5" style={{ stroke: "var(--muted2)", strokeWidth: 1.2 }} />
-          </>
-        ))} noche anulada</span>
-        <span>{muestra({ fill: "none", stroke: "var(--border2)", strokeWidth: 0.8 })} sin datos</span>
-      </div>
-
-      {conValor < 7 && (
-        <div style={{ color: "var(--muted)", fontSize: 13, lineHeight: 1.5, marginTop: 10 }}>
-          Aún hay pocos días para ver el año: el mapa se va llenando con cada sincronización.
-        </div>
-      )}
-
-      {desglose()}
-    </div>
   );
 }
 
@@ -1564,8 +1254,8 @@ const LineaDelDia = React.memo(function LineaDelDia({ dia, datos, onDia, cardSty
 });
 
 // ── ESTILOS GLOBALES ─────────────────────────────────────────────
+// Las fuentes (DM Sans y DM Mono) no se piden aquí: van en `index.html`.
 const GLOBAL_CSS = `
-  @import url('https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=DM+Sans:wght@300;400;500&display=swap');
   *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
   input, button, textarea, select { outline: none !important; box-shadow: none !important; -webkit-appearance: none; }
   /* La línea de arriba quita también el anillo del foco que llega con el tabulador, y
@@ -1762,13 +1452,6 @@ function FalloLectura({ texto, que, onReintentar, estilo }) {
   );
 }
 
-// Lo que dice una escritura que no ha entrado. Va al lado del botón que la lanzó: un
-// aviso lejos de donde se tocó no se lee.
-function AvisoEscritura({ texto, estilo }) {
-  if (!texto) return null;
-  return <div role="alert" style={{ fontSize: 12, color: "#d4645a", marginTop: 6, ...estilo }}>{texto}</div>;
-}
-
 // Pinta lo que devuelva `render`. Existe solo para que `renderWidget` ejecute el cuerpo
 // del widget DENTRO de `WidgetProtegido`: un boundary atrapa lo que lanzan sus hijos al
 // pintarse, no lo que lanza quien construye el JSX, y el switch de `renderWidget` corre
@@ -1854,34 +1537,6 @@ function guardarFavoritosCasa(ids) {
 // Etapas del job del agente PC, en orden: de ellas sale la barra de progreso.
 const STAGES = ["heartbeat_online","job_claimed","login_ok","assignment_opened","enunciado_extracted","solver_started","result_saved","job_done"];
 const STAGE_INDEX = new Map(STAGES.map((st, i) => [st, i]));
-const STAGE_LABELS = {
-  "heartbeat_online":     "Agente online",
-  "job_claimed":          "Job recogido",
-  "login_ok":             "Login en Alud OK",
-  "assignment_opened":    "Entrega abierta",
-  "enunciado_extracted":  "Enunciado de Moodle en el PC",
-  "solver_started":       "Cowork iniciado",
-  "result_saved":         "Instrucción enviada",
-  "vpn_connecting":       "Conectando la VPN",
-  "vpn_ready":            "VPN conectada",
-  "vpn_error":            "VPN no disponible",
-  "pantallas_ok":         "Pantallas preparadas",
-  "pantallas_error":      "Pantallas sin cambiar",
-  "streaming_starting":   "Lanzando Apollo",
-  "streaming_ready":      "Apollo listo — abre Artemis",
-  "job_done":             "Completado",
-};
-const JOB_STATUS_LABEL = {
-  "pending":  "En cola — esperando agente",
-  "claimed":  "Agente ha recogido el job",
-  "running":  "En ejecución",
-  "done":     "Completado",
-  "failed":   "Error",
-};
-
-const INPUT_STYLE       = { padding: "9px 12px", background: "var(--surface2)", border: "0.5px solid var(--border2)", borderRadius: 8, color: "var(--text)", fontSize: 13, fontFamily: "'DM Sans', sans-serif", width: "100%" };
-const FIELD_LABEL_STYLE = { fontSize: 11, letterSpacing: "0.1em", textTransform: "uppercase", color: "var(--muted2)", marginBottom: 6 };
-
 // Qué hacer para ganar los puntos que faltan en cada componente del bienestar.
 const POTENTIAL_VERBS = {
   "😴 Sueño": "Durmiendo más",
@@ -1898,21 +1553,6 @@ const POTENTIAL_VERBS = {
   "☀️ Luz natural": "Saliendo más rato a la luz del día",
   "🌬️ Resp.": "Estabilizando tu frecuencia respiratoria",
 };
-
-// Explicación de cada fase del sueño (tooltip del widget).
-const STAGE_TIPS = {
-  deep: { label: "Sueño profundo (N3)", color: "#4a72b0", tip: "Restaura el cuerpo, consolida la memoria muscular y libera hormona del crecimiento. Es el más reparador. Óptimo: 13–23% del total (≈1–2h en 8h de sueño). Disminuye con la edad." },
-  rem:  { label: "Sueño REM", color: "#8b68c4", tip: "Procesa emociones, consolida recuerdos y favorece la creatividad. Los sueños ocurren aquí. Óptimo: 20–25% del total (≈1.5–2h en 8h). Se acumula en la segunda mitad de la noche." },
-  core: { label: "Sueño ligero (N1/N2)", color: "#4f8fa3", tip: "Fase de transición y procesamiento de información. Ocupa la mayor parte del sueño. Normal: 50–60% del total. Necesario para consolidar el ciclo de sueño." },
-  awake:{ label: "Tiempo despierto", color: "var(--muted)", tip: "Microdespertares durante la noche. Normal: 10–30 min. Más de 45 min puede indicar apnea, estrés o mala higiene del sueño." },
-};
-
-// Color de cada tramo de `tramo()` (0 = mejor … 3 = peor). Los cortes viven en helpers
-// (TRAMOS_*); aquí solo el color, para que ningún widget vuelva a llevar su copia de
-// 85/70/55. Los dos primeros coinciden hoy (--green es #6aaa82): en los widgets
-// siempre ha sido así, y el mapa del año los separa con la opacidad (OPACIDAD_TRAMO_MAPA).
-const COLOR_TRAMO = ["var(--green)", "#6aaa82", "var(--accent)", "#d4645a"];
-const OPACIDAD_TRAMO_MAPA = [1, 0.5, 0.9, 0.9];
 
 const WORKOUT_ICONS = { Running:"🏃", Walking:"🚶", Cycling:"🚴", Swimming:"🏊", "Strength Training":"🏋️", HIIT:"⚡", Yoga:"🧘", Basketball:"🏀", Soccer:"⚽", Tennis:"🎾", Hiking:"🥾" };
 
@@ -2283,157 +1923,6 @@ function leerBodyGoals() {
   catch { return {}; }
 }
 
-const TIME_OPTIONS = Array.from({ length: 48 }, (_, i) => {
-  const totalMin = i * 30;
-  return `${String(Math.floor(totalMin / 60)).padStart(2, "0")}:${String(totalMin % 60).padStart(2, "0")}`;
-});
-
-// Campo de fecha en formato DD/MM/AAAA fijo — independiente del locale del sistema/navegador
-function DateInput({ value, onChange }) {
-  const [text, setText] = useState(() => isoToDdMmYyyy(value));
-  const nativoRef = useRef(null);
-  // Resincronizar el texto cuando cambia la prop, sin efecto (evita un render en cascada)
-  const [prevValue, setPrevValue] = useState(value);
-  if (value !== prevValue) {
-    setPrevValue(value);
-    setText(isoToDdMmYyyy(value));
-  }
-
-  function commit(raw) {
-    const m = /^\s*(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{2,4})\s*$/.exec(raw);
-    if (m) {
-      const dd = parseInt(m[1], 10);
-      const mm = parseInt(m[2], 10);
-      const yyyy = m[3].length === 2 ? 2000 + parseInt(m[3], 10) : parseInt(m[3], 10);
-      const d = new Date(yyyy, mm - 1, dd);
-      if (d.getFullYear() === yyyy && d.getMonth() === mm - 1 && d.getDate() === dd) {
-        const iso = `${yyyy}-${String(mm).padStart(2, "0")}-${String(dd).padStart(2, "0")}`;
-        setText(isoToDdMmYyyy(iso));
-        if (iso !== value) onChange(iso);
-        return;
-      }
-    }
-    setText(isoToDdMmYyyy(value));
-  }
-
-  // El botón del calendario abre el selector nativo del navegador sin ceder el formato
-  // del campo: lo que se ve y se escribe sigue siendo DD/MM/AAAA. `showPicker()` solo
-  // se puede llamar sobre un `<input type="date">` de verdad, así que hay uno detrás,
-  // invisible y sin recibir clics — el que los recibe es el botón.
-  function abrirCalendario() {
-    const el = nativoRef.current;
-    if (!el) return;
-    try { el.showPicker(); }
-    catch { el.focus(); el.click(); }   // navegadores sin showPicker
-  }
-
-  return (
-    <div style={{ position: "relative", width: "100%" }}>
-      <input
-        type="text" inputMode="numeric" placeholder="DD/MM/AAAA" className="la-time-input"
-        value={text}
-        onChange={e => setText(e.target.value)}
-        onBlur={e => commit(e.target.value)}
-        onKeyDown={e => { if (e.key === "Enter") { commit(e.target.value); e.currentTarget.blur(); } }}
-        style={{
-          width: "100%", padding: "9px 32px 9px 12px", background: "var(--surface2)",
-          border: "0.5px solid var(--border2)", borderRadius: 8, color: "var(--text)",
-          fontSize: 14, fontFamily: "'DM Mono', monospace",
-        }}
-      />
-      <input
-        ref={nativoRef} type="date" tabIndex={-1} aria-hidden="true"
-        value={value || ""}
-        onChange={e => { if (e.target.value) onChange(e.target.value); }}
-        style={{
-          position: "absolute", top: 0, right: 0, width: 28, height: "100%",
-          opacity: 0, pointerEvents: "none", border: "none", padding: 0,
-        }}
-      />
-      <button type="button" onClick={abrirCalendario} title="Elegir en el calendario"
-        aria-label="Elegir en el calendario"
-        style={{
-          position: "absolute", top: 0, right: 0, height: "100%", width: 30,
-          display: "flex", alignItems: "center", justifyContent: "center",
-          background: "transparent", border: "none", padding: 0, cursor: "pointer",
-          color: "var(--muted)", fontSize: 13, lineHeight: 1,
-        }}>
-        📅
-      </button>
-    </div>
-  );
-}
-
-// Campo de hora 24h: se puede escribir directamente o elegir de una lista pequeña y scrolleable
-function TimeInput({ value, onChange }) {
-  const [open, setOpen]   = useState(false);
-  const [text, setText]   = useState(value || "");
-  const wrapRef = useRef(null);
-  // Resincronizar el texto cuando cambia la prop, sin efecto (evita un render en cascada)
-  const [prevValue, setPrevValue] = useState(value);
-  if (value !== prevValue) {
-    setPrevValue(value);
-    setText(value || "");
-  }
-
-  useEffect(() => {
-    if (!open) return;
-    const onOutside = e => { if (wrapRef.current && !wrapRef.current.contains(e.target)) setOpen(false); };
-    document.addEventListener("mousedown", onOutside);
-    return () => document.removeEventListener("mousedown", onOutside);
-  }, [open]);
-
-  function commit(raw) {
-    const m = /^(\d{1,2})[:hH]?(\d{2})?$/.exec(raw.trim());
-    if (m) {
-      const hh = Math.min(23, parseInt(m[1], 10));
-      const mm = m[2] ? Math.min(59, parseInt(m[2], 10)) : 0;
-      const formatted = `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
-      setText(formatted);
-      if (formatted !== value) onChange(formatted);
-    } else {
-      setText(value || "");
-    }
-  }
-
-  return (
-    <div ref={wrapRef} style={{ position: "relative", flex: 1 }}>
-      <input
-        type="text" className="la-time-input" inputMode="numeric" placeholder="HH:MM"
-        value={text}
-        onFocus={() => setOpen(true)}
-        onChange={e => setText(e.target.value)}
-        onBlur={e => commit(e.target.value)}
-        onKeyDown={e => { if (e.key === "Enter") { commit(e.target.value); setOpen(false); e.currentTarget.blur(); } }}
-        style={{
-          width: "100%", padding: "9px 10px", background: "var(--surface2)",
-          border: "0.5px solid var(--border2)", borderRadius: 8, color: "var(--text)",
-          fontSize: 14, fontFamily: "'DM Mono', monospace", textAlign: "center",
-        }}
-      />
-      {open && (
-        <div style={{
-          position: "absolute", top: "calc(100% + 4px)", left: 0, right: 0,
-          maxHeight: 160, overflowY: "auto", zIndex: 20,
-          background: "var(--surface2)", border: "0.5px solid var(--border2)",
-          borderRadius: 8, boxShadow: "0 12px 32px rgba(0,0,0,0.5)",
-        }}>
-          {TIME_OPTIONS.map(o => (
-            <div key={o} className="la-time-option"
-              onMouseDown={() => { commit(o); setOpen(false); }}
-              style={{
-                padding: "5px 10px", fontSize: 12, fontFamily: "'DM Mono', monospace",
-                textAlign: "center", cursor: "pointer",
-                color: o === text ? "var(--accent)" : "var(--text)",
-              }}
-            >{o}</div>
-          ))}
-        </div>
-      )}
-    </div>
-  );
-}
-
 // ── COMPONENTE PRINCIPAL ─────────────────────────────────────────
 export default function Dashboard() {
   const [token]               = useState(() => localStorage.getItem("la_token") || "");
@@ -2464,7 +1953,8 @@ export default function Dashboard() {
   });
   const [borrarIdeaError, setBorrarIdeaError] = useState("");   // un borrado que el backend no confirmó
   const [allEvents, setAllEvents]     = useState([]);
-  const [loading, setLoading]         = useState(true);
+  const [loading, setLoading]         = useState(true);    // la agenda todavía no ha contestado
+  const [agendaRezagada, setAgendaRezagada] = useState(false);   // el resto ya está y ella no (ver `arrancando`)
   const [slowBoot, setSlowBoot]       = useState(false);
   const [authNeeded, setAuthNeeded]   = useState(false);
   // Un fallo del calendario que NO es de sesión (Graph caído, backend desplegándose):
@@ -2914,6 +2404,25 @@ export default function Dashboard() {
     const id = setTimeout(() => setSlowBoot(true), 4000);
     return () => clearTimeout(id);
   }, [loading]);
+
+  // El skeleton se quita con la agenda o, si se retrasa, AGENDA_GRACIA_MS después de que
+  // llegue otra cosa que pintar. Los widgets que viven de la agenda ya saben decir que
+  // está cargando (`loading`), así que no afirman nada antes de tiempo. Sin ninguna
+  // respuesta se queda, con su «Despertando el servidor…».
+  const hayOtrosDatos = healthData !== null || training !== null || alarmas !== null || ideasEstado === "ok";
+  useEffect(() => {
+    if (!loading || !hayOtrosDatos) return;
+    const id = setTimeout(() => setAgendaRezagada(true), AGENDA_GRACIA_MS);
+    return () => clearTimeout(id);
+  }, [loading, hayOtrosDatos]);
+  const arrancando = loading && !agendaRezagada;
+
+  // Las ventanas que se abren después, cuando la carga ya ha terminado y sin estorbarla. Con
+  // una basta: van todas en el mismo trozo.
+  useEffect(() => {
+    if (!token || arrancando) return;
+    return enReposo(AnalisisSalud.precargar);
+  }, [token, arrancando]);
 
   function openCreateEvent() {
     setEventForm({ subject: "", date: isoHoy(), startTime: "09:00", endTime: "09:30", allDay: false, dias: 1, location: "", calendarId: "", alud_url: "" });
@@ -6019,10 +5528,10 @@ export default function Dashboard() {
     ...momento,
     chips: momento.chips.map(c => ({
       ...c,
-      visible:  !loading && destinoDeWidget(c.widget, { simpleMode, widgetConfig, simpleWidgetConfig, pestanasSalud: HEALTH_TAB_LABELS }).visible,
+      visible:  !arrancando && destinoDeWidget(c.widget, { simpleMode, widgetConfig, simpleWidgetConfig, pestanasSalud: HEALTH_TAB_LABELS }).visible,
       etiqueta: ALL_DEFAULT_WIDGETS.find(w => w.id === c.widget)?.label || c.widget,
     })),
-  }), [momento, loading, simpleMode, widgetConfig, simpleWidgetConfig]);
+  }), [momento, arrancando, simpleMode, widgetConfig, simpleWidgetConfig]);
   useEffect(() => {
     document.title = momento.titulo;
     return () => { document.title = "Life Assistant"; };
@@ -6112,7 +5621,6 @@ export default function Dashboard() {
     } : null),
     [healthLargo, healthLargoReloj, corteDispositivo, isoHoyConclusiones],
   );
-  const rejillaAnual = useMemo(() => rejillaCalendario({ hoy: isoHoyConclusiones }), [isoHoyConclusiones]);
   const pasosAnuales = useMemo(() => (healthLargo ? findMetric(healthLargo, "step_count", "steps") : []), [healthLargo]);
   const rachasAnuales = useMemo(
     () => (historicoAnual ? {
@@ -9551,7 +9059,7 @@ export default function Dashboard() {
         </div>
 
         {/* CONTENIDO: skeleton mientras carga · modo simplificado · grid completo */}
-        {loading ? renderBootSkeleton() : simpleMode ? renderSimple() : (() => {
+        {arrancando ? renderBootSkeleton() : simpleMode ? renderSimple() : (() => {
           const activeCols = ACTIVE_COLUMNS[numColumns];
           const colWidgetMap = {};
           for (const col of activeCols) {
@@ -9709,392 +9217,35 @@ export default function Dashboard() {
 
       {/* ── MODAL WAKE ON LAN ── */}
       {wolModal && (
-        <>
-          <div onClick={() => { setWolModal(null); setWolStatus(null); }} style={{
-            position: "fixed", inset: 0,
-            background: "rgba(0,0,0,0.6)", backdropFilter: "blur(6px)",
-            zIndex: 200, animation: "fadeInOverlay 0.2s ease",
-          }} />
-          <div style={{
-            position: "fixed", top: "50%", left: "50%",
-            transform: "translate(-50%, -50%)",
-            background: "#161719", border: "0.5px solid rgba(255,255,255,0.1)",
-            borderRadius: 16, padding: "32px 36px", zIndex: 201,
-            width: "min(400px, 90vw)", boxShadow: "0 24px 80px rgba(0,0,0,0.6)",
-            animation: "fadeInOverlay 0.2s ease",
-          }}>
-
-            {wolStatus === null && (
-              <>
-                <div style={{ fontSize: 32, marginBottom: 16, textAlign: "center" }}>💻</div>
-                <div style={{ fontFamily: "'DM Mono', monospace", fontSize: 15, color: "var(--text)", marginBottom: 6, textAlign: "center" }}>
-                  ¿Encender PC?
-                </div>
-                <div style={{ fontSize: 12, color: "var(--muted)", textAlign: "center", marginBottom: 24, lineHeight: 1.6 }}>
-                  {wolModal.title}
-                  <br />
-                  <span style={{ color: urgencyColor(wolModal.days) }}>{wolModal.days} días restantes</span>
-                  <br />
-                  <span style={{ color: isAgentOnline ? "var(--green)" : "#d4645a" }}>
-                    Agente: {isAgentOnline ? "online" : "offline / no listo"}
-                  </span>
-                  {!wolModal.alud_url && (
-                    <>
-                      <br />
-                      <span style={{ color: "#d4645a" }}>
-                        Sin alud_url en el evento — no hay entrega que abrir
-                      </span>
-                    </>
-                  )}
-                </div>
-                <div style={{ display: "flex", gap: 10 }}>
-                  <button onClick={() => { setWolModal(null); setWolStatus(null); }} style={{
-                    flex: 1, padding: "10px 0", background: "transparent",
-                    border: "0.5px solid rgba(255,255,255,0.12)", borderRadius: 8,
-                    color: "var(--muted)", fontSize: 13, cursor: "pointer",
-                    fontFamily: "'DM Sans', sans-serif",
-                  }}>Cancelar</button>
-                  <button
-                    onClick={wolModal.alud_url ? wakePC : undefined}
-                    disabled={!wolModal.alud_url}
-                    title={!wolModal.alud_url
-                      ? "El evento no tiene 'alud_url: https://...' en su descripción"
-                      : isAgentOnline
-                        ? "Encolar la entrega — el agente está online y la cogerá"
-                        : "Encender el PC y encolar la entrega"}
-                    style={{
-                      flex: 1, padding: "10px 0",
-                      background: wolModal.alud_url ? "var(--accent)" : "rgba(255,255,255,0.08)",
-                      border: "none", borderRadius: 8,
-                      color: wolModal.alud_url ? "#0e0f11" : "var(--muted)",
-                      fontSize: 13, fontWeight: 600,
-                      cursor: wolModal.alud_url ? "pointer" : "not-allowed",
-                      fontFamily: "'DM Sans', sans-serif",
-                      opacity: wolModal.alud_url ? 1 : 0.5,
-                      transition: "all 0.2s",
-                    }}
-                  >{isAgentOnline ? "Resolver" : "Encender"}</button>
-                </div>
-                {!wolModal.alud_url && (
-                  <div style={{ fontSize: 11, color: "var(--muted)", textAlign: "center", marginTop: 8, lineHeight: 1.5 }}>
-                    Añade <code>alud_url: https://...</code> a la descripción del evento
-                    en Outlook (o edítalo desde aquí) y vuelve a intentarlo.
-                  </div>
-                )}
-              </>
-            )}
-
-            {wolStatus === "loading" && (
-              <div style={{ textAlign: "center", padding: "16px 0" }}>
-                <div style={{ fontSize: 32, marginBottom: 12, animation: "pulse 1s infinite" }}>⚡</div>
-                <div style={{ fontSize: 13, color: "var(--muted)" }}>Enviando señal WOL...</div>
-              </div>
-            )}
-
-            {wolStatus === "sin_url" && (
-              <div style={{ textAlign: "center", padding: "16px 0" }}>
-                <div style={{ fontSize: 32, marginBottom: 12 }}>🔗</div>
-                <div style={{ fontSize: 13, color: "#d4645a", lineHeight: 1.6 }}>
-                  Esta entrega no tiene <code>alud_url</code> en la descripción del
-                  evento, así que el agente no sabría qué abrir.
-                </div>
-              </div>
-            )}
-
-            {wolStatus === "ok" && (
-              <div style={{ textAlign: "center", padding: "16px 0" }}>
-                <div style={{ fontSize: 32, marginBottom: 12 }}>
-                  {jobTerminal?.status === "done" ? "✅" : jobTerminal?.status === "failed" ? "❌" : "⚡"}
-                </div>
-                <div style={{ fontSize: 14, color: "var(--green)", fontWeight: 500, marginBottom: 4 }}>
-                  {jobTerminal?.status === "done" ? "¡Entrega completada!" : jobTerminal?.status === "failed" ? "El agente ha fallado" : "Job enviado"}
-                </div>
-                <div style={{
-                  display: "inline-block", fontSize: 10, padding: "2px 10px", borderRadius: 99,
-                  background: jobStatus === "running" ? "rgba(106,170,130,0.15)" : "rgba(255,255,255,0.06)",
-                  color: jobStatus === "running" ? "var(--green)" : "var(--muted)",
-                  border: `0.5px solid ${jobStatus === "running" ? "rgba(106,170,130,0.4)" : "rgba(255,255,255,0.1)"}`,
-                  marginBottom: 12, letterSpacing: "0.05em",
-                }}>
-                  {JOB_STATUS_LABEL[jobStatus] || jobStatus || "—"}
-                </div>
-                <div style={{ width: "100%", height: 6, background: "rgba(255,255,255,0.08)", borderRadius: 999, overflow: "hidden", marginBottom: 10 }}>
-                  <div style={{ width: `${progressPct}%`, height: "100%", background: "var(--accent)", transition: "width 0.5s" }} />
-                </div>
-                <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 10 }}>
-                  {progressPct}%
-                </div>
-                <div style={{ textAlign: "left", fontSize: 11, color: "var(--muted)", maxHeight: 140, overflowY: "auto" }}>
-                  {jobEvents.length === 0
-                    ? <span style={{ color: "var(--muted2)", animation: "pulse 1.5s infinite", display: "inline-block" }}>Esperando al agente...</span>
-                    : jobEvents.map((ev, i) => (
-                      <div key={i} style={{ marginBottom: 5, display: "flex", gap: 6, alignItems: "baseline" }}>
-                        <span style={{ color: "var(--accent)", flexShrink: 0 }}>·</span>
-                        <span style={{ color: i === jobEvents.length - 1 ? "var(--text)" : "var(--muted)" }}>
-                          {STAGE_LABELS[ev.stage] || ev.stage}
-                          {ev.message ? <span style={{ color: "var(--muted2)" }}> — {ev.message}</span> : null}
-                        </span>
-                      </div>
-                    ))
-                  }
-                </div>
-                {jobTerminal?.status === "failed" && (
-                  <div style={{ marginTop: 8, fontSize: 11, color: "#d4645a", textAlign: "left" }}>
-                    {jobTerminal.reason || "El agente no ha dicho por qué."}
-                  </div>
-                )}
-                {pcAvisos.map((aviso, i) => (
-                  <div key={i} style={{ marginTop: 8, fontSize: 11, color: "#d4645a", textAlign: "left" }}>{aviso}</div>
-                ))}
-              </div>
-            )}
-
-            {wolStatus === "error" && (
-              <div style={{ textAlign: "center", padding: "16px 0" }}>
-                <div style={{ fontSize: 32, marginBottom: 12 }}>❌</div>
-                <div style={{ fontSize: 14, color: "#d4645a", fontWeight: 500 }}>No se ha podido encolar la entrega</div>
-                <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 6, marginBottom: 16 }}>{wolError || "El backend no ha dicho por qué."}</div>
-                <button onClick={() => { setWolModal(null); setWolStatus(null); }} style={{
-                  padding: "8px 20px", background: "transparent",
-                  border: "0.5px solid rgba(255,255,255,0.12)", borderRadius: 8,
-                  color: "var(--muted)", fontSize: 12, cursor: "pointer",
-                  fontFamily: "'DM Sans', sans-serif",
-                }}>Cerrar</button>
-              </div>
-            )}
-          </div>
-        </>
+        <VentanaEntrega
+          onCerrar={() => { setWolModal(null); setWolStatus(null); }}
+          {...{
+            isAgentOnline, jobEvents, jobStatus, jobTerminal, pcAvisos, progressPct, setWolModal,
+            setWolStatus, wakePC, wolError, wolModal, wolStatus,
+          }}
+        />
       )}
 
       {/* ── STREAMING PC ── */}
       {pcModal && (
-        <>
-          <div onClick={() => { setPcModal(false); setPcStatus(null); }} style={{
-            position: "fixed", inset: 0,
-            background: "rgba(0,0,0,0.6)", backdropFilter: "blur(6px)",
-            zIndex: 200, animation: "fadeInOverlay 0.2s ease",
-          }} />
-          <div style={{
-            position: "fixed", top: "50%", left: "50%",
-            transform: "translate(-50%, -50%)",
-            background: "#161719", border: "0.5px solid rgba(255,255,255,0.1)",
-            borderRadius: 16, padding: "32px 36px", zIndex: 201,
-            width: "min(400px, 90vw)", boxShadow: "0 24px 80px rgba(0,0,0,0.6)",
-            animation: "fadeInOverlay 0.2s ease",
-          }}>
-
-            {pcStatus === "loading" && (
-              <div style={{ textAlign: "center", padding: "16px 0" }}>
-                <div style={{ fontSize: 32, marginBottom: 12, animation: "pulse 1s infinite" }}>⚡</div>
-                <div style={{ fontSize: 13, color: "var(--muted)" }}>Encolando el streaming...</div>
-              </div>
-            )}
-
-            {pcStatus === "ok" && (
-              <div style={{ textAlign: "center", padding: "16px 0" }}>
-                <div style={{ fontSize: 32, marginBottom: 12 }}>
-                  {jobTerminal?.status === "done" ? "🎮" : jobTerminal?.status === "failed" || agenteNoArranca ? "❌" : "⚡"}
-                </div>
-                <div style={{
-                  fontSize: 14, fontWeight: 500, marginBottom: 12,
-                  color: jobTerminal?.status === "failed" || agenteNoArranca ? "#d4645a" : "var(--green)",
-                }}>
-                  {jobTerminal?.status === "done" ? "Apollo listo — abre Artemis"
-                    : jobTerminal?.status === "failed" ? "No se ha podido abrir el streaming"
-                    : agenteNoArranca ? "El agente no ha arrancado"
-                    : "Abriendo streaming"}
-                </div>
-                <div style={{
-                  display: "inline-block", fontSize: 10, padding: "2px 10px", borderRadius: 99,
-                  background: jobStatus === "running" ? "rgba(106,170,130,0.15)" : "rgba(255,255,255,0.06)",
-                  color: jobStatus === "running" ? "var(--green)" : "var(--muted)",
-                  border: `0.5px solid ${jobStatus === "running" ? "rgba(106,170,130,0.4)" : "rgba(255,255,255,0.1)"}`,
-                  marginBottom: 12, letterSpacing: "0.05em",
-                }}>
-                  {JOB_STATUS_LABEL[jobStatus] || jobStatus || "—"}
-                </div>
-                {ipArtemis && (
-                  <div style={{
-                    marginBottom: 12, padding: "8px 10px", borderRadius: 8,
-                    background: "rgba(106,170,130,0.1)", border: "0.5px solid rgba(106,170,130,0.3)",
-                  }}>
-                    <div style={{ fontSize: 10, color: "var(--muted2)", letterSpacing: "0.08em", textTransform: "uppercase" }}>Host para Artemis</div>
-                    <div style={{ fontSize: 15, fontFamily: "monospace", color: "var(--green)", marginTop: 2 }}>{ipArtemis}</div>
-                  </div>
-                )}
-                <div style={{ textAlign: "left", fontSize: 11, color: "var(--muted)", maxHeight: 140, overflowY: "auto" }}>
-                  {jobEvents.length === 0
-                    ? (agenteNoArranca
-                      ? <span style={{ color: "#d4645a" }}>
-                          En {Math.round(AGENTE_ARRANQUE_MAX_MS / 60_000)} minutos nadie ha recogido el
-                          job: o el PC no ha llegado a encenderse, o no se ha podido lanzar el agente.
-                          El job sigue en cola y se hará en cuanto el agente arranque.
-                        </span>
-                      : <span style={{ color: "var(--muted2)", animation: "pulse 1.5s infinite", display: "inline-block" }}>Esperando a que el agente arranque en el PC...</span>)
-                    : jobEvents.map((ev, i) => (
-                      <div key={i} style={{ marginBottom: 5, display: "flex", gap: 6, alignItems: "baseline" }}>
-                        <span style={{ color: "var(--accent)", flexShrink: 0 }}>·</span>
-                        <span style={{ color: i === jobEvents.length - 1 ? "var(--text)" : "var(--muted)" }}>
-                          {STAGE_LABELS[ev.stage] || ev.stage}
-                          {ev.message ? <span style={{ color: "var(--muted2)" }}> — {ev.message}</span> : null}
-                        </span>
-                      </div>
-                    ))
-                  }
-                </div>
-                {lineaCaja && (
-                  <div style={{ marginTop: 8, fontSize: 11, textAlign: "left", color: lineaCaja.ok ? "var(--muted)" : "#d4645a" }}>
-                    {lineaCaja.texto}
-                  </div>
-                )}
-                {jobTerminal?.status === "failed" && (
-                  <div style={{ marginTop: 8, fontSize: 11, color: "#d4645a", textAlign: "left" }}>
-                    {jobTerminal.reason || "El agente no ha dicho por qué."}
-                  </div>
-                )}
-                {pcAvisos.map((aviso, i) => (
-                  <div key={i} style={{ marginTop: 8, fontSize: 11, color: "#d4645a", textAlign: "left" }}>{aviso}</div>
-                ))}
-
-                <button onClick={() => { setPcModal(false); setPcStatus(null); }} style={{
-                  width: "100%", marginTop: 12, padding: "10px 0", background: "transparent",
-                  border: "0.5px solid rgba(255,255,255,0.12)", borderRadius: 8,
-                  color: "var(--muted)", fontSize: 13, cursor: "pointer",
-                  fontFamily: "'DM Sans', sans-serif",
-                }}>Cerrar</button>
-              </div>
-            )}
-
-            {pcStatus === "error" && (
-              <div style={{ textAlign: "center", padding: "16px 0" }}>
-                <div style={{ fontSize: 32, marginBottom: 12 }}>❌</div>
-                <div style={{ fontSize: 14, color: "#d4645a", fontWeight: 500 }}>No se ha podido encolar el streaming</div>
-                <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 6, marginBottom: 16 }}>{pcError || "El backend no ha dicho por qué."}</div>
-                <button onClick={() => { setPcModal(false); setPcStatus(null); }} style={{
-                  padding: "8px 20px", background: "transparent",
-                  border: "0.5px solid rgba(255,255,255,0.12)", borderRadius: 8,
-                  color: "var(--muted)", fontSize: 12, cursor: "pointer",
-                  fontFamily: "'DM Sans', sans-serif",
-                }}>Cerrar</button>
-              </div>
-            )}
-          </div>
-        </>
+        <VentanaStreaming
+          onCerrar={() => { setPcModal(false); setPcStatus(null); }}
+          {...{
+            agenteNoArranca, ipArtemis, jobEvents, jobStatus, jobTerminal, lineaCaja, pcAvisos,
+            pcError, pcStatus, setPcModal, setPcStatus,
+          }}
+        />
       )}
 
       {/* ── CREAR EVENTO ── */}
       {showCreateEvent && (
-        <>
-          <div onClick={closeEventModal} style={{
-            position: "fixed", inset: 0,
-            background: "rgba(0,0,0,0.6)", backdropFilter: "blur(6px)",
-            zIndex: 200, animation: "fadeInOverlay 0.2s ease",
-          }} />
-          <div style={{
-            position: "fixed", top: "50%", left: "50%",
-            transform: "translate(-50%, -50%)",
-            background: "#161719", border: "0.5px solid rgba(255,255,255,0.1)",
-            borderRadius: 16, padding: "28px 32px", zIndex: 201,
-            width: "min(420px, 90vw)", boxShadow: "0 24px 80px rgba(0,0,0,0.6)",
-            animation: "fadeInOverlay 0.2s ease",
-          }}>
-            <div style={{ fontFamily: "'DM Mono', monospace", fontSize: 15, color: "var(--text)", marginBottom: 18, textAlign: "center" }}>
-              {editingEventId ? "Editar evento de Outlook" : "Nuevo evento en Outlook"}
-            </div>
-            <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-              <input type="text" placeholder="Título" value={eventForm.subject}
-                onChange={e => setEventForm(f => ({ ...f, subject: e.target.value }))}
-                style={{ ...INPUT_STYLE, fontSize: 15, padding: "11px 12px" }} />
-
-              <div>
-                <div style={FIELD_LABEL_STYLE}>Fecha</div>
-                <DateInput value={eventForm.date} onChange={v => setEventForm(f => ({ ...f, date: v }))} />
-                <div style={{ fontSize: 11, color: "var(--muted2)", marginTop: 5 }}>
-                  {eventForm.date ? formatShortDate(eventForm.date) : ""}
-                </div>
-              </div>
-
-              <div>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                  <div style={FIELD_LABEL_STYLE}>Hora</div>
-                  {/* Casilla propia y no un <input type="checkbox">: el reset global
-                      (`-webkit-appearance: none`) la deja invisible en Safari. */}
-                  <button type="button" role="checkbox" aria-checked={!!eventForm.allDay}
-                    onClick={() => setEventForm(f => ({ ...f, allDay: !f.allDay }))}
-                    style={{ display: "flex", alignItems: "center", gap: 6, padding: 0, marginBottom: 6,
-                      background: "transparent", border: "none", cursor: "pointer",
-                      color: eventForm.allDay ? "var(--text)" : "var(--muted)", fontSize: 12,
-                      fontFamily: "'DM Sans', sans-serif" }}>
-                    <span style={{ width: 14, height: 14, lineHeight: "14px", borderRadius: 4,
-                      textAlign: "center", fontSize: 10, color: "#0e0f11",
-                      background: eventForm.allDay ? "var(--accent)" : "transparent",
-                      border: `0.5px solid ${eventForm.allDay ? "var(--accent)" : "var(--border2)"}` }}>
-                      {eventForm.allDay ? "✓" : ""}
-                    </span>
-                    Todo el día
-                  </button>
-                </div>
-                {!eventForm.allDay && (
-                <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                  <TimeInput value={eventForm.startTime} onChange={v => setEventForm(f => {
-                    const [hh, mm] = v.split(":").map(Number);
-                    const total = (hh * 60 + mm + 30) % (24 * 60);
-                    const endTime = `${String(Math.floor(total / 60)).padStart(2, "0")}:${String(total % 60).padStart(2, "0")}`;
-                    return { ...f, startTime: v, endTime };
-                  })} />
-                  <span style={{ color: "var(--muted2)", fontSize: 13 }}>→</span>
-                  <TimeInput value={eventForm.endTime} onChange={v => setEventForm(f => ({ ...f, endTime: v }))} />
-                </div>
-                )}
-              </div>
-
-              <div>
-                <div style={FIELD_LABEL_STYLE}>Ubicación</div>
-                <input type="text" placeholder="Opcional" value={eventForm.location}
-                  onChange={e => setEventForm(f => ({ ...f, location: e.target.value }))}
-                  style={INPUT_STYLE} />
-              </div>
-
-              {!editingEventId && (
-                <div>
-                  <div style={FIELD_LABEL_STYLE}>Calendario</div>
-                  <select value={eventForm.calendarId}
-                    onChange={e => setEventForm(f => ({ ...f, calendarId: e.target.value }))}
-                    style={INPUT_STYLE}>
-                    <option value="">Por defecto</option>
-                    {calendarsList.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
-                  </select>
-                </div>
-              )}
-
-              <div>
-                <div style={FIELD_LABEL_STYLE}>URL de Alud (opcional)</div>
-                <input type="url" placeholder="https://alud.deusto.es/mod/assign/view.php?id=XXXXX" value={eventForm.alud_url}
-                  onChange={e => setEventForm(f => ({ ...f, alud_url: e.target.value }))}
-                  style={INPUT_STYLE} />
-              </div>
-            </div>
-            {eventCreateError && (
-              <div style={{ fontSize: 12, color: "#d4645a", marginTop: 10, textAlign: "center" }}>{eventCreateError}</div>
-            )}
-            <div style={{ display: "flex", gap: 10, marginTop: 20 }}>
-              <button onClick={closeEventModal} disabled={eventCreating} style={{
-                flex: 1, padding: "10px 0", background: "transparent",
-                border: "0.5px solid rgba(255,255,255,0.12)", borderRadius: 8,
-                color: "var(--muted)", fontSize: 13, cursor: "pointer",
-                fontFamily: "'DM Sans', sans-serif",
-              }}>Cancelar</button>
-              <button onClick={submitCreateEvent} disabled={eventCreating} style={{
-                flex: 1, padding: "10px 0",
-                background: "var(--accent)", border: "none", borderRadius: 8,
-                color: "#0e0f11", fontSize: 13, fontWeight: 600,
-                cursor: eventCreating ? "not-allowed" : "pointer",
-                fontFamily: "'DM Sans', sans-serif", opacity: eventCreating ? 0.6 : 1,
-                transition: "all 0.2s",
-              }}>{eventCreating ? (editingEventId ? "Guardando..." : "Creando...") : (editingEventId ? "Guardar" : "Crear")}</button>
-            </div>
-          </div>
-        </>
+        <VentanaEvento
+          onCerrar={closeEventModal}
+          {...{
+            calendarsList, closeEventModal, editingEventId, eventCreateError, eventCreating,
+            eventForm, setEventForm, submitCreateEvent,
+          }}
+        />
       )}
 
       {/* ── ESCRIBIR IDEA ── */}
@@ -10148,552 +9299,34 @@ export default function Dashboard() {
       )}
 
       {/* ── AJUSTES ── */}
-      {healthModalOpen && (() => {
-        const conclusions = conclusionesSalud;
-        const overall     = veredictoSalud;
-        const dot = { good: "var(--green)", warn: "var(--accent)", bad: "#d4645a", info: "var(--muted)" };
-        // Agrupar las conclusiones por dominio para leerlas por bloques.
-        const byDomain = {};
-        for (const c of conclusions) (byDomain[c.domain] ||= []).push(c);
-        return (
-          <>
-            <div onClick={() => setHealthModalOpen(false)} style={{
-              position: "fixed", inset: 0, background: "rgba(0,0,0,0.6)", backdropFilter: "blur(6px)", zIndex: 200,
-            }} />
-            <div style={{
-              position: "fixed", top: "50%", left: "50%", transform: "translate(-50%, -50%)",
-              background: "#161719", border: "0.5px solid rgba(255,255,255,0.1)",
-              borderRadius: 16, padding: "24px 26px", zIndex: 201,
-              width: "min(560px, 94vw)", boxShadow: "0 24px 80px rgba(0,0,0,0.6)",
-              maxHeight: "90vh", overflowY: "auto",
-            }}>
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 18 }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                  <span style={{ width: 10, height: 10, borderRadius: "50%", background: dot[overall.tone] }} />
-                  <div>
-                    <div style={{ fontFamily: "'DM Mono', monospace", fontSize: 15, color: "var(--text)", letterSpacing: "0.04em" }}>Análisis de salud</div>
-                    <div style={{ fontSize: 12, color: dot[overall.tone] }}>{overall.label}</div>
-                  </div>
-                </div>
-                <button onClick={() => setHealthModalOpen(false)} aria-label="Cerrar" style={{
-                  background: "transparent", border: "0.5px solid var(--border2)", borderRadius: 8,
-                  color: "var(--muted)", fontSize: 18, lineHeight: 1, cursor: "pointer", padding: "4px 10px",
-                }}>×</button>
-              </div>
-
-              {conclusions.length === 0 ? (
-                <div style={{ color: "var(--muted)", fontSize: 13, padding: "20px 0" }}>
-                  Aún no hay datos de salud suficientes para sacar conclusiones. En cuanto el Apple Watch sincronice unos días, esto se irá llenando.
-                </div>
-              ) : (
-                <>
-                  {/* ── Conclusiones por dominio ── */}
-                  <div style={{ display: "flex", flexDirection: "column", gap: 16, marginBottom: 22 }}>
-                    {Object.entries(byDomain).map(([domain, items]) => (
-                      <div key={domain}>
-                        <div style={{ fontFamily: "'DM Mono', monospace", fontSize: 11, color: "var(--muted2)", letterSpacing: "0.1em", textTransform: "uppercase", marginBottom: 8 }}>{domain}</div>
-                        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                          {items.map((c, i) => (
-                            <div key={i} style={{ display: "flex", gap: 10, alignItems: "flex-start" }}>
-                              <span style={{ width: 7, height: 7, borderRadius: "50%", background: dot[c.tone], marginTop: 6, flexShrink: 0 }} />
-                              <span style={{ fontSize: 13.5, color: "var(--text)", lineHeight: 1.5 }}>{c.text}</span>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-
-                  {/* ── Patrones sobre el histórico largo ── */}
-                  {/* Se separan de las conclusiones de arriba a propósito: aquellas
-                      miran los últimos 30 días, estas hasta un año. Al llevar la
-                      ventana y la muestra escritas, se ve de un vistazo cuánto
-                      respaldo tiene cada patrón. */}
-                  <div style={{ borderTop: "0.5px solid var(--border)", paddingTop: 18, marginBottom: 22 }}>
-                    <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", marginBottom: 12, gap: 10 }}>
-                      <div style={{ fontFamily: "'DM Mono', monospace", fontSize: 11, color: "var(--muted2)", letterSpacing: "0.1em", textTransform: "uppercase" }}>Patrones a largo plazo</div>
-                      {diasPatrones > 0 && (
-                        <div style={{ fontFamily: "'DM Mono', monospace", fontSize: 10.5, color: "var(--muted2)" }}>
-                          {diasPatrones} días de datos
-                        </div>
-                      )}
-                    </div>
-                    {!healthLargo && !healthLargoFallo ? (
-                      <div style={{ color: "var(--muted)", fontSize: 13 }}>Analizando el histórico…</div>
-                    ) : healthLargoFallo ? (
-                      <div style={{ color: "var(--muted)", fontSize: 13 }}>No se pudo cargar el histórico largo.</div>
-                    ) : patronesLargos.length === 0 ? (
-                      <div style={{ color: "var(--muted)", fontSize: 13, lineHeight: 1.5 }}>
-                        Todavía no hay un patrón que aguante con el histórico entero. Hacen falta
-                        al menos {HEALTH_MIN_MUESTRA_PATRONES} días en cada lado de la comparación
-                        para que no sea casualidad.
-                      </div>
-                    ) : (
-                      <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                        {patronesLargos.map(p => (
-                          <div key={p.id} style={{ display: "flex", gap: 10, alignItems: "flex-start" }}>
-                            <span style={{ width: 7, height: 7, borderRadius: "50%", background: dot[p.tone], marginTop: 6, flexShrink: 0 }} />
-                            <span style={{ fontSize: 13.5, color: "var(--text)", lineHeight: 1.5 }}>
-                              {p.text}{" "}
-                              <span style={{ fontFamily: "'DM Mono', monospace", fontSize: 11, color: "var(--muted2)", whiteSpace: "nowrap" }}>
-                                n={p.n}
-                              </span>
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-
-                  {/* ── Tu año: mapa de calor y rachas sobre el mismo histórico largo ── */}
-                  {/* Sin petición propia: usa la de "Patrones a largo plazo", así que
-                      comparte sus estados de carga y de fallo. */}
-                  <div style={{ borderTop: "0.5px solid var(--border)", paddingTop: 18, marginBottom: 22 }}>
-                    <div style={{ fontFamily: "'DM Mono', monospace", fontSize: 11, color: "var(--muted2)", letterSpacing: "0.1em", textTransform: "uppercase", marginBottom: 12 }}>Tu año</div>
-                    {!healthLargo && !healthLargoFallo ? (
-                      <div style={{ color: "var(--muted)", fontSize: 13 }}>Cargando el año…</div>
-                    ) : healthLargoFallo ? (
-                      <div style={{ color: "var(--muted)", fontSize: 13 }}>No se pudo cargar el histórico largo.</div>
-                    ) : (
-                      <AnioEnCuadritos rejilla={rejillaAnual} historico={historicoAnual} pasos={pasosAnuales}
-                        reloj={healthLargoReloj} corte={corteDispositivo} rachas={rachasAnuales} />
-                    )}
-                  </div>
-
-                  {/* ── Detalle: reutiliza los widgets de salud existentes ── */}
-                  <div style={{ borderTop: "0.5px solid var(--border)", paddingTop: 18 }}>
-                    <div style={{ fontFamily: "'DM Mono', monospace", fontSize: 11, color: "var(--muted2)", letterSpacing: "0.1em", textTransform: "uppercase", marginBottom: 14 }}>Detalle</div>
-                    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-                      {["health_wellness", "health_sleep", "health_hrv", "health_heart", "health_activity", "health_workouts"].map(wid => (
-                        <div key={wid}>{renderWidget(wid)}</div>
-                      ))}
-                    </div>
-                  </div>
-                </>
-              )}
-            </div>
-          </>
-        );
-      })()}
+      {healthModalOpen && (
+        <AnalisisSalud
+          onCerrar={() => setHealthModalOpen(false)}
+          {...{
+            conclusionesSalud, corteDispositivo, diasPatrones, healthLargo, healthLargoFallo,
+            healthLargoReloj, historicoAnual, hoy: isoHoyConclusiones, pasosAnuales, patronesLargos, rachasAnuales,
+            renderWidget, setHealthModalOpen, veredictoSalud,
+          }}
+        />
+      )}
 
       {showSettings && (
-        <>
-          <div onClick={() => setShowSettings(false)} style={{
-            position: "fixed", inset: 0, background: "rgba(0,0,0,0.6)", backdropFilter: "blur(6px)", zIndex: 200,
-          }} />
-          <div style={{
-            position: "fixed", top: "50%", left: "50%", transform: "translate(-50%, -50%)",
-            background: "#161719", border: "0.5px solid rgba(255,255,255,0.1)",
-            borderRadius: 16, padding: "28px 32px", zIndex: 201,
-            width: "min(340px, 90vw)", boxShadow: "0 24px 80px rgba(0,0,0,0.6)",
-            maxHeight: "90vh", overflowY: "auto",
-          }}>
-            <div style={{ marginBottom: 18, paddingBottom: 16, borderBottom: "0.5px solid var(--border)" }}>
-              <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 6 }}>Modo de vista</div>
-              <div style={{ display: "flex", gap: 6 }}>
-                {[["full", "Completo"], ["simple", "Simple"]].map(([mode, label]) => {
-                  const active = mode === "simple" ? simpleMode : !simpleMode;
-                  return (
-                    <button key={mode} onClick={() => { if (active) return; toggleSimpleMode(); }} aria-pressed={active} style={{
-                      flex: 1, padding: "6px 0",
-                      background: active ? "rgba(200,169,110,0.15)" : "var(--surface2)",
-                      border: `0.5px solid ${active ? "var(--accent)" : "var(--border2)"}`,
-                      borderRadius: 6, color: active ? "var(--accent)" : "var(--muted)",
-                      fontSize: 12, fontWeight: active ? 600 : 400,
-                      cursor: "pointer", fontFamily: "'DM Sans', sans-serif",
-                    }}>{label}</button>
-                  );
-                })}
-              </div>
-              <div style={{ fontSize: 10, color: "var(--muted2)", marginTop: 6, lineHeight: 1.4 }}>
-                Cada modo recuerda sus propios widgets. {simpleMode
-                  ? "El modo simple se adapta a la orientación del móvil (vertical / horizontal)."
-                  : "Estás editando los del modo completo."}
-              </div>
-            </div>
-            <div style={{ fontFamily: "'DM Mono', monospace", fontSize: 13, color: "var(--text)", marginBottom: 14, letterSpacing: "0.04em" }}>
-              Widgets · {simpleMode ? "modo simple" : "modo completo"}
-            </div>
-            {/* Columnas y distribución solo aplican al grid del modo completo. */}
-            {!simpleMode && (
-              <div style={{ marginBottom: 14 }}>
-                <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 6 }}>Columnas</div>
-                <div style={{ display: "flex", gap: 6 }}>
-                  {[2, 3].map(n => (
-                    <button key={n} onClick={() => changeNumColumns(n)} aria-label={`${n} columnas`} aria-pressed={numColumns === n} style={{
-                      flex: 1, padding: "6px 0",
-                      background: numColumns === n ? "rgba(200,169,110,0.15)" : "var(--surface2)",
-                      border: `0.5px solid ${numColumns === n ? "var(--accent)" : "var(--border2)"}`,
-                      borderRadius: 6, color: numColumns === n ? "var(--accent)" : "var(--muted)",
-                      fontSize: 12, fontWeight: numColumns === n ? 600 : 400,
-                      cursor: "pointer", fontFamily: "'DM Sans', sans-serif",
-                    }}>{n}</button>
-                  ))}
-                </div>
-              </div>
-            )}
-            {!simpleMode && (
-              <button onClick={() => { setShowSettings(false); setIsEditMode(true); }} style={{
-                width: "100%", marginBottom: 14, padding: "9px 0",
-                background: "rgba(200,169,110,0.1)", border: "0.5px solid rgba(200,169,110,0.35)",
-                borderRadius: 8, color: "var(--accent)", fontSize: 12, cursor: "pointer",
-                fontFamily: "'DM Sans', sans-serif", letterSpacing: "0.03em",
-              }}>Editar distribución →</button>
-            )}
-            <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
-              {(simpleMode ? simpleWidgetConfig : widgetConfig).map((w, i, arr) => (
-                <div key={w.id} style={{
-                  display: "flex", alignItems: "center", gap: 10,
-                  padding: "8px 10px", borderRadius: 8,
-                  background: "rgba(255,255,255,0.03)", border: "0.5px solid rgba(255,255,255,0.06)",
-                }}>
-                  {/* Pinta una casilla, así que se anuncia como tal: sin esto era un botón
-                      sin nombre ni estado, imposible de distinguir de los otros veinte. */}
-                  <button onClick={() => toggleWidget(w.id)} role="checkbox" aria-checked={w.visible}
-                    aria-label={`Mostrar ${w.label}`} style={{
-                    width: 16, height: 16, borderRadius: 4,
-                    border: `0.5px solid ${w.visible ? "var(--accent)" : "rgba(255,255,255,0.2)"}`,
-                    background: w.visible ? "var(--accent)" : "transparent",
-                    cursor: "pointer", flexShrink: 0, padding: 0,
-                  }} />
-                  <span style={{ flex: 1, fontSize: 13, color: w.visible ? "var(--text)" : "var(--muted)", fontFamily: "'DM Sans', sans-serif" }}>{w.label}</span>
-                  <div style={{ display: "flex", gap: 0 }}>
-                    <button onClick={() => moveWidget(w.id, -1)} disabled={i === 0} aria-label={`Subir ${w.label}`} style={{
-                      background: "transparent", border: "none",
-                      color: i === 0 ? "rgba(255,255,255,0.15)" : "var(--muted)",
-                      cursor: i === 0 ? "default" : "pointer", fontSize: 13, padding: "2px 6px",
-                    }}>↑</button>
-                    <button onClick={() => moveWidget(w.id, 1)} disabled={i === arr.length - 1} aria-label={`Bajar ${w.label}`} style={{
-                      background: "transparent", border: "none",
-                      color: i === arr.length - 1 ? "rgba(255,255,255,0.15)" : "var(--muted)",
-                      cursor: i === arr.length - 1 ? "default" : "pointer", fontSize: 13, padding: "2px 6px",
-                    }}>↓</button>
-                  </div>
-                </div>
-              ))}
-            </div>
-            {/* ── Sección entrenamiento ── */}
-            <div style={{ borderTop: "0.5px solid var(--border)", marginTop: 16, paddingTop: 16 }}>
-              <div style={{ fontFamily: "'DM Mono', monospace", fontSize: 11, color: "var(--muted2)", letterSpacing: "0.1em", textTransform: "uppercase", marginBottom: 12 }}>Entrenamiento</div>
-
-              <div style={{ marginBottom: 12 }}>
-                <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 6 }}>Días de entrenamiento</div>
-                <div style={{ display: "flex", gap: 4 }}>
-                  {[["L",1],["M",2],["X",3],["J",4],["V",5],["S",6],["D",0]].map(([label, d]) => {
-                    const active = trainingDays.includes(d);
-                    return (
-                      <button key={d} aria-label={DAYS_ES[d]} aria-pressed={active} onClick={() => {
-                        const next = active ? trainingDays.filter(x => x !== d) : [...trainingDays, d];
-                        setTrainingDays(next);
-                        localStorage.setItem("la_training_days", JSON.stringify(next));
-                      }} style={{
-                        width: 30, height: 30, borderRadius: 6, border: "0.5px solid",
-                        borderColor: active ? "var(--accent)" : "var(--border2)",
-                        background: active ? "rgba(200,169,110,0.15)" : "var(--surface2)",
-                        color: active ? "var(--accent)" : "var(--muted)",
-                        fontSize: 11, fontWeight: active ? 600 : 400,
-                        cursor: "pointer", fontFamily: "'DM Sans', sans-serif",
-                      }}>{label}</button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div style={{ display: "flex", gap: 8, marginBottom: 10 }}>
-                <div style={{ flex: 1 }}>
-                  <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 4 }}>€ / hora</div>
-                  <input type="number" min="0" step="0.5" value={trainingSettingsPrice}
-                    onChange={e => setTrainingSettingsPrice(e.target.value)}
-                    style={{ width: "100%", padding: "6px 8px", background: "var(--surface2)", border: "0.5px solid var(--border2)", borderRadius: 6, color: "var(--text)", fontSize: 12, fontFamily: "'DM Sans', sans-serif" }} />
-                </div>
-                <div style={{ flex: 1 }}>
-                  <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 4 }}>Sesiones / cobro</div>
-                  <input type="number" min="1" step="1" value={trainingSettingsSpp}
-                    onChange={e => setTrainingSettingsSpp(e.target.value)}
-                    style={{ width: "100%", padding: "6px 8px", background: "var(--surface2)", border: "0.5px solid var(--border2)", borderRadius: 6, color: "var(--text)", fontSize: 12, fontFamily: "'DM Sans', sans-serif" }} />
-                </div>
-                <div style={{ display: "flex", alignItems: "flex-end" }}>
-                  <button disabled={trainingSettingsSaving} onClick={() => updateTrainingClient({
-                    price_per_hour: parseFloat(trainingSettingsPrice),
-                    sessions_per_payment: parseInt(trainingSettingsSpp),
-                  })} style={{ padding: "6px 12px", background: "var(--accent)", border: "none", borderRadius: 6, color: "#0e0f11", fontSize: 12, fontWeight: 600, cursor: "pointer", fontFamily: "'DM Sans', sans-serif" }}>
-                    Guardar
-                  </button>
-                </div>
-              </div>
-              {trainingError && (
-                <div style={{ fontSize: 12, color: "#d4645a", marginBottom: 10 }}>{trainingError}</div>
-              )}
-
-              <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 6 }}>Sesiones recientes</div>
-              {(!training?.all_recent_sessions || training.all_recent_sessions.length === 0) ? (
-                <div style={{ fontSize: 12, color: "var(--muted2)" }}>Sin sesiones</div>
-              ) : training.all_recent_sessions.map((s, i, arr) => (
-                <div key={s.id} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "5px 0", borderBottom: i < arr.length - 1 ? "0.5px solid var(--border)" : "none" }}>
-                  <div>
-                    <span style={{ fontFamily: "'DM Mono', monospace", fontSize: 12, color: "var(--text)" }}>{formatShortDate(s.date)}</span>
-                    <span style={{ fontSize: 11, color: "var(--muted)", marginLeft: 8 }}>{s.duration_hours}h</span>
-                  </div>
-                  <button onClick={() => deleteTrainingSession(s.id)} aria-label={`Borrar la sesión del ${formatShortDate(s.date)}`} style={{
-                    background: "transparent", border: "none", color: "var(--muted2)", fontSize: 12,
-                    cursor: "pointer", padding: "2px 6px", lineHeight: 1,
-                  }}>✕</button>
-                </div>
-              ))}
-            </div>
-
-            {/* ── Sección composición corporal ── */}
-            <div style={{ borderTop: "0.5px solid var(--border)", marginTop: 16, paddingTop: 16 }}>
-              <div style={{ fontFamily: "'DM Mono', monospace", fontSize: 11, color: "var(--muted2)", letterSpacing: "0.1em", textTransform: "uppercase", marginBottom: 12 }}>Composición corporal</div>
-              <div style={{ display: "flex", gap: 8, marginBottom: 10 }}>
-                <div style={{ flex: 1 }}>
-                  <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 4 }}>Objetivo peso (kg)</div>
-                  <input type="number" min="40" max="150" step="0.1" value={bodyGoalWeight}
-                    onChange={e => setBodyGoalWeight(e.target.value)}
-                    style={{ width: "100%", padding: "6px 8px", background: "var(--surface2)", border: "0.5px solid var(--border2)", borderRadius: 6, color: "var(--text)", fontSize: 12, fontFamily: "'DM Sans', sans-serif" }} />
-                </div>
-                <div style={{ flex: 1 }}>
-                  <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 4 }}>Objetivo % grasa</div>
-                  <input type="number" min="3" max="40" step="0.1" value={bodyGoalFat} placeholder="—"
-                    onChange={e => setBodyGoalFat(e.target.value)}
-                    style={{ width: "100%", padding: "6px 8px", background: "var(--surface2)", border: "0.5px solid var(--border2)", borderRadius: 6, color: "var(--text)", fontSize: 12, fontFamily: "'DM Sans', sans-serif" }} />
-                </div>
-                <div style={{ display: "flex", alignItems: "flex-end" }}>
-                  <button onClick={() => {
-                    const goals = { targetWeight: parseFloat(bodyGoalWeight) || 67, targetBodyFat: bodyGoalFat !== "" ? parseFloat(bodyGoalFat) : null };
-                    setBodyGoals(goals);
-                    localStorage.setItem("la_body_goals", JSON.stringify(goals));
-                  }} style={{ padding: "6px 12px", background: "var(--accent)", border: "none", borderRadius: 6, color: "#0e0f11", fontSize: 12, fontWeight: 600, cursor: "pointer", fontFamily: "'DM Sans', sans-serif" }}>
-                    Guardar
-                  </button>
-                </div>
-              </div>
-              <div style={{ fontSize: 11, color: "var(--muted2)", lineHeight: 1.5 }}>Fase de definición: el dashboard prioriza bajar % grasa conservando masa magra.</div>
-            </div>
-
-            {/* ── Cambio de dispositivo de salud ── */}
-            <div style={{ borderTop: "0.5px solid var(--border)", marginTop: 16, paddingTop: 16 }}>
-              <div style={{ fontFamily: "'DM Mono', monospace", fontSize: 11, color: "var(--muted2)", letterSpacing: "0.1em", textTransform: "uppercase", marginBottom: 12 }}>Dispositivo de salud</div>
-              {corteDispositivo ? (
-                <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
-                  <div style={{ fontSize: 12, color: "var(--text)" }}>
-                    Datos del aparato actual desde <strong>{isoToDdMmYyyy(corteDispositivo)}</strong>
-                    {healthAjustes?.dispositivo ? ` · ${healthAjustes.dispositivo}` : ""}
-                  </div>
-                  <button onClick={() => guardarCambioDispositivo({ cambio_dispositivo: null, dispositivo: null })}
-                    disabled={dispositivoGuardando}
-                    style={{ marginLeft: "auto", padding: "4px 10px", background: "var(--surface2)", border: "0.5px solid var(--border2)", borderRadius: 6, color: "var(--muted)", fontSize: 11, cursor: "pointer", fontFamily: "'DM Sans', sans-serif" }}>
-                    Quitar
-                  </button>
-                </div>
-              ) : (
-                <>
-                {cambioSugerido && (
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8, padding: "8px 10px", background: "var(--surface2)", border: "0.5px solid var(--border2)", borderRadius: 6 }}>
-                    <div style={{ fontSize: 11, color: "var(--muted)", lineHeight: 1.5 }}>
-                      Parece que cambiaste de aparato el <strong style={{ color: "var(--text)" }}>{isoToDdMmYyyy(cambioSugerido.fecha)}</strong>:
-                      {" "}{cambioSugerido.etiquetas.join(", ")} dejaron de llegar a la vez y el resto sigue entrando.
-                    </div>
-                    <button onClick={() => setDispositivoFecha(cambioSugerido.fecha)}
-                      style={{ marginLeft: "auto", flexShrink: 0, padding: "4px 10px", background: "var(--surface)", border: "0.5px solid var(--border2)", borderRadius: 6, color: "var(--text)", fontSize: 11, cursor: "pointer", fontFamily: "'DM Sans', sans-serif" }}>
-                      Usar
-                    </button>
-                  </div>
-                )}
-                <div style={{ display: "flex", gap: 8, marginBottom: 8 }}>
-                  <div style={{ flex: 1 }}>
-                    <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 4 }}>Fecha del cambio</div>
-                    <input type="date" value={dispositivoFecha} max={isoHoy()}
-                      onChange={e => setDispositivoFecha(e.target.value)}
-                      style={{ width: "100%", padding: "6px 8px", background: "var(--surface2)", border: "0.5px solid var(--border2)", borderRadius: 6, color: "var(--text)", fontSize: 12, fontFamily: "'DM Sans', sans-serif" }} />
-                  </div>
-                  <div style={{ flex: 1 }}>
-                    <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 4 }}>Aparato</div>
-                    <input type="text" value={dispositivoNombre} maxLength={64} placeholder="Amazfit Helio Strap"
-                      onChange={e => setDispositivoNombre(e.target.value)}
-                      style={{ width: "100%", padding: "6px 8px", background: "var(--surface2)", border: "0.5px solid var(--border2)", borderRadius: 6, color: "var(--text)", fontSize: 12, fontFamily: "'DM Sans', sans-serif" }} />
-                  </div>
-                  <div style={{ display: "flex", alignItems: "flex-end" }}>
-                    <button onClick={() => guardarCambioDispositivo({ cambio_dispositivo: dispositivoFecha, dispositivo: dispositivoNombre })}
-                      disabled={dispositivoGuardando || !dispositivoFecha}
-                      style={{ padding: "6px 12px", background: dispositivoFecha ? "var(--accent)" : "var(--surface2)", border: "none", borderRadius: 6, color: dispositivoFecha ? "#0e0f11" : "var(--muted2)", fontSize: 12, fontWeight: 600, cursor: dispositivoFecha ? "pointer" : "default", fontFamily: "'DM Sans', sans-serif" }}>
-                      Guardar
-                    </button>
-                  </div>
-                </div>
-                </>
-              )}
-              <AvisoEscritura texto={dispositivoError} estilo={{ marginTop: 0, marginBottom: 8 }} />
-              <div style={{ fontSize: 11, color: "var(--muted2)", lineHeight: 1.5 }}>
-                Las puntuaciones comparan cada día contra tu propia historia (HRV, respiración, FC en reposo).
-                Marcar el cambio evita que la referencia se haga con datos del aparato anterior, que mide distinto.
-                El histórico no se borra: sigue en las gráficas, solo deja de servir de referencia.
-              </div>
-            </div>
-
-            {/* ── Notificaciones ── */}
-            <div style={{ borderTop: "0.5px solid var(--border)", marginTop: 16, paddingTop: 16 }}>
-              <div style={{ fontFamily: "'DM Mono', monospace", fontSize: 11, color: "var(--muted2)", letterSpacing: "0.1em", textTransform: "uppercase", marginBottom: 12 }}>Notificaciones</div>
-              <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
-                <button disabled={permisoNotificaciones() === "no_hay"} onClick={() => {
-                  const permiso = permisoNotificaciones();
-                  if (permiso === "default") {
-                    Notification.requestPermission().then(perm => {
-                      if (perm === "granted") {
-                        localStorage.setItem("la_notifications", "true");
-                        setNotificationsEnabled(true);
-                      } else {
-                        localStorage.setItem("la_notifications", "false");
-                        setNotificationsEnabled(false);
-                      }
-                    });
-                  } else if (permiso === "granted") {
-                    localStorage.setItem("la_notifications", "false");
-                    setNotificationsEnabled(false);
-                  }
-                }} style={{
-                  padding: "6px 12px",
-                  background: notificationsEnabled ? "rgba(200,169,110,0.15)" : "var(--surface2)",
-                  border: `0.5px solid ${notificationsEnabled ? "var(--accent)" : "var(--border2)"}`,
-                  borderRadius: 6,
-                  color: notificationsEnabled ? "var(--accent)" : "var(--muted)",
-                  fontSize: 12, cursor: "pointer", fontFamily: "'DM Sans', sans-serif",
-                }}>
-                  {notificationsEnabled ? "Activadas" : "Desactivadas"}
-                </button>
-                <span style={{ fontSize: 11, color: "var(--muted)" }}>
-                  {{
-                    granted: "Evento en 15 min, job completado",
-                    denied:  "Permisos denegados",
-                    default: "Pulsa para solicitar permiso",
-                    // Safari en el iPhone solo tiene notificaciones con la app instalada.
-                    no_hay:  "Este navegador no tiene notificaciones (en el iPhone, solo con la app en la pantalla de inicio)",
-                  }[permisoNotificaciones()]}
-                </span>
-              </div>
-            </div>
-
-            {/* ── Resumen diario ── */}
-            <div style={{ borderTop: "0.5px solid var(--border)", marginTop: 16, paddingTop: 16 }}>
-              <div style={{ fontFamily: "'DM Mono', monospace", fontSize: 11, color: "var(--muted2)", letterSpacing: "0.1em", textTransform: "uppercase", marginBottom: 12 }}>Resumen diario</div>
-              <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10 }}>
-                <button
-                  onClick={() => guardarBriefAjustes({ activo: !briefCfg?.activo })}
-                  disabled={!briefCfg || briefGuardando}
-                  style={{
-                    padding: "6px 12px",
-                    background: briefCfg?.activo ? "rgba(200,169,110,0.15)" : "var(--surface2)",
-                    border: `0.5px solid ${briefCfg?.activo ? "var(--accent)" : "var(--border2)"}`,
-                    borderRadius: 6,
-                    color: briefCfg?.activo ? "var(--accent)" : "var(--muted)",
-                    fontSize: 12, cursor: !briefCfg || briefGuardando ? "default" : "pointer",
-                    fontFamily: "'DM Sans', sans-serif",
-                  }}>
-                  {!briefCfg ? "Comprobando…" : briefCfg.activo ? "Activado" : "Desactivado"}
-                </button>
-                <span style={{ fontSize: 11, color: "var(--muted)" }}>
-                  {!briefCfg ? "abre y actualiza el estado del sistema"
-                    : briefCfg.activo ? "El correo con los datos del día sale al despertarte"
-                    : "No saldrá ningún correo hasta que lo vuelvas a activar"}
-                </span>
-              </div>
-              {/* La pausa se agota sola: es lo que separa "me voy una semana" de
-                  "no lo quiero más", y evita tener que acordarse de reactivarlo. */}
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <span style={{ fontSize: 12, color: "var(--muted)", whiteSpace: "nowrap" }}>Pausar hasta</span>
-                <div style={{ width: 130 }}>
-                  <DateInput
-                    value={briefCfg?.pausado_hasta || ""}
-                    onChange={iso => guardarBriefAjustes({ pausado_hasta: iso })}
-                  />
-                </div>
-                {briefCfg?.pausado && (
-                  <button onClick={() => guardarBriefAjustes({ pausado_hasta: null })} disabled={briefGuardando} style={{
-                    background: "transparent", border: "none", padding: 0,
-                    cursor: briefGuardando ? "default" : "pointer",
-                    color: "var(--accent)", fontSize: 11, fontFamily: "'DM Sans', sans-serif",
-                  }}>Quitar pausa</button>
-                )}
-              </div>
-              <div style={{ fontSize: 11, color: "var(--muted2)", marginTop: 6 }}>
-                Último día sin resumen, incluido. Después vuelve solo.
-              </div>
-              <AvisoEscritura texto={briefError} />
-            </div>
-
-            {/* ── Estado del sistema ── */}
-            {/* El panel entero se mudó a la zona dev (docs/ZONA_DEV.md). Aquí queda el
-                semáforo de una línea, que es lo que se mira deprisa desde el móvil: si
-                dice que algo va mal, el detalle está a un toque. */}
-            <div style={{ borderTop: "0.5px solid var(--border)", marginTop: 16, paddingTop: 16 }}>
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
-                <div style={{ fontFamily: "'DM Mono', monospace", fontSize: 11, color: "var(--muted2)", letterSpacing: "0.1em", textTransform: "uppercase" }}>Estado del sistema</div>
-                <button onClick={cargarEstadoSistema} disabled={sysLoading} style={{
-                  background: "transparent", border: "0.5px solid var(--border2)", borderRadius: 6,
-                  color: "var(--muted)", fontSize: 11, cursor: sysLoading ? "default" : "pointer",
-                  padding: "3px 8px", fontFamily: "'DM Sans', sans-serif",
-                }}>{sysLoading ? "Comprobando…" : "Actualizar"}</button>
-              </div>
-              {(() => {
-                const resumen = resumenEstado
-                  ? resumenEstado(sysStatus, filasEstadoDelDashboard)
-                  : { tono: "muted", texto: "comprobando…" };
-                const color = { green: "var(--green)", accent: "var(--accent)", red: "#d4645a", muted: "var(--muted2)" };
-                return (
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    <span style={{ width: 7, height: 7, borderRadius: "50%", background: color[resumen.tono], flexShrink: 0 }} />
-                    <span style={{ fontSize: 12, color: "var(--muted)", flex: 1 }}>{resumen.texto}</span>
-                    <button onClick={() => { setShowSettings(false); setZonaDev(true); }} style={{
-                      background: "transparent", border: "none", padding: 0, cursor: "pointer",
-                      color: "var(--accent)", fontSize: 11, fontFamily: "'DM Sans', sans-serif",
-                    }}>Zona dev →</button>
-                  </div>
-                );
-              })()}
-            </div>
-
-            {/* ── Datos ── */}
-            <div style={{ borderTop: "0.5px solid var(--border)", marginTop: 16, paddingTop: 16 }}>
-              <div style={{ fontFamily: "'DM Mono', monospace", fontSize: 11, color: "var(--muted2)", letterSpacing: "0.1em", textTransform: "uppercase", marginBottom: 12 }}>Datos</div>
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <button onClick={exportData} disabled={exporting} style={{
-                  padding: "6px 12px",
-                  background: "var(--surface2)", border: "0.5px solid var(--border2)",
-                  borderRadius: 6, color: exporting ? "var(--muted2)" : "var(--muted)",
-                  fontSize: 12, cursor: exporting ? "default" : "pointer", fontFamily: "'DM Sans', sans-serif",
-                }}>
-                  {exporting ? "Exportando…" : "Exportar backup"}
-                </button>
-                <span style={{ fontSize: 11, color: "var(--muted)" }}>Descarga un JSON con todos tus datos</span>
-              </div>
-              {exportError && (
-                <div style={{ fontSize: 12, color: "#d4645a", marginTop: 8 }}>{exportError}</div>
-              )}
-            </div>
-
-            {/* ── Logout ── */}
-            <div style={{ borderTop: "0.5px solid var(--border)", marginTop: 16, paddingTop: 16 }}>
-              <button onClick={() => {
-                localStorage.removeItem("la_token");
-                window.location.reload();
-              }} style={{
-                width: "100%", padding: "9px 0",
-                background: "rgba(212,100,90,0.1)", border: "0.5px solid rgba(212,100,90,0.3)",
-                borderRadius: 8, color: "#d4645a", fontSize: 13, cursor: "pointer",
-                fontFamily: "'DM Sans', sans-serif", fontWeight: 500,
-              }}>
-                Cerrar sesión
-              </button>
-            </div>
-
-            <button onClick={() => setShowSettings(false)} style={{
-              marginTop: 12, width: "100%", padding: "9px 0",
-              background: "transparent", border: "0.5px solid rgba(255,255,255,0.12)",
-              borderRadius: 8, color: "var(--muted)", fontSize: 13, cursor: "pointer",
-              fontFamily: "'DM Sans', sans-serif",
-            }}>Cerrar</button>
-          </div>
-        </>
+        <Ajustes
+          onCerrar={() => setShowSettings(false)}
+          {...{
+            bodyGoalFat, bodyGoalWeight, briefCfg, briefError, briefGuardando, cambioSugerido,
+            cargarEstadoSistema, changeNumColumns, corteDispositivo, deleteTrainingSession,
+            dispositivoError, dispositivoFecha, dispositivoGuardando, dispositivoNombre,
+            exportData, exportError, exporting, filasEstadoDelDashboard, guardarBriefAjustes,
+            guardarCambioDispositivo, healthAjustes, moveWidget, notificationsEnabled, numColumns,
+            resumenEstado, setBodyGoalFat, setBodyGoalWeight, setBodyGoals, setDispositivoFecha,
+            setDispositivoNombre, setIsEditMode, setNotificationsEnabled, setShowSettings,
+            setTrainingDays, setTrainingSettingsPrice, setTrainingSettingsSpp, setZonaDev,
+            simpleMode, simpleWidgetConfig, sysLoading, sysStatus, toggleSimpleMode, toggleWidget,
+            training, trainingDays, trainingError, trainingSettingsPrice, trainingSettingsSaving,
+            trainingSettingsSpp, updateTrainingClient, widgetConfig,
+          }}
+        />
       )}
 
       {/* ── PANEL LATERAL DE CLASES ── */}

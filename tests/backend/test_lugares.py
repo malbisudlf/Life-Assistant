@@ -515,16 +515,6 @@ class TestNoRegañarElDiaDelGimnasio:
     def test_sin_dato_no_cuenta_como_ido(self, mock_requests):
         assert main._estuvo_en_gimnasio_hoy() is False
 
-    def test_el_aviso_diario_no_dice_lo_de_entrenar(self, monkeypatch, mock_requests):
-        monkeypatch.setattr(main, "get_events", lambda credentials=None: {"events": []})
-        monkeypatch.setattr(main, "_brief_entrenamiento", lambda: {})
-        monkeypatch.setattr(main, "_brief_salud", lambda: {"ultimo_entreno": {"dias": 5}})
-        monkeypatch.setattr(main, "_ultimo_envio_entrenos", main.time.time())
-        assert main._motivos_proactivos(main._ahora_local())
-        _en("gimnasio")
-        _firme("gimnasio")
-        assert main._motivos_proactivos(main._ahora_local()) == []
-
 
 class TestJarvisSabeDondeEstas:
     def test_el_prompt_lo_dice(self, mock_requests):

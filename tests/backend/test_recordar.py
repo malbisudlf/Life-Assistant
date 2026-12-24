@@ -294,7 +294,7 @@ class TestLlamadas:
         monkeypatch.setattr(main, "TERCEROS_DESDE", 0)
         monkeypatch.setattr(main, "TERCEROS_HASTA", 24)
         monkeypatch.setattr(main, "_tercero_en_curso", lambda: None)
-        monkeypatch.setattr(main, "_tercero_destino", lambda n: {
+        monkeypatch.setattr(main, "_tercero_destino", lambda n, **k: {
             "contacto": {"nombre": "Erik Pérez", "pila": "Erik", "telefono": "+34600111222"},
             "propio": False})
         monkeypatch.setattr(main, "_tercero_con_claude", lambda: False)

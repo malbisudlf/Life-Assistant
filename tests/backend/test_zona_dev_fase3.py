@@ -229,6 +229,7 @@ class TestAvisos:
             "regla": "salida", "enviados": 3, "utiles": 1, "no_utiles": 1, "sin_votar": 1,
             "ultimo": "2026-09-12T08:00:00Z", "silenciada": False,
             "silenciada_desde": None, "no_utiles_seguidos": None,
+            "pregunta": False, "contestados": 2,
         }
 
     def test_una_regla_silenciada_sale_aunque_lleve_semanas_callada(

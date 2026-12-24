@@ -72,6 +72,32 @@ describe("calendario", () => {
     expect(await screen.findByText("→ Conectar Outlook")).toBeInTheDocument();
   });
 
+  test("una agenda que tarda no retiene al resto, y se dice que está cargando", async () => {
+    localStorage.setItem("la_token", "jwt");
+    let contestar;
+    simularBackend({
+      "/calendar/events": () => new Promise(r => { contestar = () => r(respuesta({ events: [] })); }),
+      "/alarmas": respuesta({ alarmas: [] }),
+    });
+    const { container } = render(<Dashboard />);
+    expect(container.querySelector(".la-skel")).not.toBeNull();
+    // Pasado el margen se ve lo que ya ha llegado, y la agenda no afirma nada.
+    await waitFor(() => expect(container.querySelector('[data-card="alarmas"]')).not.toBeNull());
+    expect(screen.getByText("Cargando eventos...")).toBeInTheDocument();
+    expect(screen.queryByText("Sin eventos hoy")).toBeNull();
+    contestar();
+    expect(await screen.findByText("Sin eventos hoy")).toBeInTheDocument();
+  });
+
+  test("sin ninguna respuesta se queda el skeleton", async () => {
+    localStorage.setItem("la_token", "jwt");
+    globalThis.fetch = vi.fn(() => new Promise(() => {}));
+    const { container } = render(<Dashboard />);
+    await new Promise(r => setTimeout(r, 500));
+    expect(container.querySelector(".la-skel")).not.toBeNull();
+    expect(container.querySelector("[data-card]")).toBeNull();
+  });
+
   test("el aviso no se queda pegado cuando la carga siguiente va bien", async () => {
     localStorage.setItem("la_token", "jwt");
     let intentos = 0;
@@ -138,7 +164,7 @@ describe("exportar datos", () => {
       const user = userEvent.setup();
       render(<Dashboard />);
       await user.click(await screen.findByTitle("Ajustes de widgets"));
-      await user.click(screen.getByText("Exportar backup"));
+      await user.click(await screen.findByText("Exportar backup"));
       expect(await screen.findByText(/No se ha hecho la copia/)).toBeInTheDocument();
       expect(crearUrl).not.toHaveBeenCalled();
     } finally {

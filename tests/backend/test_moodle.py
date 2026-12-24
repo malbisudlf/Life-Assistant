@@ -330,7 +330,7 @@ class TestAvisos:
         moodle["eventos"] = [_evento(9, 300), _evento(1, 20)]
         main._moodle_sincronizar()
         (regla, texto, _), = moodle["avisos"]
-        assert regla == main.REGLA_MOODLE_VENCE and texto.startswith("Nueva en Moodle")
+        assert regla == main.REGLA_MOODLE_VENCE and texto.startswith("Vence ") and "(es nueva)" in texto
 
     def test_las_ya_vencidas_no_avisan_de_que_vencen(self, moodle):
         e = main._moodle_entrega(_evento(1, -5))

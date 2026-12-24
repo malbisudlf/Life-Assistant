@@ -5,8 +5,9 @@
 
 Un solo fichero, navegable por sus banners (`grep "── " src/components/Dashboard.jsx`):
 LOGIN SCREEN → HELPERS → ESTILOS GLOBALES (`GLOBAL_CSS`, variables CSS `--bg`,
-`--accent`...) → `DateInput`/`TimeInput` → COMPONENTE PRINCIPAL (estados, efectos,
-`renderWidget`, skeleton, modo simplificado móvil, modales, panel de clases).
+`--accent`...) → COMPONENTE PRINCIPAL (estados, efectos,
+`renderWidget`, skeleton, modo simplificado móvil, panel de clases). Los modales grandes viven
+en `src/components/ventanas/` (ver «PWA y carga inicial»).
 
 No hay router ni gestor de estado: es un componente con `useState`/`useEffect`.
 
@@ -73,16 +74,52 @@ JWT en `localStorage` (`la_token`, 30 días) → cabecera `Bearer` en todas las 
 
 ### PWA y carga inicial
 
+- **Lo que no se ve al abrir va en trozos aparte.** Hay dos formas:
+  - Las pantallas enteras (zona dev, vista de Jarvis, Jacobo, router, tablero), con
+    `lazy()`: se bajan al abrirlas.
+  - Las ventanas que se abren encima (`src/components/ventanas/`: ajustes, análisis de
+    salud con «Tu año», evento, entrega y streaming), todas en un solo trozo que se baja
+    **en reposo** en cuanto hay dashboard (`enReposo`), porque alguna se abre casi siempre.
+    Van con `perezoso()` (`src/lib/perezoso.js`) y no con `lazy()` a secas: precargadas se
+    pintan dentro del propio toque, sin parpadeo, y un fallo de descarga no se queda
+    guardado hasta recargar. Si el trozo no llega (un despliegue con la pestaña abierta, sin
+    red), `VentanaSinCargar` lo dice con «Cerrar» y «Recargar»; no recarga sola porque debajo
+    puede haber una llamada con Jarvis.
+  - **El estado sigue en `Dashboard`**: una ventana solo pinta y recibe por props lo que
+    usa. Lo que comparten con los widgets está en `src/components/comunes.jsx`
+    (`DateInput`, `TimeInput`, `AvisoEscritura`) y `src/lib/estilos.js`. **No las importes de
+    forma estática**: vuelven al trozo principal sin avisar (lo vigila
+    `rendimiento.test.jsx`). En un test, la primera consulta tras abrirlas va con
+    `findBy…`, porque pueden no estar en el mismo toque.
+  - **La voz se queda en el trozo principal a propósito**: iOS solo desbloquea el audio y el
+    micro dentro del toque, y esperar una descarga en medio lo pierde. «Escribir idea»
+    también, por el teclado, que solo sale solo si el campo se enfoca dentro del toque.
+  - **React va en su trozo** (`codeSplitting` en `vite.config.js`): es un tercio de la
+    descarga y no cambia entre despliegues, así que un despliegue nuevo no lo vuelve a bajar.
 - **PWA**: instalable en la pantalla de inicio y arranca sin barra del navegador
   (`display: standalone`). Ficheros en `public/`: `manifest.webmanifest`, `sw.js`
-  (service worker network-first para el shell del mismo origen; **ignora la API en otro
-  dominio** y las peticiones no-GET), `icon.svg` + PNG `icon-192`/`icon-512` y
+  (service worker network-first para el shell del mismo origen, salvo `/assets/`, que va
+  primero al caché: el nombre de cada trozo lleva la huella de su contenido, así que no
+  puede haber cambiado; **ignora la API en otro dominio** y las peticiones no-GET. Tests en
+  `tests/frontend/sw.test.js`), `icon.svg` + PNG `icon-192`/`icon-512` y
   `apple-touch-icon` (180). El SW se registra en `src/main.jsx` **solo en producción**
   (`import.meta.env.PROD`) para no interferir con `npm run dev`. Los PNG se generan
   rasterizando `icon.svg`: regenéralos si cambia el icono.
+- **Lo que se pide antes de tener el JavaScript** (diciembre de 2026): `index.html` lleva las
+  fuentes de Google (con `media="print"` + `onload`, para que no bloqueen el primer pintado)
+  y un `preconnect` con el backend, que escribe `vite.config.js` (`conexionConElBackend`)
+  porque la dirección depende de `VITE_API_URL`; el valor por defecto vive en
+  `src/lib/apiPorDefecto.js`, que leen los dos. Antes, la conexión y las fuentes esperaban a
+  que el JavaScript estuviera ejecutado. **No vuelvas a poner un `@import` de fuentes en
+  `GLOBAL_CSS`**: es otra vuelta a la red en cascada.
 - **Skeletons**: mientras llega la primera carga se muestra `renderBootSkeleton()`
   (cards con shimmer, clase `.la-skel`); si tarda más de 4s aparece el aviso
-  "Despertando el servidor…" (`slowBoot`). Nació para el arranque en frío de Fly, que
+  "Despertando el servidor…" (`slowBoot`). Se quita con la agenda o, si ella se retrasa,
+  `AGENDA_GRACIA_MS` después de que llegue cualquier otra cosa que pintar (`arrancando`):
+  `/calendar/events` pregunta a Graph calendario por calendario y era la única que lo
+  quitaba, así que todo esperaba a la más lenta. **`loading` sigue queriendo decir «la
+  agenda no ha contestado»**: un widget que viva de ella tiene que mirarlo y decir que está
+  cargando, porque ahora puede pintarse sin ella. El «Despertando el servidor…» nació para el arranque en frío de Fly, que
   ya no existe: el backend vive en `caja` desde el 2026-09-20 y no se duerme. Hoy lo que
   lo dispara es un despliegue en curso (`desplegar.sh` para el backend 1-2 minutos) o
   la red y el túnel lentos. No afines el umbral pensando en un arranque en frío.
@@ -739,7 +776,7 @@ había tres copias de los mismos cortes. Los dos primeros colores coinciden (`--
 Sección del modal «Análisis de salud», entre «Patrones a largo plazo» y «Detalle»:
 dos rachas, un conmutador [Bienestar · Sueño · Pasos], un mapa de 53 semanas × 7 días
 (lunes arriba, la última columna es la semana de hoy, lo futuro no se dibuja) y el
-desglose del día que se toca. Componente `AnioEnCuadritos`, a nivel de módulo; la lógica
+desglose del día que se toca. Componente `AnioEnCuadritos` (`src/components/ventanas/`); la lógica
 es pura y está en helpers con tests. **No hace ninguna petición**: usa el histórico largo
 que ya pide el panel de patrones (`healthLargo`) y el `reloj` de esa misma respuesta
 (`healthLargoReloj`), así que comparte sus estados de carga y de fallo.

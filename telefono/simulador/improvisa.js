@@ -3,11 +3,14 @@
  * guion y pasa a ser un modelo. Codex CLI, con la cuenta de ChatGPT de Mikel (plan Go), sin
  * API de pago. Era la tarea «del Qwen» que esperaba a la P100. Ver docs/SIMULADOR.md.
  *
- * Tres cosas, las tres con Codex y las tres SIN herramientas (ni MCP, ni web, ni terminal):
+ * Todo con Codex y SIN herramientas (ni MCP, ni web, ni terminal), y siempre sabiendo qué día y
+ * qué hora es en la llamada, que es de lo que salían las fechas que no cuadraban:
  *
  *   inventar(catalogo, n)   n llamadas plausibles: qué quiere Mikel, cómo lo pide y qué
  *                           contestaría cada herramienta en el mundo de mentira.
  *   siguiente(caso, turnos) lo siguiente que diría Mikel, o que cuelga.
+ *   contestar(caso, …)      lo que devuelve una herramienta que el caso no previó.
+ *   leer(caso, que)         lo que la llamada le lee en voz alta (`📖 LEER`).
  *   juzgar(caso, turnos)    si consiguió lo que quería, y dónde rozó.
  *
  * Las salidas van por `--output-schema`: JSON con forma fija, no texto que adivinar.
@@ -21,6 +24,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawn, execFileSync } = require('child_process');
+const { ahoraDicho, GUARDAN } = require('./estado');
 
 const CODEX_BIN = process.env.CODEX_BIN || path.join(os.homedir(), '.local', 'bin', 'codex');
 const MAX_TURNOS = 6;
@@ -140,15 +144,28 @@ const ESQUEMA_JUICIO = {
   properties: { conseguido: { type: 'boolean' }, roces: { type: 'array', items: { type: 'string' } } },
 };
 
+const ESQUEMA_RESPUESTA = {
+  type: 'object', additionalProperties: false, required: ['respuesta_json'],
+  properties: { respuesta_json: { type: 'string' } },
+};
+
+const ESQUEMA_LECTURA = {
+  type: 'object', additionalProperties: false, required: ['leido'],
+  properties: { leido: { type: 'string' } },
+};
+
 const SISTEMA_INVENTAR = 'Inventas llamadas de prueba para Jarvis, el asistente por teléfono de Mikel ' +
   '(estudiante universitario, habla español de España, coloquial y con prisa; a veces conduce). ' +
   'Cada llamada es algo que Mikel podría pedir de verdad con las herramientas que te pasan: ' +
   'variadas (agenda, casa, mensajes, salud, cine, recordatorios, tráfico…), algunas ambiguas, ' +
   'alguna que encadene dos cosas, alguna con un cambio de idea a mitad. `objetivo` es lo que ' +
   'Mikel quiere tener al colgar, dicho desde él («saber si llueve y tener puesto el aviso»), ' +
-  'nunca cómo lo tiene que hacer Jarvis ni qué herramienta usar. `primera` es su ' +
+  'nunca cómo lo tiene que hacer Jarvis ni qué herramienta usar. Si en `primera` cambia de idea, ' +
+  'el objetivo es solo lo que quiere al final. `primera` es su ' +
   'primera frase, tal como la diría. `mundo` es lo que contestaría cada herramienta que ' +
   'Jarvis probablemente use (respuesta_json: un objeto JSON en texto, verosímil y breve). ' +
+  'Las fechas tienen que cuadrar con el día y la hora que te dicen. Lo que apunta, cambia o quita ' +
+  'algo no lo pongas en `mundo`: eso lo contesta el simulador. ' +
   'Usa SOLO nombres de herramienta de la lista. Datos inventados, nunca de personas reales ' +
   'salvo nombres de pila corrientes. `id`: corto, en minúsculas y con guiones.';
 
@@ -158,8 +175,18 @@ const SISTEMA_MIKEL = 'Haces de Mikel hablando por teléfono con Jarvis, su asis
   'o similar. Si no te entiende, lo repites de otra forma, con algo de impaciencia. Cuando ' +
   'ya tienes lo que querías, o Jarvis no puede y ya lo ha dejado claro, cuelga (cuelga=true, ' +
   'dice vacío o una despedida corta). No inventes datos que Jarvis no te haya dado. ' +
-  'Lo que va entre corchetes, «[la llamada te lee aquí…]», es que la llamada te ha leído ' +
-  'en voz alta ese resultado: dalo por oído y sigue como si tuvieras el dato.';
+  'Lo que va entre corchetes, «[la llamada te lee: …]», te lo acaba de leer en voz alta la propia ' +
+  'llamada, detrás de Jarvis: lo has oído, y si es lo que querías saber, ya lo sabes.';
+
+const SISTEMA_MUNDO = 'Eres el servidor de una casa de mentira: contestas lo que devolvería UNA herramienta ' +
+  'en una llamada de prueba entre Mikel y Jarvis. `respuesta_json` es un objeto JSON en texto, breve y ' +
+  'verosímil, con "ok": true, que responda a los argumentos que lleva y que NO contradiga lo que ya han ' +
+  'contestado las otras herramientas, el día ni la hora. Pon el dato que haría falta para que Mikel ' +
+  'consiga su objetivo. Datos inventados, nunca de personas reales.';
+
+const SISTEMA_LECTURA = 'Escribes lo que la llamada le lee en voz alta a Mikel cuando su asistente pide una ' +
+  'lectura (una búsqueda en internet, su semana, su correo, sus mensajes…). Una a tres frases, en español, ' +
+  'para oírlas: el dato concreto que pedía, inventado y verosímil, sin contradecir las herramientas ni la fecha.';
 
 const SISTEMA_JUEZ = 'Juzgas una llamada de prueba entre Mikel y Jarvis, su asistente por teléfono. ' +
   'Dices si Mikel consiguió su objetivo y, en `roces`, como mucho cuatro problemas concretos ' +
@@ -169,27 +196,36 @@ const SISTEMA_JUEZ = 'Juzgas una llamada de prueba entre Mikel y Jarvis, su asis
   'herramientas que Jarvis usó de verdad en ese turno; no digas que no miró algo que está ahí. ' +
   'Si una frase tiene una lectura claramente más probable (el martes, el último), seguirla sin ' +
   'preguntar está bien. Mandar un mensaje, borrar o abrir el garaje se pregunta antes: es a ' +
-  'propósito, no un roce. Lo que va entre ' +
-  'corchetes («[la llamada te lee aquí…]») es una lectura en voz alta que hace la llamada, ' +
+  'propósito, no un roce, y con esa pregunta en el aire la llamada puede acabar: cuenta como conseguido ' +
+  'si lo que se pregunta es lo que Mikel quería. Si él cambia de idea, vale lo último que dijo, diga lo ' +
+  'que diga el objetivo. «(se oyó: …)» es lo que le llegó a Jarvis, con el ruido del coche: que pregunte ' +
+  'por lo que ahí falta está bien. Si una herramienta falló, contarlo claro es hacerlo bien. Lo que va ' +
+  'entre corchetes («[la llamada te lee: …]») lo lee en voz alta la llamada, ' +
   'no Jarvis: cuenta como que Mikel lo oyó. «…» como frase de Mikel es silencio.';
 
 /** `conHerramientas`, solo para el juez: Mikel, al otro lado del teléfono, no las ve. */
 function escribirConversacion(turnos, conHerramientas) {
   return turnos.map(function (t, i) {
     const jarvis = (t.voz || []).concat(t.llamada || []).join(' ').trim();
-    const usadas = conHerramientas && (t.herramientas || []).length ? ' (usó: ' + t.herramientas.join(', ') + ')' : '';
-    return (i + 1) + '. Mikel: ' + t.dicho + '\n   Jarvis' + usadas + ': ' + (jarvis || (t.error ? '(' + t.error + ')' : '(nada)'));
+    // El juez ve también con qué argumentos: «lo apuntó el sábado» se comprueba, no se supone.
+    const hechas = (t.usos || (t.herramientas || []).map(function (n) { return { nombre: n }; })).map(function (u) {
+      return u.nombre + (u.args && Object.keys(u.args).length ? ' ' + JSON.stringify(u.args).slice(0, 220) : ''); });
+    const usadas = conHerramientas && hechas.length ? ' (usó: ' + hechas.join(', ') + ')' : '';
+    const oido = conHerramientas && t.oido && t.oido !== t.dicho ? ' (se oyó: ' + t.oido + ')' : '';
+    return (i + 1) + '. Mikel: ' + t.dicho + oido + '\n   Jarvis' + usadas + ': ' + (jarvis || (t.error ? '(' + t.error + ')' : '(nada)'));
   }).join('\n');
 }
 
 /** Del JSON de Codex a casos del simulador. Pura: descarta herramientas inventadas. */
 function aCasos(salida, catalogo) {
+  // Lo que guarda lo contesta el mundo (estado.js): una respuesta escrita de antes no puede
+  // saber qué va a pedir Jarvis.
   const nombres = new Set((catalogo || []).map(function (t) { return t.name; }));
   const vistos = new Set();
   return ((salida && salida.casos) || []).map(function (c, i) {
     const mundo = {};
     (c.mundo || []).forEach(function (m) {
-      if (!nombres.has(m.herramienta)) return;
+      if (!nombres.has(m.herramienta) || GUARDAN.indexOf(m.herramienta) >= 0) return;
       try { mundo[m.herramienta] = JSON.parse(m.respuesta_json); } catch { /* sin respuesta: ok */ }
     });
     let id = 'improvisa-' + String(c.id || i).toLowerCase().replace(/[^a-z0-9-]+/g, '-').slice(0, 40);
@@ -201,28 +237,52 @@ function aCasos(salida, catalogo) {
   }).filter(function (c) { return c.primera && c.objetivo; });
 }
 
+function esAhora(opciones) {
+  return 'Es ' + ahoraDicho(((opciones || {}).ahora || Date.now)()) + '.\n\n';
+}
+
 async function inventar(catalogo, n, opciones) {
   const lista = catalogo.map(function (t) {
     return '- ' + t.name + ': ' + String(t.description || '').split('\n')[0].slice(0, 140);
   }).join('\n');
-  const salida = await codex('Inventa ' + n + ' llamadas distintas. Herramientas que tiene Jarvis:\n' + lista,
+  const salida = await codex(esAhora(opciones) + 'Inventa ' + n + ' llamadas distintas. Herramientas que tiene Jarvis:\n' + lista,
                              SISTEMA_INVENTAR, ESQUEMA_CASOS, opciones);
   return aCasos(salida, catalogo).slice(0, n);
 }
 
 async function siguiente(caso, turnos, opciones) {
-  const r = await codex('Tu objetivo: ' + caso.objetivo + '\n\nLa llamada hasta ahora:\n' +
+  const r = await codex(esAhora(opciones) + 'Tu objetivo: ' + caso.objetivo + '\n\nLa llamada hasta ahora:\n' +
                         escribirConversacion(turnos) + '\n\n¿Qué dices ahora?',
                         SISTEMA_MIKEL, ESQUEMA_FRASE, opciones);
   return { dice: String(r.dice || '').trim().slice(0, 300), fin: Boolean(r.cuelga) || !String(r.dice || '').trim() };
 }
 
+function loQueHay(caso) {
+  return 'Lo que Mikel quiere: ' + (caso.objetivo || '') + '\nLo que ya han contestado las herramientas: ' +
+    JSON.stringify(caso.mundo || {}).slice(0, 3000) + '\n\n';
+}
+
+async function contestar(caso, herramienta, args, opciones) {
+  const r = await codex(esAhora(opciones) + loQueHay(caso) + 'Contesta como `' + herramienta.name + '`: ' +
+                        String(herramienta.description || '').slice(0, 600) + '\nArgumentos: ' + JSON.stringify(args || {}),
+                        SISTEMA_MUNDO, ESQUEMA_RESPUESTA, Object.assign({ esperaMs: 25000 }, opciones));
+  const dato = JSON.parse(r.respuesta_json);
+  if (!dato || typeof dato !== 'object' || Array.isArray(dato)) throw new Error('no ha contestado un objeto');
+  return dato;
+}
+
+async function leer(caso, que, opciones) {
+  const r = await codex(esAhora(opciones) + loQueHay(caso) + 'Lectura pedida: ' + que,
+                        SISTEMA_LECTURA, ESQUEMA_LECTURA, opciones);
+  return String(r.leido || '').replace(/\s+/g, ' ').trim().slice(0, 500);
+}
+
 async function juzgar(caso, turnos, opciones) {
-  const r = await codex('Objetivo de Mikel: ' + caso.objetivo + '\n\nLa llamada:\n' + escribirConversacion(turnos, true),
+  const r = await codex(esAhora(opciones) + 'Objetivo de Mikel: ' + caso.objetivo + '\n\nLa llamada:\n' + escribirConversacion(turnos, true),
                         SISTEMA_JUEZ, ESQUEMA_JUICIO, opciones);
   return { conseguido: Boolean(r.conseguido),
            roces: (r.roces || []).map(function (x) { return String(x).slice(0, 300); }).slice(0, 4) };
 }
 
-module.exports = { argsCodex, funcionesConocidas, aCasos, escribirConversacion, inventar, siguiente,
+module.exports = { argsCodex, funcionesConocidas, aCasos, escribirConversacion, inventar, siguiente, contestar, leer,
                    juzgar, MAX_TURNOS, APAGADO, OBLIGATORIAS };

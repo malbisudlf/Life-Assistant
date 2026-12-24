@@ -1016,6 +1016,23 @@ class TestRenderTexto:
 
 
 class TestEnvio:
+    @pytest.fixture(autouse=True)
+    def _pasada_la_hora_tope(self, monkeypatch):
+        """`/brief/send` no manda antes de la hora tope: sin esto, el CI fallaría de noche."""
+        self.ahora = main._ahora_local().replace(hour=10, minute=30)
+        monkeypatch.setattr(main, "_ahora_local", lambda: self.ahora)
+
+    def test_un_cron_que_llega_de_madrugada_no_gasta_el_dia(self, client, mock_requests,
+                                                            graph_token, monkeypatch):
+        """Del 10 al 16 de diciembre de 2026: el cron de GitHub de las 9 UTC entró entre la
+        una y las cinco de la madrugada siguiente, y mandaba el resumen de ese día."""
+        montar_fuentes(mock_requests)
+        configurar_smtp(monkeypatch)
+        self.ahora = self.ahora.replace(hour=2)
+        r = client.post("/brief/send?token=brief-token")
+        assert r.status_code == 200 and r.json()["enviado"] is False
+        assert _SMTPFalso.enviados == [] and not mock_requests.called("POST", "brief_envios")
+
     def test_falta_configuracion_da_503(self, client, mock_requests, graph_token, monkeypatch):
         montar_fuentes(mock_requests)
         monkeypatch.setattr(main, "SMTP_HOST", "")

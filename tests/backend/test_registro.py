@@ -110,6 +110,7 @@ class TestMiddleware:
 
     def test_un_500_queda_registrado(self, client, registro_activo, mock_requests, monkeypatch):
         monkeypatch.setattr(main, "construir_brief", lambda: 1 / 0)
+        monkeypatch.setattr(main, "HORA_TOPE", (0, 0))   # antes de ella no manda
         client.post("/brief/send", headers={"X-Auth-Token": "brief-token"})
         registro_activo.volcar()
 

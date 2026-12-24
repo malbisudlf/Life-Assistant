@@ -80,7 +80,7 @@ Esto es lo que permite dejarlo corriendo sin nadie mirando. Cada punto tiene su 
    probar indexadores) y, **como propuesta**, lo de `PREGUNTAS_ACCIONES`. Fuera, a
    propósito: `recordar` (la memoria de Jarvis la escribe una conversación contigo, no un
    paso que acaba de leer una web), `recado_encargar` (llama a una persona ya),
-   `camaras_cuando` y `proponer_regla` (dejan algo funcionando para siempre), el garaje y
+   `camaras_cuando`, `casa_cuando` y `proponer_regla` (dejan algo funcionando para siempre), el garaje y
    todo lo que lanza código o despliega.
 2. **Lo que se confirma no se hace: se propone.** Crear una cita, mandar un WhatsApp, pedir
    una peli, llamar a alguien… le llega al móvil con el botón de siempre

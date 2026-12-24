@@ -79,11 +79,22 @@ os.environ.setdefault("NOCHE_ARREGLA", "0")
 # Las tareas nacen apagadas; se fijan aquí por lo mismo que el turno de noche. Sus
 # tests las encienden con monkeypatch.
 os.environ.setdefault("TAREAS_TODO", "0")
+# Los anuncios de lo que vende: encendidos por un .env local, las fotos de Telegram y el
+# tick irían por otro sitio. Sus tests los encienden.
+os.environ.setdefault("VENTAS", "0")
 # Y apagar al salir de casa sin preguntar: sus tests lo encienden.
 os.environ.setdefault("SALIR_CASA_APAGAR", "0")
 # La anticipación apunta en un hilo cada herramienta que se ejecuta: encendida por un
 # backend/.env local, colaría POSTs a jarvis_eventos en los asertos de llamadas. Sus
 # tests la encienden con monkeypatch.
+# El parking de Deusto se mira desde el tick, en un hilo: encendido, cualquier test del tick
+# con el reloj en horario lectivo pediría la web de la universidad a destiempo. Y sin
+# fichero, para no dejar muestras inventadas en el disco. Sus tests ponen el suyo.
+os.environ["PARKING_MUESTREO"] = "0"
+os.environ["PARKING_FICHERO"] = ""
+os.environ["PARKING_SIN_CLASE"] = ""
+# Y lo que ha dicho que no va: sin fichero, para no leer ni escribir el de verdad.
+os.environ["AUSENCIAS_FICHERO"] = ""
 os.environ["ANTICIPA"] = "0"
 os.environ["ANTICIPA_SUGIERE"] = "0"
 # Jarvis reparte el trabajo entre dos modelos: el pequeño decide SI hace falta una
@@ -242,6 +253,7 @@ def _limpiar_estado():
     # vaciarlos, un test que te deja en el gimnasio dejaría ahí al siguiente.
     main._lugar_estado.clear()
     main._clases_hoy.update(ts=0.0, eventos=None)
+    main._ausencias_filas = None
     main._tramos_sin_lugar = False
     # La caché de /maps/departure: sin vaciarla, el primer test que calcule una ruta le
     # serviría su respuesta al siguiente que pida la misma, sin pasar por su mock.
@@ -355,6 +367,11 @@ def _limpiar_estado():
     main._todo_lista_cache.clear()
     # Lo ya mirado para la voz: sin vaciarlo, un test vería la agenda de otro.
     main._contexto_voz_cache.clear()
+    # La copia de «¿hay algo dentro de un cuarto de hora?» y las cuentas de rendimiento.
+    main._eventos_pronto.clear()
+    main._ingestas_vacias.clear()
+    for m in (main._medidas_rutas, main._medidas_salidas, main._medidas_tick):
+        m.vaciar()
     # El día de la última purga de la salud de la familia: sin vaciarlo, solo el primer
     # test que ingiera algo vería el DELETE de la retención.
     main._familia_purgado.clear()

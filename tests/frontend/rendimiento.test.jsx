@@ -85,6 +85,14 @@ describe("el chunk principal", () => {
     expect(fuente).not.toMatch(/^import[^;]*from\s+["']\.\.\/lib\/dev["']/m);
     expect(fuente).not.toMatch(/^import[^;]*from\s+["']\.\/dev\//m);
   });
+
+  // Lo mismo con las ventanas que no se ven al abrir: un import estático de cualquiera de
+  // ellas las devuelve al trozo principal sin que nada más lo diga.
+  test("Dashboard no importa las ventanas de forma estática", () => {
+    const fuente = readFileSync("src/components/Dashboard.jsx", "utf8");
+    expect(fuente).not.toMatch(/^import[^;]*from\s+["']\.\/ventanas/m);
+    expect(fuente).toMatch(/import\("\.\/ventanas"\)/);
+  });
 });
 
 // ── El dashboard con sesión ──────────────────────────────────────

@@ -142,8 +142,41 @@ dijo «sync hace 22 min» con el iPhone dos días sin mandar una sola fila: la p
 hoy bastaba para dar el sync por reciente. `last_sync` responde a «¿llega algo del
 móvil?», y solo lo que escribe el móvil puede contestarlo.
 
+**Una ejecución llega entera o llega vacía entera: lo vacío es el iPhone BLOQUEADO**
+(24/12/2026, mirando el registro por tandas y no petición a petición; esto corrige lo de «el
+tercero va siempre vacío» de más abajo). En 40 h, ninguna tanda mezcló envíos con datos y
+envíos de 0 bytes, ni en lo de Mikel ni en lo de la familia. iOS cifra los datos de Salud
+con el teléfono bloqueado, así que la exportación sale sin nada y «Obtener contenido de URL»
+manda 0 bytes. Que sea el bloqueo es lo que encaja, no algo que el servidor pueda ver: se
+confirma lanzando el Atajo con el teléfono en la mano (llega con datos).
+
+Y **sí cuesta algo**, aunque no se pierda el dato: el 23 y el 24/12 el único disparo de la
+mañana fue el de quitar el cargador con la pantalla apagada, llegó vacío, y el resumen salió
+a la hora tope sin la noche. El 23 no entró nada en 28 h.
+
+Lo que hace el backend (`_apuntar_ingesta_vacia`): el aviso de la mañana y el de «llevas N h
+sin datos» dicen que el Atajo corrió y llegó vacío, y que hay que desbloquear y lanzarlo, en
+vez de culpar al exportador; el aviso de la mañana caduca a la hora tope (el 23 esperó a una
+clase y sonó a las 19:00); y en `app_logs` queda un WARNING cada 6 h por persona en lugar de
+dos por petición. El resto va por INFO al registro del contenedor. Sigue siendo un 400.
+
+**Cómo se arregla en el iPhone** (Atajos, a mano):
+
+1. **Que se lance con el teléfono abierto.** Automatización → + → **App** → Zepp → **Se
+   cierra** → **Ejecutar inmediatamente** → el Atajo de salud. Zepp es la app que hay que
+   abrir de todas formas para que la pulsera vuelque la noche, y al cerrarla el teléfono está
+   desbloqueado y el dato ya está en Salud. (Sin Zepp, cualquier app que se abra a diario.)
+2. **Que no mande nada si no hay nada.** Dentro del Atajo, después de cada exportación y
+   antes de su «Obtener contenido de URL»: **Obtener texto de la entrada** (lo exportado) →
+   **Contar** (caracteres) → **Si** el recuento *es mayor que* 10 → dentro, el «Obtener
+   contenido de URL» → **Terminar si**.
+3. **Una sola automatización por disparo.** Con el cargador llegan dos ejecuciones a la vez
+   (diez envíos en vez de cinco): en Automatización sobra una de las que lanzan este Atajo.
+4. De paso, en cada «Obtener contenido de URL», quitar `?token=…` de la URL y ponerlo en una
+   cabecera `X-Auth-Token`.
+
 **El Atajo de Health Auto Export es quien entrega los datos, y además manda un POST
-vacío en cada ejecución.** Aquí ponía lo contrario —que el Atajo solo mandaba 0 bytes y
+vacío en cada ejecución** (lo que se creía el 17/10; ver arriba). Aquí ponía lo contrario —que el Atajo solo mandaba 0 bytes y
 que entregaba la automatización REST de dentro de la app— y era falso: el 2026-10-17, con
 el aviso del token por query diciendo ya el User-Agent, en `/health/ingest` salió **un
 solo cliente**, `BackgroundShortcutRunner` (Atajos en segundo plano), y por las mismas

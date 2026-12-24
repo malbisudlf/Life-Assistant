@@ -286,11 +286,11 @@ class TestLlamar:
         monkeypatch.setattr(main, "_recordar_por_persona",
                             lambda *a, **k: recordados.append(a) or [])
 
-        def lenta(nombre):
+        def lenta(nombre, **k):
             if not dentro:
                 dentro.append(1)
                 dentro.append(_llamar(nombre="Erika"))
-            return de_verdad(nombre)
+            return de_verdad(nombre, **k)
 
         monkeypatch.setattr(main, "_tercero_destino", lenta)
         primera = _llamar()

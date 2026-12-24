@@ -9,6 +9,8 @@
 - El router del E2E servía las notas por voz a `/dev/ideas`.
 - El add-on del Green, que hoy es la reserva, nacía en `boot: auto`.
 
+Y, de diciembre de 2026, que el E2E no vuelva a pasar por apt en cada push.
+
 No hay PyYAML en el proyecto y no se añade por esto: igual que `test_addon_green.py`,
 las comprobaciones van por texto, que para estas preguntas basta.
 """
@@ -102,6 +104,53 @@ class TestCiAveriadoSoloMainDeVerdad:
                 in condicion)
         # Todo en conjunción: un `||` dejaría pasar lo que se quiere cortar.
         assert "||" not in condicion
+
+
+class TestE2ESinAptEnElCaminoNormal:
+    """`playwright install-deps` en cada push eran 11 s cuando iba bien y el CI caído cuando
+    fallaba un mirror, para instalar librerías que el runner ya trae."""
+
+    def _pasos(self):
+        """nombre → texto de cada paso del job E2E."""
+        texto = _leer(".github", "workflows", "ci.yml")
+        job = texto[texto.index("\n  e2e:\n"):]
+        trozos = re.split(r"^      - (?=name: |uses: |run: )", job, flags=re.MULTILINE)[1:]
+        return {re.match(r"(?:name|uses|run): (.+)", t).group(1): t for t in trozos}
+
+    @staticmethod
+    def _ordenes(paso):
+        """El paso sin sus comentarios, que sí hablan de apt."""
+        return "\n".join(x for x in paso.splitlines() if not x.lstrip().startswith("#"))
+
+    def test_solo_el_plan_b_toca_apt(self):
+        con_apt = [n for n, p in self._pasos().items()
+                   if re.search(r"install-deps|--with-deps|apt-get", self._ordenes(p))]
+        assert con_apt == ["Dependencias del sistema de Chromium (plan B)"]
+
+    def test_el_plan_b_corre_siempre_que_no_conste_que_arranca(self):
+        pasos = self._pasos()
+        prueba = pasos["¿Arranca Chromium con lo que trae el runner?"]
+        plan_b = pasos["Dependencias del sistema de Chromium (plan B)"]
+        # Sin `if:`: tiene que probar también con el navegador recién bajado.
+        assert not re.search(r"^        if:", prueba, re.MULTILINE)
+        assert "if timeout 60 node tests/e2e/chromium_arranca.js; then" in prueba
+        assert "if: steps.chromium.outputs.arranca != 'si'" in plan_b
+        # Y no se fía de haber instalado: lo vuelve a arrancar, y si no puede, rojo.
+        assert "node tests/e2e/chromium_arranca.js" in plan_b
+        assert plan_b.rstrip().endswith("exit 1")
+
+    def test_ningun_paso_puede_fallar_en_silencio(self):
+        texto = self._ordenes(_leer(".github", "workflows", "ci.yml"))
+        assert "continue-on-error" not in texto
+        assert "|| true" not in texto
+
+    def test_se_prueba_el_navegador_de_playwright_y_antes_que_los_tests(self):
+        assert 'from \'@playwright/test\'' in _leer("tests", "e2e", "chromium_arranca.js")
+        orden = list(self._pasos())
+        assert (orden.index("Instalar Chromium")
+                < orden.index("¿Arranca Chromium con lo que trae el runner?")
+                < orden.index("Dependencias del sistema de Chromium (plan B)")
+                < orden.index("Tests end-to-end"))
 
 
 class TestCopiaLlevaIdeasDev:

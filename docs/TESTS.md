@@ -42,6 +42,13 @@ con `importlib` y con `pyautogui` y `dotenv` simulados, y anula `logging.basicCo
 Además compara por AST `alud_url_permitida` del agente con la del backend: si cambias
 una, cambia la otra.
 
+**En CI la batería corre en paralelo** (`pytest-xdist`, `-n auto`: un proceso por núcleo).
+Cada proceso importa su propio `main`, así que el estado en memoria no se cruza, pero el
+disco y los puertos sí se comparten: ficheros en `tmp_path` y nada de puertos fijos
+(`bind(("127.0.0.1", 0))`). Un test que dependa de que otro haya corrido antes falla ahí
+unas veces sí y otras no. En local es opcional (`pip install pytest-xdist` y `-n 4`); la
+orden de siempre, en serie, vale igual.
+
 ### Frontend (`tests/frontend`)
 
 Vitest + jsdom + Testing Library, configurado en `vite.config.js` (bloque `test`).
@@ -97,6 +104,12 @@ excepción o error de consola, no solo si falta un texto.
 - `PLAYWRIGHT_CHROMIUM_PATH` apunta a un Chromium ya instalado en entornos que traen
   el suyo y no coincide con la versión de Playwright. En CI no se usa: se descarga el
   que toca, y se guarda en caché por versión de Playwright.
+- **En CI no se pasa por apt salvo que haga falta.** `tests/e2e/chromium_arranca.js`
+  arranca ese Chromium y pinta un texto; si puede, van los tests directamente. Si no,
+  entra el plan B (`playwright install-deps`, con reintentos) y se vuelve a probar: si
+  sigue sin arrancar, el job sale en rojo ahí. El runner ya trae las librerías, así que un
+  aviso «Chromium no arranca con lo que trae el runner» en un run quiere decir que han
+  cambiado su imagen o que Playwright pide algo nuevo.
 - **En Windows también corre.** Los comandos de `webServer` los ejecuta cmd.exe, así que
   nada de `VAR=valor comando` (sintaxis de sh): las variables van en su `env`. Para
   probarlo sin descargar Chromium vale el Edge del sistema con

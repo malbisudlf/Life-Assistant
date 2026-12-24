@@ -297,6 +297,26 @@ class TestUnIssuePorAveriaYNoPorDia(TestAveriasDeRed):
         assert len(issues_abiertos) == 1, "se ha abierto un segundo issue por la misma avería"
         assert "Ya hay un issue abierto por esto" in self._aviso(mock_requests)["texto"]
 
+    def test_el_mismo_issue_es_el_mismo_aviso(self, mock_requests, memoria, issues_abiertos):
+        """El 2026-12-04, el mismo issue: a las 21:00, a las 3:45 y a las 7:00."""
+        huellas = []
+        for formas in ([("KeyError: 'sueno'", 4)], [("KeyError: 'sueno'", 9), ("TypeError: None", 2)]):
+            main._ultima_vigilancia_sistema = 0.0
+            mock_requests.calls.clear()
+            self._errores(mock_requests, formas)
+            main._vigilar_sistema()
+            huellas.append(self._aviso(mock_requests)["huella"])
+        assert huellas[0] == huellas[1] == "https://github.com/x/y/issues/1"
+
+    def test_de_madrugada_espera_a_la_manana(self, mock_requests, memoria, issues_abiertos,
+                                             monkeypatch):
+        noche = main.datetime(2026, 11, 18, 3, 45, tzinfo=main.LOCAL_TZ)
+        monkeypatch.setattr(main, "_ahora_local", lambda: noche)
+        self._errores(mock_requests, [("KeyError: 'sueno'", 4)])
+        main._vigilar_sistema()
+        cuando = main.datetime.fromisoformat(self._aviso(mock_requests)["cuando"]).astimezone(main.LOCAL_TZ)
+        assert (cuando.hour, cuando.minute) == main.HORA_DIFERIDOS
+
     def test_una_averia_de_verdad_nueva_sigue_abriendo_el_suyo(self, mock_requests,
                                                                memoria, issues_abiertos):
         """La deduplicación no puede tragarse lo que sí es nuevo: el fallo del 3 de

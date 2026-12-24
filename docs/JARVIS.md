@@ -925,8 +925,8 @@ el resto de patrones del backend en `docs/BACKEND_PATRONES.md`.
   contesta obliga a acordarse de preguntar, que es lo que no funciona. Es la idea con más
   potencial de volverse insoportable de todo el proyecto, así que:
   - **El listón está en el CÓDIGO, no en el criterio del modelo.** Las reglas deciden SI
-    hay algo que decir (entrega hoy o mañana, sesiones sin cobrar por encima del punto de
-    cobro, días seguidos sin entrenar); el modelo solo REDACTA lo ya decidido. Dejarle
+    hay algo que decir (entrega de hoy, o de mañana si Moodle no la ha dicho ya; sesiones
+    sin cobrar por encima del punto de cobro); el modelo solo REDACTA lo ya decidido. Dejarle
     decidir a él cuándo hablar acaba en un aviso diario porque sí.
   - **Si el modelo falla, sale en crudo**: la información es lo que vale, la redacción es
     el adorno.
@@ -995,9 +995,8 @@ está en la sección «Lugares» de `backend/main.py`, y la lógica pura del das
   cita. Este último se recalcula solo estando en la uni o el gimnasio (desde casa el
   cálculo de la regla ya era el bueno), con la caché de Maps de siempre, y se retira si el
   trayecto es menor que `SALIR_YA_ESTAS_MIN`. Ante la duda (sin Maps, sin dirección) sale.
-- **No se regaña el día del gimnasio** (`_estuvo_en_gimnasio_hoy`): ni el motivo de días
-  sin entrenar del aviso diario ni `_regla_hueco_entreno` hablan si estás en el gimnasio
-  o hoy has pasado allí al menos `GIMNASIO_SESION_MIN`. El Watch no siempre registra el
+- **No se regaña el día del gimnasio** (`_estuvo_en_gimnasio_hoy`): `_regla_hueco_entreno` (el único que
+  habla de días sin entrenar desde el 2026-12-24) calla si estás en el gimnasio o si hoy has pasado allí al menos `GIMNASIO_SESION_MIN`. El Watch no siempre registra el
   entreno, o aún no lo ha sincronizado. Ante la duda, NO cuenta como ido: esto solo calla
   un reproche.
 - **Lo que se dispara al llegar y al salir** (todo por `_apuntar_aviso`, detrás de
@@ -1009,8 +1008,9 @@ está en la sección «Lugares» de `backend/main.py`, y la lógica pura del das
     sesión?», con «Apuntar sesión» (`GIMNASIO_SESION_HORAS`, con la fecha del aviso, y
     sin duplicar si ya hay una ese día) y «Entrené yo». **Estar allí no dice si
     entrenabas tú o entrenabas a alguien**, así que no se apunta nada solo; lo que sí se
-    sabe es cuándo no preguntar: ya hay una sesión apuntada hoy, o el Watch tiene un
-    entreno tuyo que empezó en ese rato. «Entrené yo» manda `LA_UTIL_`, no un «No»: es
+    sabe es cuándo no preguntar: ya hay una sesión apuntada hoy, el Watch tiene un
+    entreno tuyo que empezó en ese rato, o la agenda no tenía a esa hora un entrenamiento a
+    otra gente (`_daba_sesion`). «Entrené yo» manda `LA_UTIL_`, no un «No»: es
     una buena respuesta a una buena pregunta, y votarla en contra silenciaría la regla.
     Caduca a medianoche.
   - **Al salir de la uni** (`entrega_uni`): una entrega (`ENTREGAS_MARKER`) para hoy o
@@ -2128,9 +2128,47 @@ El marcador en directo del portal del alumnado es una página pública, sin logi
 casilla en blanco. `UpdatePanel1` es el Parking General, el de la tarjeta universitaria, y
 el que va en `frase`; `UpdatePanel2` es el de DBS.
 
-- Solo vuelven dos números: está en el teléfono, en las misiones y tras leer texto ajeno.
-- Si la web no contesta o cambia, lo dice; no se inventa una cifra ni guarda el error.
+- Solo vuelven números y horas, nunca el título de una clase (lo puede haber escrito otro):
+  está en el teléfono, en las misiones y tras leer texto ajeno.
+- Si la web no contesta o cambia, lo dice; no se inventa una cifra ni guarda el error. Un
+  marcador sin un solo dígito es «no lo sé», no «lleno».
 - 30 s de caché (`PARKING_DEUSTO_CACHE_S`).
+
+### Cuántas quedarán cuando llegue (2026-12-23)
+
+Lo preguntó tres veces en dos días, las tres antes de salir. Lo que le sirve no es cuántas
+hay, es cuántas habrá: «Quedan 84 plazas en el parking general de Deusto. A las 08:50 suelen
+quedar unas 10. Para encontrar sitio, salga antes de las 08:20.»
+
+**La cuenta** (`backend/parking.py`, sin red ni modelo) se puede hacer a mano: lo normal a esa
+hora (la mediana de los últimos 56 días comparables) más lo que hoy se aparta de lo normal,
+que pesa la mitad cada 90 minutos.
+
+- **La memoria**: el tick toma una muestra cada diez minutos, de 6:30 a 20:00 en días
+  lectivos, **en su hilo**, y la guarda en `PARKING_FICHERO` (`/datos-wa`, 120 días). Solo
+  lecturas buenas: con la web caída no hay muestra. Tras una hora seguida sin dato, un WARNING.
+- **Si el fichero no se deja leer, no se escribe encima**; si está roto, se aparta (`.roto`).
+- **Cuándo empieza a saber**: con **5 días de clase** medidos por la mañana. Con 3 del mismo
+  día de la semana, un martes se compara solo con los martes. Antes, da el dato de ahora y
+  dice cuántos días faltan.
+- **Lo que no cuenta**: fines de semana, festivos, del 24 de diciembre al 6 de enero, de
+  Jueves Santo a Lunes de Pascua, agosto y lo que diga `PARKING_SIN_CLASE`. Lo que no está
+  escrito en ningún sitio (un puente) se ve en los datos: un día que se mueve menos de la
+  mitad que los normales se descarta, y tras dos seguidos así no pronostica. También caen
+  ahí un marcador clavado y un cero suelto entre dos lecturas con sitio.
+- **Cuándo llega** (`_parking_llegada`): diez minutos antes de lo próximo que tenga hoy en el
+  campus; si va de camino, lo que diga el tráfico. En el campus es lo del calendario de clases
+  y los exámenes de Outlook sin sitio o con un aula; las entregas y lo que es en línea, no.
+- **Si el dato no da para un número, da un rango** («entre 5 y 40»): se mide pronosticando
+  cada día guardado con los demás.
+
+**Dónde lo dice**, siempre en lo que ya se decía: la respuesta de `parking_deusto` (que
+admite `hora`: «¿habrá sitio a las diez?»), el saludo de la llamada, el «Sal ya» de una clase
+o un examen (se añade al soltarlo, no al apuntarlo) y la línea de las clases del resumen. Las
+clases no tienen «Sal ya», que solo mira la agenda de Outlook: esos días lo dice el resumen.
+
+**Validado solo con meses inventados** (`error_medio` en `tests/backend/test_parking_pronostico.py`):
+saber si acierta de verdad pide semanas de muestras.
 
 
 ## El copiloto: `trafico` (2026-11-12)
@@ -2194,7 +2232,9 @@ sea seguro» y «que pueda vigilar las cámaras cuando yo se lo pida».
 
 - **Solo las de `CAMARAS`** (`nombre=camera.x,...`): las de fuera. Las de dentro (salón,
   recibidor, dormitorios, de Verisure) son también de la familia, y meterlas es decisión de
-  Mikel, a sabiendas, en esa variable.
+  Mikel, a sabiendas, en esa variable. **Otros nombres, con barras**
+  (`cocina/comedor=camera.x`): se pregunta por la habitación y no por la marca. Los nombres
+  que hay van en la descripción de la herramienta, para no gastar una vuelta en descubrirlos.
 - La foto la da HA (`/api/camera_proxy/<entidad>`), la describe el modelo de visión
   (`PC_VISION_MODELO` o `JARVIS_MODEL`, `detail: low`) y se suelta: no se guarda ni se
   escribe en el registro.
@@ -2294,3 +2334,83 @@ a su API.
   el HLS que ya sirve Home Assistant (`ha_hls.py` le pide la URL por websocket con su
   token, porque su RTSP pide la cuenta de la cámara y la C410 ni lo tiene); la C200 del
   salón, por el go2rtc de caja. El salón se detecta **sin fotos guardadas y sin avisos**.
+
+### No voy: `no_voy` (2026-12-24)
+
+«Esta semana no voy a clase, no cuentes con ellas» se lo dijo por teléfono el 2026-12-01, y
+Jarvis lo apuntó en su memoria. La memoria solo la lee el modelo: el backend seguía dándole por
+sentado en el aula, y en clase **se callan los avisos y no suena el teléfono**. Lo mismo con
+una actividad que se repite y deja en pausa. La lógica está en `backend/ausencias.py` (pura) y
+el enganche en «NO VOY» de `main.py`.
+
+- **Qué rellena el modelo**: `que` («clases», o el nombre de la asignatura o la cita como lo
+  dice), `desde` y `hasta`. Sin fechas, hasta que avise; con una sola, ese día. `vuelvo` lo
+  deshace, entero o por un trozo: «mañana sí voy» parte la pausa, y «mañana sí voy a Física»
+  deja la pausa con esa excepción. Sin `que`, dice lo que hay.
+- **Qué cambia**: el silencio de clase (`_en_clase`), la agenda de Jarvis (salen aparte, en
+  `no_va`), la de la voz y la tele, los huecos, el resumen, el pre-mortem, el parking, el «Sal
+  ya» y la alarma del entreno. El calendario **no se toca** y el dashboard lo sigue pintando.
+- **Los exámenes y las entregas cuentan siempre**, salvo que nombre el examen.
+- **Si consta en la uni a la hora de una clase a la que no iba, es que ha ido**: vuelve el
+  silencio. Es la red por si se olvida de decir que ya va.
+- **El nombre se busca en el calendario.** Si es el título entero de algo, es eso y no lo que lo
+  contenga («Entrenamiento» no es «Entrenamiento gente»). Si no hay nada que se llame así, no
+  apunta nada y devuelve lo que hay, por si se oyó mal.
+- **Dónde vive**: `AUSENCIAS_FICHERO`, en el volumen del backend, sin migración. Si el fichero
+  no se deja leer, todo cuenta y no se escribe encima. Lo que caduca se va solo.
+- **Lo apuntado antes con `recordar` no se convierte**: hay que decirlo una vez.
+
+**«Día no lectivo» no es una clase.** La universidad lo mete en el calendario de clases de 8:00
+a 19:00, y el 23 y el 24 de diciembre de 2026 el backend retuvo los avisos y calló el teléfono
+once horas al día. `_clases_entre` lo entrega como evento de todo el día
+(`ausencias.dia_sin_clase`: no lectivo, festivo, vacaciones, sin clase).
+
+La agenda marca además las clases con `clase: true`, para «¿qué tengo aparte de las clases?».
+
+### Cuando pase algo en casa: `casa_cuando` (2026-12-23)
+
+«Según se abra la puerta de garaje, quiero que me recuerdes que tome la pastilla» (por
+teléfono, el 2026-12-12; Jarvis no podía). Lo mismo que `camaras_cuando`, con cualquier
+aparato de Home Assistant: una puerta, una luz, un enchufe, la tele, la lavadora, un
+termostato. La lógica está en `backend/casa_cuando.py` (pura, salvo el WebSocket) y el
+enganche en «CUANDO PASE ALGO EN CASA» de `main.py`.
+
+- **Qué rellena el modelo**: el aparato **como lo dice él** (o su id), UNA condición
+  (`pasa_a` un estado, `supera` o `baja_de` un número), `minutos` si tiene que llevar un rato
+  así, `hacer` (avisar, llamar o casa), `texto`, `veces` y `horas`. Los estados se dicen en
+  español y el backend los traduce para ese aparato; así sabe que «abrir» es cosa del sensor
+  de la puerta y no de su pila, su relé o su botón, que se llaman igual. Si encajan varios,
+  vuelve con los candidatos.
+- **Con qué retraso salta**: décimas de segundo, más lo que tarde la notificación. Un hilo
+  (`casa-cuando`) mira las entidades de las órdenes vivas cada `CASA_CUANDO_CADA_SEG` (5 s) y
+  un WebSocket a HA (`subscribe_entities`, solo esas entidades) lo despierta en cuanto
+  cambian. **El WebSocket no decide nada**: si se cae, llega como mucho 5 s después. Sin
+  órdenes no hay ni hilo ni conexión. Tras un reinicio lo levanta el tick de las alarmas (hasta
+  un minuto). Por eso no hace falta ninguna automatización en HA, que habría que escribir y
+  recargar allí por cada orden.
+- **Salta un cambio, no un estado.** Si ya estaba abierta al decirlo, tiene que cerrarse y
+  volver a abrirse (y lo dice). `unavailable` y `unknown` no cuentan: un sensor que vuelve de
+  quedarse sin red no ha abierto nada. Con `minutos` y un estado, el rato que ya llevaba así
+  cuenta; con un número no, porque el enchufe de la lavadora parada ya está por debajo de 5 W.
+- **Una vez es una vez.** La orden se borra ANTES de actuar. Lo último visto (`marca`) va
+  guardado con ella, así que tras un reinicio, o si la puerta se abrió y se cerró entre dos
+  miradas, lo que falta se le pregunta al histórico de HA. Si se entera más de 15 minutos
+  tarde, avisa con la hora real, pero **ya no mueve la casa ni llama**.
+- **Cuánto dura**: una semana si es de una vez, sin fecha si es `siempre` (5 minutos como poco
+  entre dos disparos), o las `horas` que diga (máximo un año). Caduca en silencio.
+- **Lo que no se deja puesto**: lo que en casa se confirma (`_frigate_casa_rechazo`: alarma,
+  garaje, cerraduras, persianas), al crearla y otra vez al saltar. Tampoco se vigila lo de la
+  familia (`_CASA_PRIVADO`) ni los Echo: de los `media_player`, solo las teles.
+- **Un sensor mudo se dice.** Al crearla se miran 14 días de histórico: si una puerta o un
+  detector de movimiento no ha dado esa señal ni una vez, la orden **no se arma** y vuelve con
+  otra señal (otro sensor parecido que sí informe, `recordarme_en_un_lugar`, `camaras_cuando`).
+  Si la quiere igual, `aunque_no_informe`. Lo que es normal que calle (humo, un umbral raro) sí
+  se arma, avisando. Y si la pila del sensor está al 20 % o menos, también lo dice. El de la
+  puerta del garaje estuvo mudo hasta el 2026-11-15; desde entonces informa a diario.
+- **Dónde vive**: `reglas_usuario`, plantilla `casa` (sin migración: la tabla ya existe). Sale
+  en `mis_reglas`, se quita con `quitar_regla`, cuenta para `REGLAS_USUARIO_MAX`, y
+  `proponer_regla` no puede crearla. Al acabar se borra la fila, no se apaga: las apagadas
+  seguirían contando para el tope.
+- **Sin confirmar**, porque la orden es suya. Tras leer texto ajeno solo vale si su mensaje la
+  pide (`_AJENO_SI_LO_PIDES`: una condición Y algo que le pase a un aparato). Desde una misión,
+  nunca. En el teléfono está en `_MCP_SERVIDOR_ACCIONES`.

@@ -158,6 +158,8 @@ Ficheros clave:
 | `src/components/Dashboard.jsx` | TODA la UI (~9.700 líneas, un componente principal + subcomponentes en el mismo fichero) |
 | `src/components/dev/` | La zona de desarrollo (`docs/ZONA_DEV.md`), una pestaña por fichero. **Excepción a la regla de "toda la UI en `Dashboard.jsx`"**: no es un widget, es otra aplicación dentro de la aplicación |
 | `src/components/jarvis/JarvisHUD.jsx` | La vista de Jarvis a pantalla completa (el HUD: reactor, conversación y telemetría). **La otra excepción**, por lo mismo que la zona dev: se carga en diferido y no es un widget. No tiene estado propio de la conversación: usa el de la tarjeta de Jarvis. Ver «La vista a pantalla completa» en `docs/JARVIS.md` |
+| `src/components/ventanas/` | Las ventanas que se abren encima del dashboard (ajustes, análisis de salud, evento, entrega, streaming). **Otra excepción**, y por peso, no por orden: no se ven al abrir, así que van en un trozo que se baja en reposo. El estado sigue en `Dashboard.jsx`. Ver «PWA y carga inicial» en `docs/FRONTEND.md` |
+| `src/lib/perezoso.js` | `perezoso()` (el `lazy` de las ventanas, con precarga y reintento), `conReintento()` (un `import()` que se puede repetir) y `enReposo()` |
 | `src/lib/api.js` | Cómo se habla con el backend (`API`, `authHeaders`, `jsonHeaders`, `apiFetch`). Único sitio que toca el esquema de autenticación del cliente |
 | `src/lib/dev.js` | La lógica de la zona dev: estilos, lectura del estado del sistema y el resumen de una línea que enseña el panel ⚙ |
 | `src/lib/helpers.js` | Helpers puros del frontend (fechas, `sleepHours`/`sleepBreakdown`/`sleepScore`, recovery). **La lógica pura nueva va aquí, no en Dashboard.jsx** |
@@ -217,11 +219,16 @@ Ficheros clave:
 | `backend/check_config.py` | Comprueba que la configuración del backend está completa |
 | `backend/boveda.py` | El diario de la bóveda de Obsidian **sin modelo**: lógica pura con una lista blanca de hechos (`HECHOS_PERMITIDOS`), escritura atómica y rutas que no salen de la bóveda. Escrito y **sin enganchar**: el diario que corre lo escribe Codex. Ver «El diario de la bóveda» en `docs/JARVIS.md` |
 | `backend/anticipa.py` | La lógica pura de la anticipación: qué se apunta, qué es un patrón, la confianza y cuándo toca sugerir. Sin red ni reloj; el enganche está en `main.py`. Ver `docs/JARVIS_ANTICIPA.md` |
-| `backend/llamada.py` | La lógica pura de las mejoras de la llamada del 2026-12-21: el lote de encargos con un solo sí y el saludo que adivina a qué llama (candidatos, costumbres, cuándo callarse). El enganche, en «LA LLAMADA, A MÁS» de `main.py`. Ver `docs/LLAMADAS_PLUS.md` |
+| `backend/llamada.py` | La lógica pura de las mejoras de la llamada del 2026-12-21: el lote de encargos con un solo sí y el saludo que adivina a qué llama (candidatos, costumbres, cuándo callarse); y el atajo del parche 61, qué se puede contestar al acabar una herramienta sin otra vuelta del modelo. El enganche, en «LA LLAMADA, A MÁS» de `main.py`. Ver `docs/LLAMADAS_PLUS.md` |
 | `backend/limpieza.py` | La lógica pura de la limpieza del disco de las pelis: qué se propone borrar, por qué y qué protege (a medias, favoritos, para ver). Sin red ni reloj; el enganche (`pelis_limpieza`, `pelis_limpiar`) está en `main.py`. Ver `docs/PELIS.md` |
 | `backend/friccion.py` | La lógica pura de la fricción: los detectores de roces de un turno (repetirse, corregir, «no me has contestado», herramienta rota, lento, botón de más), el momento que se guarda y cómo un roce se convierte en caso de examen. El enganche está en `main.py` («FRICCIÓN») y la noche en `evals/friccion_noche.{py,sh}`. Ver «Fricción» en `docs/EVALS.md` |
 | `backend/premortem.py` | La lógica pura del pre-mortem del día: las reglas que cruzan calendario, trayectos, lluvia, sueño, baterías, WhatsApp y tareas, y la acción que propone cada riesgo. Sin red ni reloj; el enganche está en «PRE-MORTEM DEL DÍA» de `main.py`. Ver `docs/PREMORTEM.md` |
+| `backend/medidor.py` | Las cuentas de rendimiento (cada ruta, cada llamada de salida, cada paso del tick) que enseña `GET /dev/rendimiento`. Sin red ni reloj, y sin URLs en las claves. Ver `docs/BACKEND_PATRONES.md` |
+| `backend/parking.py` | La lógica pura del pronóstico del parking de Deusto: qué días son comparables, las plazas que quedarán a una hora, cuándo se llena y cómo se dice. Sin red ni reloj; el enganche está en «EL PARKING, ADIVINADO» de `main.py`. Ver «El parking de Deusto» en `docs/JARVIS.md` |
+| `backend/ausencias.py` | «No voy a clase», «la piscina, en pausa» (`no_voy`): a qué no va y durante cuánto, la excepción («mañana sí»), y qué cosas del calendario de clases no son clases («Día no lectivo»). Sin red ni reloj; el enganche está en «NO VOY» de `main.py`. Ver «No voy» en `docs/JARVIS.md` |
 | `backend/recordar.py` | La lógica pura de los recordatorios por sitio o por persona: a quién se refiere un nombre (dos «Erik» se preguntan), si un suceso encaja, una vez o cada vez, la caducidad y qué se dice. Sin red ni reloj; el enganche está en `main.py`. Ver «Recordatorios por sitio o por persona» en `docs/JARVIS.md` |
+| `backend/casa_cuando.py` | «Cuando pase X en casa, haz Y» (`casa_cuando`): qué aparato es el que nombra, qué estado cuenta, la máquina de estados de cada orden, el vigía y el WebSocket a Home Assistant que lo despierta. El enganche está en «CUANDO PASE ALGO EN CASA» de `main.py`. Ver «Cuando pase algo en casa» en `docs/JARVIS.md` |
+| `backend/ventas.py` | «Véndamelo»: de unas fotos por Telegram a un anuncio de segunda mano. La ficha, la única pregunta, los precios (los calcula el código, no el modelo), el anuncio sin lo que no consta, la tarea que casa y el empujón. Sin nada del backend dentro: lo que sale a la red se lo pasa «VÉNDAMELO» de `main.py`. Ver `docs/VENDER.md` |
 | `backend/nucleo_seguridad.json` | **El núcleo de seguridad: solo lo cambia Mikel, a mano.** Qué puede sugerir Jarvis por un patrón, qué es irreversible y qué rutas y símbolos no puede tocar un parche suyo. Jarvis lo lee; ninguna herramienta lo escribe |
 | `espejo/` | El espejo de parches (`docs/JARVIS_PARCHES_ESPEJO.md`): `espejo.py` (la puerta, el informe y el rastro), `espejo.sh` y `comparar.py` (las pruebas en una copia sin red, EN `caja`) y `canario.sh` (encender un parche un día y apagarlo solo si falla) |
 
@@ -263,6 +270,7 @@ arquitectura, invariantes del backend, despliegue y convenciones. Lo demás:
 | `docs/ESCRITORIO.md` | El Jarvis de escritorio (`agent/escritorio.py`): el reactor junto a la barra de tareas y Ctrl + Alt para hablar, sobre el oído, el turno y la voz de siempre. Por qué AltGr no cuenta y dónde vive la sesión |
 | `docs/PELIS.md` | Radarr, Sonarr y Prowlarr en Jarvis: pedir películas y series (por temporadas) y borrarlas (con botón), cómo van las descargas, y mirar, probar y arreglar los indexadores. Por qué borrar no quita la película de Radarr y por qué el 400 de las pruebas no es un error |
 | `docs/TELEGRAM.md` | Jarvis por Telegram: el webhook y sus tres llaves, la ventana corta de conversación en memoria (y por qué no es una tabla), las notas de voz con Fish delante, los botones Sí/No y el formato. **Empieza con el parte de la noche del 2026-10-24** |
+| `docs/VENDER.md` | «Véndeme esto»: fotos por Telegram y vuelve el anuncio hecho, con tres precios y sus referencias. La única pregunta, por qué las cifras no las pone el modelo, qué se quita de un anuncio, la lista de ventas y su único empujón de precio. Ni publica ni habla con compradores. **Nace apagado** (`VENTAS`) |
 | `docs/WHATSAPP.md` | WhatsApp en Jarvis: leer tus chats y enviar (con botón o con el sí hablado) por el puente de `caja`. Por qué el texto no sale de `caja`, por qué solo se envía a quien ya tienes y por qué por teléfono los mensajes los lee la llamada y no Claude, que tiene shell |
 | `docs/JARVIS_PERSONA.md` | **Antes de tocar cómo habla Jarvis.** El personaje (J.A.R.V.I.S. de Iron Man: «señor», de usted, autónomo, anticipa) y sus tres copias —backend, teléfono y Claude Code en el PC—, que se cambian juntas |
 | `docs/TESTS.md` | Antes de escribir tests: cómo está montado cada suite y sus trampas conocidas |
@@ -540,10 +548,12 @@ moraleja de este fichero entero.
 
 - No crees componentes en ficheros nuevos "por organizar": el proyecto es una sola
   persona y un solo fichero de UI a propósito. Extrae solo lógica pura a `src/lib/`.
-  - **La excepción, y la única, es `src/components/dev/`** (la zona de desarrollo). La
+  - **La excepción grande es `src/components/dev/`** (la zona de desarrollo). La
     regla existe para que un widget no acabe en un fichero suelto; aquello no es un
     widget sino una aplicación aparte de varios miles de líneas que ninguna sesión que
     venga a tocar el dashboard necesita cargar. Ver `docs/ZONA_DEV.md`.
+  - **Y `src/components/ventanas/`**, por lo que pesa la carga inicial: solo entra lo que no
+    se ve al abrir el dashboard. Un widget sigue yendo en `Dashboard.jsx`.
 - No toques `agent/agent.py` esperando poder probarlo: requiere un PC Windows real.
 - No conviertas los endpoints de servicio (HA/salud) a JWT: los clientes son
   integraciones ya desplegadas (HA, iOS Shortcuts) que solo saben mandar un token fijo.

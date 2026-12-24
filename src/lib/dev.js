@@ -719,6 +719,12 @@ export function estadoRegla(r) {
              texto: `silenciada${r.silenciada_desde ? ` ${desdeHace(r.silenciada_desde)}` : ""}` };
   }
   if (!r.enviados) return { tono: "muted", texto: "no ha mandado nada en la ventana" };
+  // Solo lo que pregunta se puede ignorar; lo que informa no pide respuesta.
+  if (r.pregunta && !r.no_utiles) {
+    return { tono: r.contestados ? "green" : "muted",
+             texto: r.contestados ? `${r.contestados} de ${r.enviados} contestados`
+                                  : `${r.enviados} sin contestar ninguno` };
+  }
   if (!r.utiles && !r.no_utiles) {
     return { tono: "muted", texto: `${r.enviados} ${r.enviados === 1 ? "aviso" : "avisos"}, ninguno votado` };
   }
@@ -726,6 +732,14 @@ export function estadoRegla(r) {
     tono:  r.no_utiles > r.utiles ? "accent" : "green",
     texto: `${r.utiles} útiles / ${r.no_utiles} no · ${r.sin_votar} sin votar`,
   };
+}
+
+// Cómo acabaron las llamadas de un motivo. Colgar tras oír el mensaje entero no es
+// ignorarla: ya tenías la información.
+export function textoLlamadas(cuenta) {
+  const nombres = [["hablada", "con conversación"], ["oida", "oída entera"],
+                   ["a_medias", "colgada a medias"], ["sin_coger", "sin coger"], ["fallo", "fallida"]];
+  return nombres.filter(([k]) => cuenta?.[k]).map(([k, n]) => `${cuenta[k]} ${n}`).join(" · ");
 }
 
 // Que una regla, además de avisar al móvil, te llame por teléfono (`docs/LLAMADAS.md`).

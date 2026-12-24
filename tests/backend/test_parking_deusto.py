@@ -77,7 +77,7 @@ def test_el_error_no_se_guarda_en_la_cache(mock_requests):
 
 def test_esta_donde_tiene_que_estar():
     h = main._JARVIS_HERRAMIENTAS["parking_deusto"]
-    assert h["confirmar"] is False and h["parametros"] == {}
+    assert h["confirmar"] is False and list(h["parametros"]) == ["hora"]
     assert "parking_deusto" in main._MCP_SERVIDOR_SOLO_LECTURA      # por teléfono
     assert "parking_deusto" in main._TRAS_AJENO_SE_PUEDE            # tras leer un WhatsApp
     assert "parking_deusto" in main._MISION_LEER

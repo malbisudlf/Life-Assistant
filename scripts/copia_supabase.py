@@ -126,6 +126,9 @@ TABLAS = (
     # que se rearma sola, escrita a mano como un recordatorio: sin copia, una restauración
     # las borraba sin avisar.
     ("alarmas",               "cuando,id",               False,       None),
+    # Lo que tienes en venta y por cuánto se vendió: el anuncio y el precio final no se
+    # pueden reconstruir.
+    ("jarvis_ventas",         "creada,id",               False,       None),
 )
 
 # Las tablas que no se copian, con nombre (el porqué, en el comentario de arriba). La

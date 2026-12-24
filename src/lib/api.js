@@ -3,8 +3,10 @@
 // DOS sitios que saben cómo se autentica el cliente, y el día que cambie el esquema uno
 // de los dos se queda atrás sin avisar.
 
+import { API_POR_DEFECTO } from "./apiPorDefecto";
+
 // Configuración de instancia (kit self-hosted): se personaliza con variables VITE_* en Vercel/.env
-export const API = import.meta.env.VITE_API_URL || "https://api.lifeassistantbackend.bid";
+export const API = import.meta.env.VITE_API_URL || API_POR_DEFECTO;
 
 // Cabeceras de una llamada autenticada. El token se lee en el momento y no se captura
 // en un closure: si la sesión se renueva a mitad de una pantalla, la siguiente llamada

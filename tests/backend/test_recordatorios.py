@@ -38,6 +38,20 @@ class TestApuntarRecordatorio:
         # Se guarda en UTC: la hora local es de quien la dice, no de la base de datos.
         assert guardado["cuando"].endswith("+00:00")
 
+    @pytest.mark.parametrize("dia, hora, utc", [
+        ("2099-12-25", "09:00", "2099-12-25T08:00:00+00:00"),
+        ("2099-12-25", "00:20", "2099-12-24T23:20:00+00:00"),   # recién pasada la medianoche
+        ("2099-07-10", "00:30", "2099-07-09T22:30:00+00:00")])
+    def test_el_dia_que_se_pide_es_el_que_se_dice_y_el_que_se_lista(self, mock_requests, dia, hora, utc):
+        """El 2026-12-24 el simulador acusó a Jarvis de apuntar el sábado lo pedido para el
+        viernes. Era el simulador; esto es lo que demuestra que por aquí no puede pasar."""
+        mock_requests.add("POST", "jarvis_recordatorios", FakeResponse([{"id": "r-1"}]))
+        assert main._j_recordarme("entregar el trabajo", dia, hora)["cuando"] == f"{dia} {hora}"
+        guardado = mock_requests.called("POST", "jarvis_recordatorios")[0][2]["json"]["cuando"]
+        assert guardado == utc
+        mock_requests.add("GET", "jarvis_recordatorios", FakeResponse([{"id": "r-1", "cuando": guardado, "texto": "x"}]))
+        assert main._j_mis_recordatorios()["recordatorios"][0]["cuando"] == f"{dia} {hora}"
+
     def test_rechaza_una_hora_que_ya_paso(self, mock_requests):
         r = main._j_recordarme("tarde", "2020-01-01", "09:00")
         assert r["ok"] is False
@@ -1123,6 +1137,9 @@ class TestVigencia:
                 return self.eventos
             return {"events": self.eventos}
         monkeypatch.setattr(main, "get_events", _get_events)
+        # «¿Está en clase o en un examen?» lee aparte, con su caché de diez minutos: aquí se
+        # cuentan las lecturas de la vigencia.
+        main._clases_hoy.update(ts=main.time.time(), eventos=[])
 
         def _notificar(titulo, texto, **kw):
             self.enviados.append({"texto": texto, **kw})

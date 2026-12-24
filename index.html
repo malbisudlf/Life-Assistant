@@ -6,6 +6,14 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <title>Life Assistant</title>
 
+    <!-- Las fuentes. Iban como @import dentro de un <style> que creaba React: no se pedían
+         hasta tener el JavaScript bajado y ejecutado, y la hoja y los ficheros en cascada.
+         media="print" + onload para que no bloqueen el primer pintado si Google tarda. -->
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link rel="stylesheet" media="print" onload="this.media='all'"
+      href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=DM+Sans:wght@300;400;500&display=swap" />
+
     <!-- PWA -->
     <link rel="manifest" href="/manifest.webmanifest" />
     <meta name="theme-color" content="#0e0f11" />

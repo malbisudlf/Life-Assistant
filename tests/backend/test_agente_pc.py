@@ -16,6 +16,7 @@ existe fuera de ese PC.
 """
 import ast
 import importlib.util
+import inspect
 import logging
 import sys
 import types
@@ -102,9 +103,10 @@ class TestAludUrlPermitida:
         assert not permitida(url)
 
 
-def _funcion(ruta, nombre):
-    arbol = ast.parse(Path(ruta).read_text(encoding="utf-8-sig"))  # main.py lleva BOM
-    return next(n for n in arbol.body if isinstance(n, ast.FunctionDef) and n.name == nombre)
+def _funcion(funcion):
+    """El AST de una función ya importada. Solo el de ella: analizar `main.py` entero para
+    quedarse con una eran varios segundos, el test más lento de toda la batería."""
+    return ast.parse(inspect.getsource(funcion)).body[0]
 
 
 def _cuerpo_sin_docstring(nodo):
@@ -120,9 +122,9 @@ class TestLasDosCopiasDicenLoMismo:
     """El backend valida al extraer y al dar de alta el job; el agente, antes de abrir
     Edge. Si una copia se arregla y la otra no, el agujero sigue abierto en la otra."""
 
-    def test_mismo_cuerpo(self):
-        assert (_cuerpo_sin_docstring(_funcion(main.__file__, "alud_url_permitida"))
-                == _cuerpo_sin_docstring(_funcion(RUTA_AGENTE, "alud_url_permitida")))
+    def test_mismo_cuerpo(self, agente):
+        assert (_cuerpo_sin_docstring(_funcion(main.alud_url_permitida))
+                == _cuerpo_sin_docstring(_funcion(agente.alud_url_permitida)))
 
     def test_mismo_patron_de_host(self, agente):
         assert agente._ALUD_HOST_RE.pattern == main._ALUD_HOST_RE.pattern

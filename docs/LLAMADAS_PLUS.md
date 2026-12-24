@@ -36,6 +36,38 @@ agrupadas y pregunta «¿Todo?».
 - **Corregirlo es otro lote entero**; el anterior se retira solo (`_lote_relevar`), para que
   su botón no quede en el móvil a un toque de hacerlo dos veces.
 
+## Los nombres (2026-12-24)
+
+El roce que más se repetía en las llamadas de verdad: en 7 de 49 (del 21 de noviembre al 24 de
+diciembre) hubo que buscar a alguien dos o más veces, o Jarvis dijo que no estaba y sí estaba. El
+puente de WhatsApp solo busca un trozo seguido de texto, y los contactos, palabras exactas.
+
+`backend/nombres_voz.py`, con dos escalones que no se mezclan:
+
+1. **Encaja**: todas las palabras, en cualquier orden, sin tildes, o escritas de otra forma que
+   suena igual («Eric» y «Erik»). Es él.
+2. **Se parece**: solo si no hay nadie en el primero. Va marcado y se pregunta.
+
+| Dónde | Qué hace con lo que solo se parece |
+|---|---|
+| `whatsapp_chats` | Lo devuelve con una nota: dile el nombre y pregúntale. Todo en una llamada |
+| `llamar_a_alguien` | Si suena claro (0,80) y es uno solo, va en la pregunta: «¿Llamo a X?» |
+| «Ponme con X» | Ahí no hay pregunta: «No encuentro a X, señor. ¿Será Y?», y su sí vale 90 s |
+| `recado_encargar`, `recordarme_con_alguien` | Nunca adivinan; el recado dice a quién se parece |
+
+Con media agenda sin leer (iCloud caído) o si lo dicho suena a un vetado (`TERCEROS_NUNCA`), nadie
+se parece a nadie: sería ofrecerle a otro.
+
+Los grupos se dicen ya por su nombre (limpio y en cuatro palabras, `_wa_nombre_seguro`). «El grupo
+que encaja con «X»» era de cuando la sesión del teléfono tenía terminal, y Mikel no podía saber
+cuál se había encontrado.
+
+**Medido** el 2026-12-24 con el simulador, contra lo que había en producción: los seis casos fijos sacados
+de estos roces, cuatro veces cada uno, pasan de 9 a 24 de 24 y el turno mediano de 3,8 a 2,5 s (con el
+parche 61 puesto). Las tres noches improvisadas, dos veces, se quedan casi igual: de 13 a 14 de 16.
+De los dos que fallan, uno es del caso (pide «el viernes, no mañana» y mañana era viernes) y el otro
+no: con «manda a Ane que hoy no llego al estudio» preguntó a qué no llegaba.
+
 ## Audios de WhatsApp de verdad
 
 Mandar una frase dependía de que el oído la entendiera. Un audio no: va **su voz**.
@@ -68,7 +100,7 @@ Al entrar la llamada se piden a la vez el contexto de Claude y el saludo. Si el 
 |---|---|---|
 | `perdida` | Jarvis le llamó hace menos de 30 min y no lo cogió | Lo que quería decirle |
 | `garaje` | El móvil está a la puerta y no consta que lleve rato en casa, con la puerta cerrada | «Bienvenido, señor. ¿Abro la puerta del garaje?» |
-| `parking` | Laborable de 7:30 a 16:00, fuera de casa y de la uni, a menos de 8 km de Deusto | Las plazas libres |
+| `parking` | Laborable de 7:30 a 16:00, fuera de casa y de la uni, a menos de 8 km de Deusto | Las plazas libres y, si ya se sabe, las que habrá al llegar |
 | `habito:…` | Tres llamadas o más empezadas igual, en el mismo sitio y franja, y el 60 % de ellas | Lo siguiente de la agenda, o el parking |
 
 - **Lo que abre algo pregunta.** El garaje pasa por la misma propuesta y el mismo sí de siempre.
@@ -127,6 +159,7 @@ probarlo, y esa cifra es la que dirá si sirve.
 | Dónde | Variable | Qué apaga |
 |---|---|---|
 | `backend.env` | `SALUDO=0` | Adivinar a qué llama (el tono bajo de madrugada sigue) |
+| `backend.env` | `TELEFONO_ATAJO=0` | Contestar al acabar la herramienta (parche 61, en `telefono/PARCHES.md`) |
 | `~/.claude-phone/.env` | `SALUDO=0`, `DICTADO=0`, `TONOS=0`, `CORPUS=0` | Cada cosa en la llamada |
 | `~/.claude-phone/.env` | `FONDO_MS=0` | Soltar solo los turnos largos (`⏳ APARTE` sigue) |
 

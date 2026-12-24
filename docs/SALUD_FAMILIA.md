@@ -99,6 +99,11 @@ madre.
 5. Una automatización personal de Atajos que lo lance varias veces al día. iOS no
    garantiza el segundo plano: es la misma pega que con lo de Mikel (`docs/SALUD.md`).
 
+6. **Los envíos vacíos** (400, «cuerpo VACÍO (0 bytes)») son ejecuciones con el iPhone
+   bloqueado, y no se pierde nada mientras haya otras con datos el mismo día. Para quitarlos,
+   el paso 2 de «Cómo se arregla en el iPhone» de `docs/SALUD.md`; y para que alguna acierte
+   seguro, el paso 1 con una app que esa persona abra todos los días.
+
 **Para comprobarlo**, añade «Mostrar resultado» después de cada «Obtener contenido de URL»
 y ejecútalo a mano. Lo que se ve:
 

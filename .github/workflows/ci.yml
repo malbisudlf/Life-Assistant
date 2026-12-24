@@ -55,10 +55,13 @@ jobs:
       - name: Instalar dependencias
         # numpy y aiohttp no son del backend: son de los servicios de jacobo (la huella de
         # voz y el buscador de la vida, con su búsqueda por significado).
-        run: pip install -r backend/requirements.txt pytest numpy aiohttp==3.12.15
+        # pytest-xdist es solo del CI: en local la batería corre igual sin él.
+        run: pip install -r backend/requirements.txt pytest pytest-xdist numpy aiohttp==3.12.15
       - name: Tests
         # conftest.py define las variables de entorno simuladas: no hacen falta secretos.
-        run: python -m pytest tests/backend -q
+        # `-n auto`: un proceso por núcleo del runner (cuatro). En serie eran 46 s de
+        # mediana y este job era el que marcaba lo que tarda el CI entero.
+        run: python -m pytest tests/backend -q -n auto
       - name: Tests del taller de Qwen
         # Las partes puras del taller (taller/README.md); cada test importa su módulo suelto.
         run: python -m pytest taller -q -p no:cacheprovider
@@ -100,23 +103,47 @@ jobs:
       - name: Instalar Chromium
         # Solo Chromium: los otros navegadores triplican el tiempo de instalación y
         # aquí no aportan — lo que se prueba es que la app arranca y pinta.
+        # Sin `--with-deps`: eso es apt, y si hace falta lo decide el paso de abajo.
         if: steps.cache-playwright.outputs.cache-hit != 'true'
-        # Descarga el navegador Y pasa por el mismo apt que el paso de abajo.
         timeout-minutes: 10
-        run: npx playwright install --with-deps chromium
-      - name: Dependencias del sistema de Chromium
-        # La caché guarda el navegador, no las librerías del sistema que necesita: esas
-        # viven fuera de ~/.cache y el runner nace limpio en cada ejecución.
-        if: steps.cache-playwright.outputs.cache-hit == 'true'
+        run: npx playwright install chromium
+      - name: ¿Arranca Chromium con lo que trae el runner?
+        # Aquí había un `playwright install-deps` en cada push: un apt-get contra los
+        # mirrors de Ubuntu que casi siempre tardaba 11 s, el 2026-12-22 casi cinco minutos
+        # (22 MB a 78 kB/s) y entre el 27/10 y el 11/11 tumbó siete runs. Y no servía de
+        # nada: el runner ya trae todas las librerías de Chromium (lleva Chrome instalado),
+        # así que lo que se bajaba eran fuentes japonesas, chinas, tailandesas y cirílicas
+        # que ningún test mira. Ahora se arranca el navegador de verdad y solo si no puede
+        # se va a apt.
+        # Por qué no lo demás: el contenedor de Playwright son 949 MB que bajar en cada run
+        # y su versión habría que llevarla a mano a la par de package-lock.json; y el Chrome
+        # del runner se actualiza solo, sin avisar, y no es el que espera Playwright.
+        id: chromium
+        timeout-minutes: 3
+        run: |
+          if timeout 60 node tests/e2e/chromium_arranca.js; then
+            echo "arranca=si" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning title=E2E::Chromium no arranca con lo que trae el runner; se instalan sus dependencias por apt."
+          fi
+      - name: Dependencias del sistema de Chromium (plan B)
+        # Con `!= 'si'` y no `== 'no'`: ante la duda se instala. Nunca «va sin dependencias».
+        if: steps.chromium.outputs.arranca != 'si'
         # Es un apt-get contra los mirrors de Ubuntu: tarda segundos o no termina nunca.
         # Cada intento tiene su tope y se reintenta: el 2026-10-27 un mirror lento
         # (21 MB en más de cinco minutos) tumbó el CI de main sin que el código tuviera
-        # nada que ver. Si los tres fallan, falla el paso: nunca «va sin dependencias».
+        # nada que ver. Si los tres fallan, falla el paso.
         timeout-minutes: 20
         run: |
           for intento in 1 2 3; do
-            timeout 180 npx playwright install-deps chromium && exit 0
-            echo "Intento $intento fallido, reintentando"
+            if timeout 180 npx playwright install-deps chromium; then
+              # Instalado no es arreglado: si sigue sin arrancar, el fallo sale aquí y con
+              # su motivo, no disfrazado de test roto.
+              timeout 60 node tests/e2e/chromium_arranca.js
+              exit
+            fi
+            echo "Intento $intento fallido"
+            [ "$intento" = 3 ] && break
             # El timeout mata npx pero no el apt-get que lanzó: queda huérfano con el
             # bloqueo de dpkg y los reintentos fallaban al instante (CI de main,
             # 2026-11-05). Se espera a que termine, con tope, antes de volver a probar.
@@ -127,6 +154,9 @@ jobs:
               sudo fuser /var/lib/dpkg/lock-frontend /var/lib/apt/lists/lock >/dev/null 2>&1 || break
               sleep 5
             done
+            # Y una pausa creciente: aquel día el DNS del runner estuvo caído más que los
+            # tres intentos seguidos, y reintentar sin respiro no le daba tiempo a volver.
+            sleep $((intento * 45))
           done
           exit 1
       - name: Tests end-to-end

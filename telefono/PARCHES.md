@@ -2640,6 +2640,107 @@ sudo systemctl restart claude-phone-api      # o matar el PID de claude-api-serv
 
 Vuelta atrás: los `.bak-p60`, o `CLAUDE_ESFUERZO=` (vacío) en el servicio.
 
+## El parche 61: contestar al acabar la herramienta (2026-12-23)
+
+`telefono/parche-61.diff`, solo el `claude-api-server` (`atajo.js`, nuevo; `sesion-viva.js` y
+`server.js`), más el backend y el RUNBOOK. No hay que reconstruir la voice-app. **Escrito y
+medido, sin aplicar.**
+
+**Dónde se va el tiempo de Claude** (156 frases de Mikel en 45 días, de las transcripciones de
+`caja`; segundos dentro de la sesión, sin oído ni voz):
+
+| Turno | Cuántos | Media | Mediana | p90 |
+|---|---|---|---|---|
+| Sin herramienta | 69 | 1,6 | — | — |
+| Con herramienta | 87 | 4,3 | — | — |
+| · decidir y pedirla | | 1,7 | | |
+| · lo de en medio (herramientas y otras vueltas) | | 1,1 | | |
+| · **redactar con el resultado** | | **1,55** | | |
+| Todos | 156 | 3,1 | 2,4 | 5,5 |
+
+La caché ya cubre el 98,9 % de lo que lee desde el segundo turno, y el precalentado tarda lo
+mismo con el prefijo en caché (1,0 s) que sin él (1,1 s): **lo que pesa son las vueltas, no lo
+que lee.** Y la segunda, muchas veces, redacta algo que ya se sabía: «De acuerdo.» al proponer,
+o «Hecho, señor: alarma a las seis.».
+
+**Lo que hace:**
+
+- **El backend** añade por teléfono un argumento opcional a 25 herramientas (`atajo_parametro`
+  en `backend/llamada.py`): `decir_al_acabar` (la frase) en las que se hacen al momento, y
+  `es_todo` en las que se confirman y en `parking_deusto`. Lo pone el modelo solo si con esa
+  herramienta queda atendido TODO lo pedido: no hay regla sobre la frase que sepa eso (la que
+  se probó, buscar «y», «además»…, perdía un tercio de los casos). El argumento se quita
+  antes de la frontera, la propuesta y la herramienta, y si el resultado es bueno **del todo**
+  vuelve con `atajo: {decir, confirmar?}`. Con un `motivo`, un `aviso` o un «Ojo», no: lo cuenta
+  el modelo. Nadie más puede poner ese `atajo`: el que traiga un resultado se tira.
+- **El puente** (`sesion-viva.js`, `mirarAtajo`) contesta el turno en ese momento. Claude acaba
+  su vuelta igual, sin que se oiga, y su conversación queda entera.
+- **Solo con el mensaje acabado y una herramienta en él.** Claude Code ejecuta la primera
+  mientras el modelo aún escribe la segunda, así que sin eso «alarma y recordatorio» se quedaría
+  en la alarma. Por eso la sesión va con `--include-partial-messages`; sin esos eventos no hay
+  atajo y se espera, como antes.
+- **Si aun así Claude hace algo más después**, se le dice con la frase siguiente qué es lo que
+  Mikel no llegó a oír.
+- «Piénsalo bien» y los trabajos aparte van sin atajo.
+- Queda en el registro: `ATAJO: contestado al acabar la herramienta (N ms)` y `la vuelta entera
+  habría sido M ms`. Con eso se mide en llamadas de verdad sin comparar días.
+
+**Medido** (en caja, con el Claude de verdad y el mundo de mentira del simulador, 40 turnos en
+total, las mismas 18 frases con y sin el parche):
+
+| | Antes | Con el parche |
+|---|---|---|
+| Los 13 turnos que se adelantan, media | 2,61 s | 1,73 s |
+| Los 5 que no (dos encargos, un fallo, una pregunta), media | 3,40 s | 3,05 s |
+
+**0,9 s menos en cada turno que se adelanta**, y lo mismo sale dentro de la misma llamada
+(contestado frente a vuelta entera: 0,90 s). Los que no se tienen que adelantar no se
+adelantaron, y ninguno perdió la segunda petición. En las llamadas reales son el 26-28 % de los
+turnos: **estimado, 0,27 s de media por turno** (0,4 s con lo que tardaba la segunda vuelta en
+esas llamadas, casi todas con el modelo anterior).
+
+**Lo que se pierde:** el comentario que solo se le ocurre al leer el resultado. En la prueba, al
+borrar una cita, sin el parche añadió que mañana había pádel; con él, no. Lo que ya sabe por el
+contexto (que el viernes es Navidad) lo sigue diciendo, dentro de la frase.
+
+**Descartado, con su número** (media por turno; lo que no llega a ~0,3 s no entra):
+
+| Palanca | Ganancia | Por qué no |
+|---|---|---|
+| Más cosas miradas al descolgar (semana entera, alarmas, parking) | 0,18 s; 0,10 encima de este | 16 turnos de 156 |
+| `ESPERA_FRASE_MS` de 2,5 a 3,5 s | 0,08 s | Y un segundo más de silencio |
+| El pitido de «te he oído» a la vez que la consulta | 0,13 s | ~0,17 s, solo si el texto ya está |
+| Alias de cámaras (salón → la de interior) | 0,02 s | Un turno en 45 días |
+| Adelgazar el RUNBOOK | 0 a 0,1 s, y en el precalentado | Lo cubre la caché |
+| La segunda escucha del sí dudoso («antes» de 2,8 s) | 0,08 s | Un turno; es el parche 56, a propósito |
+| El turno que abre las llamadas salientes | 0,01 s | No hace cola desde noviembre |
+
+El oído no es de este parche, pero estaba en la media: 1-4 s en los primeros turnos de algunas
+llamadas, con `veloz` en frío (2,5 s para 0,8 s de audio el 1-12). Desde el 2026-12-21 por la
+tarde, con jacobo en 24 GB de RAM, los cinco turnos medidos dan 0,17-0,19 s.
+
+**Tests:** `claude-api-server/test/parche61.test.js` (5, en Linux, sin red),
+`tests/backend/test_telefono_atajo.py` y uno del mundo falso del simulador.
+
+**Orden:** backend → puente → RUNBOOK. Con el backend nuevo y el puente viejo, el modelo escribe
+la frase y nadie la adelanta: funciona igual, unas décimas más lento.
+
+```bash
+# 1. el backend, con desplegar.sh, como siempre
+# 2. el puente, sin llamadas en curso
+cd ~/.claude-phone-cli && patch -p1 --dry-run < parche-61.diff && patch -p1 -b -z .bak-p61 < parche-61.diff
+sudo systemctl restart claude-phone-api      # o matar el PID de claude-api-server/server.js
+# 3. el RUNBOOK
+cp ~/telefono-jarvis/CLAUDE.md ~/telefono-jarvis/CLAUDE.md.bak-p61    # y copiar telefono/RUNBOOK.md encima
+# tras una llamada
+journalctl -u claude-phone-api --since today | grep ATAJO
+```
+
+Después, la foto (`telefono/claude-phone/exportar.sh`).
+
+Vuelta atrás: `TELEFONO_ATAJO=0` en `backend.env` (el modelo deja de ver el argumento y todo va
+como antes; basta con eso), `ATAJO=0` en el servicio del puente, o los `.bak-p61`.
+
 ## Avería del 2026-11-18: FreeSWITCH sin perfil SIP, y nadie se enteró
 
 De las 15:19 a las 16:13 (hora de Madrid) **todas las llamadas fallaron con 503**, las de Mikel
@@ -2668,6 +2769,116 @@ contenedor (unos 25 s; la voice-app reconecta sola). Probado tirando el perfil a
 TCP (el 2026-11-18, DNS por UDP 1 de 10 frente a 10 de 10 del PC; poco después, todo bien). Con
 dos interfaces en la misma subred (el adaptador USB y el Wi-Fi), es candidato el ARP de las dos.
 Mirarlo pide `sudo` (tcpdump, `arp_ignore`/`arp_announce`, o apagar el Wi-Fi con cable puesto).
+
+## El parche 62: el «sí», votado (2026-12-23)
+
+Mikel: «cuando Jarvis me pregunta si quiero abrir la puerta del garaje, y digo que sí, falla más
+que una escopeta de feria». El 22 dijo «sí» y el oído rápido escribió «tři» (tres, en checo); la
+segunda escucha, whisper-1, se inventó «¡Hasta luego!», y Claude le volvió a preguntar a los 5,7 s.
+
+**La causa.** Parakeet (parche 55) no se puede fijar en español. En una frase da igual; en una
+sílaba suelta escribe el idioma que le parece: «See», «Steve», «Sh», «T», «Sheep», «tři».
+
+**El arreglo** (`votar`, en `lib/confirmacion.js`). Con una pregunta en el aire y una respuesta
+corta que no está clara, el mismo audio va a los dos Whisper de jacobo, que sí van en español:
+primero `small` y, solo si no basta, `turbo`. Un sí pide DOS oídos de acuerdo, uno de ellos claro,
+y ningún no. «See» o «tři» es medio voto, no un sí. Si alguno oye algo parecido y no hay acuerdo,
+la llamada pregunta «¿sí o no?» ella misma, sin pasar por Claude. Con jacobo caído, whisper-1 como
+antes. Además, «T» o un texto vacío se votan en vez de contestar «no te he entendido», y un «Okay»
+suelto del oído rápido necesita otro voto: es lo que escribe con «¿Qué?» o «Hola» y ruido.
+
+**Medido.** Con el «sí» real de Mikel de ese día (un solo clip, el que Parakeet escribió «See»):
+`small` lo entiende, y 12 de 12 al ensuciarlo con ruido hasta 2 dB; resuelto en ~0,3 s, y en 1,4
+si el oído rápido no escribe nada. Banco sintético de 300 audios (5 voces, calidad de teléfono, sin
+ruido y a 10 y 3 dB): los síes aceptados a la primera pasan de 26 a 44 de 90, y los falsos síes
+bajan de 8 a 3 de 150. Los noes dados por sí siguen a cero.
+
+**Lo que se probó y no.** Darle a Whisper la pista de que se espera un sí o un no: acierta más
+síes, pero también los oye en «Seis» y en un «¡No!» con ruido. Aceptar un sí a solas al repetir la
+pregunta: 18 falsos de 150. Los dos Whisper a la vez: atascan la gráfica y uno caduca.
+
+**¿Y un oído rápido con el español fijo, en vez de Parakeet?** Probado la misma noche en jacobo:
+
+- **Canary 180M Flash** (NVIDIA, int8 por sherpa-onnx, 2 hilos, `src_lang=es`): 292 ms en una orden
+  de 3 s (Parakeet, 436), pero 1,07 s en una frase de 8,4 s, y WER 5,2 % en el banco MLS por
+  teléfono (Parakeet, 3,7). **Una frase de 10,7 s la dejó en un «sí»**, y en los audios cortos da
+  más falsos síes que Parakeet (18 de 150 frente a 11). El «sí» real de Mikel con ruido: 6 de 13, y
+  otras 6 «Seguro». Descartado: con una pregunta en el aire, ese «sí» inventado abre la puerta.
+- **`turbo` con la ventana recortada** (`audio_ctx`, con 2,5-5 s de margen y mínimo 512): con dos
+  clips de Mikel bajaba a 0,33-0,44 s sin cambiar el texto; en el banco entero, WER 26 %. Es el
+  mismo callejón del 2026-10-27, y más margen no lo arregla.
+
+**Un «Okay» del oído rápido vale medio voto**, igual que «See»: contado como claro, con un «Te»
+del otro oído abría la puerta sin que nadie hubiera oído un sí (visto al revisarlo, el 24).
+
+**Aplicarlo.** No necesita variables ni tocar jacobo, y no comparte ningún fichero con el 61:
+comprobado sobre la foto, entran los dos en cualquier orden. Sin llamadas en curso:
+
+```bash
+P=~/stack/Life-Assistant/telefono      # tras el git pull del despliegue
+docker tag claude-phone-voice-app:latest claude-phone-voice-app:antes-p62
+cd ~/.claude-phone-cli && patch -p1 --dry-run < $P/parche-62.diff && patch -p1 -b -z .bak-p62 < $P/parche-62.diff
+cd ~/.claude-phone && docker compose up -d --build voice-app
+```
+
+Vuelta atrás: `docker tag claude-phone-voice-app:antes-p62 claude-phone-voice-app:latest`, y en
+`~/.claude-phone` `docker compose up -d --no-build voice-app`; y `patch -R -p1` del mismo `.diff`
+en `~/.claude-phone-cli`, para que la siguiente reconstrucción no lo devuelva.
+
+## Parakeet afinado solo en español: a medio medir, SIN poner (2026-12-24)
+
+La causa del parche 62 es que Parakeet no se puede fijar en español. La noche del 23 al 24 se afinó en
+la P100 de jacobo (12 capas de arriba, decodificador y joint; ~350 h de audio degradado a teléfono, con
+MLS de 33 voces y sílabas de Piper). **`veloz` sigue con el modelo de siempre.**
+
+**Los exámenes de la noche**, en NeMo a 16 bits (NO es el modelo de 4 bits). El guardado es el sexto:
+
+| | Original | Afinado (6.º) |
+|---|---|---|
+| WER banco40 (1.218 palabras) | 3,61 % | 2,79 % |
+| WER dev (140 frases; la referencia es lo que oyó el original) | 3,69 % | 2,97 % |
+| Sílabas exactas (313; 4 de las 5 voces sintéticas estaban en el entrenamiento) | 33,2 % | 85,6 % |
+| «Reales» exactas (1.538) | 57,1 % | 69,8 % |
+| dev que `pareceCompleta` da por acabadas | 133 de 140 | 118 de 140 |
+| dev que acaban en coma | 5 | 20 |
+
+El sexto se eligió con estos mismos exámenes: su nota sale algo optimista. «Reales» son 769 palabras o
+grupos cortos de 19 voces de MLS dev, recortados entre silencios, cada uno con ruido a 30 y a 8 dB.
+
+**Lo que abre la puerta.** Mismas respuestas, por la regla del parche 62 (`voto`): un «sí» claro de
+Parakeet vale a solas, no se vota.
+
+| | Original | Afinado (6.º) |
+|---|---|---|
+| Sílabas: síes aceptados | 40 de 103 | 92 de 103 |
+| Sílabas: falsos síes | 0 de 210 | 4 de 210 |
+| «Reales»: falsos síes | 3 de 1.526 | 7 de 1.526 |
+
+Los once falsos del afinado: «No» → «Venga», «Eh» → «Sí», «Ya» → «Claro», «¿Cuál?» → «Guárdelo», «Vamos,
+niñas» → «Vamos», «Plata» → «Claro», «Alves» → «Ábrela» y cuatro veces «Y» → «Sí», las cuatro del mismo
+lector (también el original oye ahí un sí: la etiqueta puede estar mal). El contador del entrenamiento solo
+miraba «sí»: por eso decía 1 y 5. **Un «no» convertido en «venga» es el peor fallo posible.**
+
+**Veredicto provisional: no ponerlo tal cual.** Entiende muchos más síes, pero también se equivoca en
+español creíble, y eso no pasa por la votación. Si el banco lo confirma, habría que pedir otro oído
+también para su «sí» claro. Las comas finales, además, retrasan el cierre de la frase.
+
+**Hecho:** exportado y cuantizado con la receta de `cuant_nbits.py 4 32 asim 0`
+(`/mnt/media/oido-es/onnx/w4-nuevo`; `w4-original` es el control de la receta). Mismos tamaños que el de
+producción. **Falta, con el código de `veloz` y los dos modelos a 4 bits** (`telefono/veloz/afinado/`, en marcha
+en jacobo): WER en 320 frases de dev contra el libro (20 voces no vistas), 473 palabras recortadas, 400 ruidos
+y retazos sin respuesta, 320 órdenes modernas (el entrenamiento son libros viejos, sin cifras), los 6 audios de
+Mikel, el teléfono de verdad, latencia y RAM.
+
+**Seguir:** cuando `banco.log` diga `BANCO_HECHO` y `fin.log` diga `FIN_HECHO`, copiar `todo.json`,
+`vocab.txt`, `prod.json`, `nuevo.json` y `original.json` (de `onnx/banco/`) a `res/`, junto a `decide.js`,
+`informe.py` y `va/lib/` (la `lib` de la voice-app con el parche 62), y pasar `node decide.js` y
+`python informe.py -o -m`. Al acabar, `touch onnx/FIN_GUARDIA` y borrar `onnx/graba` (voces de terceros).
+
+**Si se decide ponerlo** (sin hacer): copiar `w4-nuevo` a `~/oido/pk/modelo-es-w4-b32-asim-a0`, cambiar en
+`~/oido/veloz/compose.yml` la línea `../pk/modelo-w4-b32-asim-a0:/modelos/parakeet:ro` por
+`../pk/modelo-es-w4-b32-asim-a0:/modelos/parakeet:ro` y `docker compose up -d`, sin llamadas en curso. La
+vuelta atrás es deshacer esa línea y repetir el `up -d`.
 
 ## Lo que además NO está en el repositorio original
 

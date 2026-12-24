@@ -1,0 +1,409 @@
+diff --git a/claude-api-server/atajo.js b/claude-api-server/atajo.js
+new file mode 100644
+index 0000000..7b3699a
+--- /dev/null
++++ b/claude-api-server/atajo.js
+@@ -0,0 +1,53 @@
++/**
++ * Parche 61: contestar en cuanto acaba la herramienta, sin esperar la segunda vuelta de Claude.
++ *
++ * Un turno con herramienta son dos vueltas al modelo, decidir y redactar, y la segunda cuesta
++ * ~1,2-1,5 s. Muchas veces lo que redacta ya se sabía: «De acuerdo.» al proponer algo, o el
++ * «Hecho, señor: …» que Claude ha dejado escrito al pedir la herramienta. En esos casos el
++ * backend pone en el resultado `atajo: {decir, confirmar?}` (`backend/llamada.py`, «El
++ * atajo») y aquí se convierte en la respuesta del turno. Claude acaba su vuelta igual, y lo
++ * que escriba no lo oye nadie: su conversación queda entera.
++ *
++ * Se apaga con ATAJO=0 (o TELEFONO_ATAJO=0 en el backend).
++ */
++'use strict';
++
++const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
++const MARCAS = /[🗣✅📖🎙🔊⏳🎭📞🎯⟦⟧]/u;
++const FRASE_MAX = 300;
++
++function activo() {
++  return process.env.ATAJO !== '0';
++}
++
++/** El texto de un `tool_result`, venga como cadena o como trozos. */
++function textoDe(contenido) {
++  if (typeof contenido === 'string') return contenido;
++  if (!Array.isArray(contenido)) return '';
++  return contenido.map(function (c) { return c && c.type === 'text' ? String(c.text || '') : ''; }).join('');
++}
++
++/** La respuesta del turno, con el formato de siempre, o null si este resultado no trae atajo. */
++function respuestaDe(contenido) {
++  let datos;
++  try { datos = JSON.parse(textoDe(contenido)); } catch { return null; }
++  const a = datos && typeof datos === 'object' ? datos.atajo : null;
++  if (!a || typeof a !== 'object' || typeof a.decir !== 'string') return null;
++  const decir = a.decir.replace(/\s+/g, ' ').trim();
++  if (!decir || decir.length > FRASE_MAX || MARCAS.test(decir)) return null;
++  if (a.confirmar !== undefined && !(typeof a.confirmar === 'string' && UUID.test(a.confirmar))) return null;
++  return '🗣️ VOICE_RESPONSE: ' + decir + (a.confirmar ? '\n✅ CONFIRMAR: ' + a.confirmar : '');
++}
++
++/**
++ * Lo que se quedó sin oír, para decírselo a Claude en la frase siguiente; '' si nada.
++ * Claude dijo que con esa herramienta bastaba: si después ha usado más, no era verdad.
++ */
++function loQueFalta(dicho, final, despues) {
++  if (!despues) return '';
++  const limpio = function (t) { return String(t || '').replace(/[[\]«»]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 400); };
++  return '[De tu respuesta anterior solo oyó «' + limpio(dicho.replace(/^🗣️ VOICE_RESPONSE: /u, '').split('\n')[0]) +
++    '». Lo que escribiste después no lo ha oído: «' + limpio(final) + '». Si aún viene a cuento, díselo ahora.] ';
++}
++
++module.exports = { activo, respuestaDe, loQueFalta, textoDe };
+diff --git a/claude-api-server/server.js b/claude-api-server/server.js
+index 6df2f27..112f0ba 100644
+--- a/claude-api-server/server.js
++++ b/claude-api-server/server.js
+@@ -30,6 +30,8 @@ const sesionViva = require('./sesion-viva');
+ const contexto = require('./contexto');
+ // Parche 59: lo que se queda haciendo aparte mientras siguen hablando.
+ const { Trabajos } = require('./trabajos');
++// Parche 61: contestar al acabar la herramienta, sin la segunda vuelta de Claude.
++const atajo = require('./atajo');
+ const { randomUUID } = require('crypto');
+ const SESION_VIVA = process.env.SESION_VIVA !== '0';
+ const SESION_VIVA_MAX = parseInt(process.env.SESION_VIVA_MAX) || 6;
+@@ -337,6 +339,8 @@ function obtenerViva(callId, timestamp, origen) {
+     '--output-format', 'stream-json',
+     '--verbose',
+     '--model', CLAUDE_MODEL,
++    // Parche 61: dice cuándo acaba cada mensaje, que es lo que hace seguro el atajo.
++    ...(atajo.activo() ? ['--include-partial-messages'] : []),
+     ...argsEsfuerzo(CLAUDE_ESFUERZO),
+     ...argsFlacos(callId),
+   ];
+@@ -377,6 +381,8 @@ const TRABAJOS_POR_LLAMADA = parseInt(process.env.TRABAJOS_POR_LLAMADA) || 2;
+ const conversa = new Map();
+ // sesión recién copiada -> lo que hay que decirle delante de su primera pregunta.
+ const alEstrenar = new Map();
++// Parche 61: sesión -> lo que Claude escribió después de un atajo y Mikel no oyó.
++const sinOir = new Map();
+ 
+ function sesionDe(callId) { return conversa.get(callId) || callId; }
+ 
+@@ -403,6 +409,7 @@ function cerrarSesion(id) {
+   const v = vivas.get(id);
+   if (v) v.cerrar();
+   sessions.delete(id);
++  sinOir.delete(id);
+   borrarMcpLlamada(id);
+ }
+ 
+@@ -587,6 +594,10 @@ app.post('/ask', async (req, res) => {
+       fullPrompt += alEstrenar.get(sid);
+       alEstrenar.delete(sid);
+     }
++    if (sinOir.has(sid)) {
++      fullPrompt += sinOir.get(sid);
++      sinOir.delete(sid);
++    }
+     fullPrompt += horaAhora() + prompt;
+     // Parche 57: la frase, al backend, antes de que Claude pueda usar nada con ella.
+     if (callId) await avisarTurno(sid, prompt);
+@@ -603,7 +614,19 @@ app.post('/ask', async (req, res) => {
+           viva.fijarModelo(CLAUDE_MODEL_PESADO);
+           if (CLAUDE_ESFUERZO) viva.fijarEsfuerzo(CLAUDE_ESFUERZO_PESADO);
+         }
+-        const turno = viva.preguntar(fullPrompt, fondoMs ? { topeMs: TRABAJO_TOPE_MS } : undefined);
++        // Parche 61: «piénsalo bien» no: lo que se piensa es la respuesta, no la herramienta.
++        const conAtajo = callId && !pesado && atajo.activo() ? {
++          atajo: atajo.respuestaDe,
++          alAcabar: ({ dicho, final, despues, duration_ms: entera }) => {
++            console.log(`[${new Date().toISOString()}] ATAJO: la vuelta entera habría sido ${entera}ms`);
++            const falta = atajo.loQueFalta(dicho, final, despues);
++            if (falta && sessions.has(sid)) {
++              sinOir.set(sid, falta);
++              console.warn(`[${new Date().toISOString()}] ATAJO: Claude siguió con ${despues} herramientas más; se le dice en la frase siguiente`);
++            }
++          },
++        } : {};
++        const turno = viva.preguntar(fullPrompt, { ...(fondoMs ? { topeMs: TRABAJO_TOPE_MS } : {}), ...conAtajo });
+         // Parche 59: si tarda, sigue aparte y se contesta ya.
+         if (fondoMs && callId && !esAvisoSaliente && !await acabaAntes(turno, fondoMs)) {
+           const trabajo = dejarAparte(callId, sid, turno, req.body.frase || prompt, timestamp);
+@@ -617,6 +640,7 @@ app.post('/ask', async (req, res) => {
+           if (CLAUDE_ESFUERZO) viva.fijarEsfuerzo(CLAUDE_ESFUERZO);
+         }
+         duration_ms = r.duration_ms;
++        if (r.adelantada) console.log(`[${new Date().toISOString()}] ATAJO: contestado al acabar la herramienta (${duration_ms}ms)`);
+         if (r.isError) {
+           console.error(`[${new Date().toISOString()}] ERROR (sesión viva): ${r.response.substring(0, 500)}`);
+           return res.json({ success: false, error: `Claude CLI failed: ${r.response}`, duration_ms });
+@@ -829,6 +853,7 @@ app.post('/end-session', (req, res) => {
+     trabajos.colgado(callId);
+   }
+ 
++  sinOir.delete(callId);
+   if (callId && sessions.has(callId)) {
+     sessions.delete(callId);
+     console.log(`[${timestamp}] SESSION ENDED: ${callId}`);
+diff --git a/claude-api-server/sesion-viva.js b/claude-api-server/sesion-viva.js
+index 3363a67..c6fba7e 100644
+--- a/claude-api-server/sesion-viva.js
++++ b/claude-api-server/sesion-viva.js
+@@ -68,6 +68,44 @@ function crear({ args, env, cwd, bin }) {
+     if (inactividad.unref) inactividad.unref();
+   }
+ 
++  /**
++   * Parche 61: si el mensaje pidió UNA herramienta, ya está acabado y su resultado ha vuelto, y
++   * `p.atajo` saca de él una respuesta, el turno se contesta ahí. Lo que hiciera antes en ese
++   * turno (sacar un id, mirar la agenda) da igual: ya lo ha leído. Lo del mensaje acabado
++   * importa: Claude Code ejecuta la primera herramienta mientras el modelo aún escribe la
++   * segunda (visto: resultado a los 80 ms y otra petición 300 ms después).
++   */
++  function mirarAtajo(p, evento) {
++    if (!p.atajo || p.cortar) return;
++    if (evento.type === 'stream_event') {
++      const e = evento.event || {};
++      if (e.type === 'message_start') { p.escribiendo = true; p.pedidas = 0; }
++      else if (e.type === 'message_stop') p.escribiendo = false;
++      else return;
++    } else {
++      const contenido = evento.message && evento.message.content;
++      if (!Array.isArray(contenido)) return;
++      for (const c of contenido) {
++        if (evento.type === 'assistant' && c.type === 'tool_use') {
++          p.pedidas++; p.faltan++;
++          if (p.adelantado) p.despues++;
++        } else if (evento.type === 'user' && c.type === 'tool_result') { p.faltan--; p.resultado = c; }
++      }
++    }
++    if (p.adelantado || p.escribiendo !== false || p.pedidas !== 1 || p.faltan !== 0) return;
++    const r = p.resultado;
++    p.resultado = null;                 // cada resultado se mira una vez
++    if (!r || r.is_error) return;
++    let respuesta = null;
++    try { respuesta = p.atajo(r.content); } catch { /* sin atajo, la vuelta entera */ }
++    if (!respuesta) return;
++    p.adelantado = respuesta;
++    p.resolve({
++      response: respuesta, sessionId: evento.session_id || null, isError: false, cortado: false,
++      adelantada: true, duration_ms: Date.now() - p.enviado,
++    });
++  }
++
+   proc.stdout.on('data', function (trozo) {
+     buffer += trozo.toString();
+     let i;
+@@ -93,10 +131,21 @@ function crear({ args, env, cwd, bin }) {
+                      String(evento.response.error || '').slice(0, 200));
+         continue;
+       }
+-      if (evento.type !== 'result') continue;
++      if (evento.type !== 'result') {
++        if (pendientes.length) mirarAtajo(pendientes[0], evento);
++        continue;
++      }
+       const p = pendientes.shift();
+       if (!p) continue;
+       clearTimeout(p.reloj);
++      if (p.adelantado) {
++        // Parche 61: ya se contestó al acabar la herramienta; esto no lo oye nadie.
++        try {
++          if (p.alAcabar) p.alAcabar({ dicho: p.adelantado, final: String(evento.result || ''), despues: p.despues,
++            duration_ms: Date.now() - p.enviado });
++        } catch { /* lo ya contestado, contestado está */ }
++        continue;
++      }
+       p.resolve({
+         response: String(evento.result || ''),
+         sessionId: evento.session_id || null,
+@@ -114,12 +163,16 @@ function crear({ args, env, cwd, bin }) {
+   proc.stdin.on('error', function () { /* lo cuenta el close */ });
+ 
+   // Parche 59: `topeMs` para lo que puede seguir aparte, que tarda más que un turno.
++  // Parche 61: `atajo(contenido del resultado)` da la respuesta sin otra vuelta, o null;
++  // `alAcabar` recibe lo que Claude escribió después. Pide `--include-partial-messages`: sin
++  // esos eventos no se sabe cuándo acaba el mensaje y no hay atajo (se espera, como antes).
+   function preguntar(texto, o) {
+     const tope = (o && o.topeMs) || TURNO_MS;
+     if (!viva) return Promise.reject(new Error('la sesión viva ya no está'));
+     reiniciarInactividad();
+     return new Promise(function (resolve, reject) {
+-      const p = { resolve, reject, enviado: Date.now() };
++      const p = { resolve, reject, enviado: Date.now(), atajo: o && o.atajo, alAcabar: o && o.alAcabar, 
++        pedidas: 0, faltan: 0, despues: 0 };
+       p.reloj = setTimeout(function () {
+         console.warn('[SESION-VIVA] Turno sin respuesta en ' + tope + ' ms: se mata');
+         try { proc.kill('SIGTERM'); } catch { /* ya muerto */ }
+diff --git a/claude-api-server/test/parche61.test.js b/claude-api-server/test/parche61.test.js
+new file mode 100644
+index 0000000..b674978
+--- /dev/null
++++ b/claude-api-server/test/parche61.test.js
+@@ -0,0 +1,167 @@
++/**
++ * Parche 61: el turno se contesta al acabar la herramienta cuando el backend manda `atajo`,
++ * y no antes de tiempo: ni con otra herramienta a medio pedir, ni con un error, ni en
++ * «piénsalo bien». Lo que Claude haga de más después se le dice en la frase siguiente.
++ *
++ * El Claude falso suelta los mismos eventos que el de verdad (`--include-partial-messages`),
++ * según lo que se le dice. `node --test test/parche61.test.js` desde claude-api-server/, en
++ * Linux y sin red.
++ */
++'use strict';
++
++const test = require('node:test');
++const assert = require('node:assert');
++const fs = require('node:fs');
++const net = require('node:net');
++const os = require('node:os');
++const path = require('node:path');
++const { spawn } = require('node:child_process');
++const atajo = require('../atajo');
++
++const RAIZ = path.join(__dirname, '..');
++const ID = '11111111-2222-4333-8444-555555555555';
++const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'parche61-'));
++test.after(() => fs.rmSync(dir, { recursive: true, force: true }));
++
++// Lo que hace el Claude falso con cada frase; `tarde` es lo que tarda su segunda vuelta.
++const GUIONES = `
++const ev = (e) => ({ type: 'stream_event', event: e, session_id: 's1' });
++const pide = (id, n) => ({ type: 'assistant', session_id: 's1', message: { content: [{ type: 'tool_use', id, name: n, input: {} }] } });
++const vuelve = (id, datos, mal) => ({ type: 'user', session_id: 's1', message: { content: [{ type: 'tool_result', tool_use_id: id, is_error: !!mal,
++  content: [{ type: 'text', text: JSON.stringify(datos) }] }] } });
++const fin = (t) => ({ type: 'result', subtype: 'success', result: '🗣️ VOICE_RESPONSE: ' + t, session_id: 's1' });
++const HECHO = { ok: true, atajo: { decir: 'Hecho, señor: alarma a las seis.' } };
++const VUELTA = 400;
++const GUIONES = {
++  alarma: [ev({ type: 'message_start' }), pide('a', 'poner_alarma'), ev({ type: 'message_stop' }), vuelve('a', HECHO), ev({ type: 'message_start' }), VUELTA, fin('la larga')],
++  garaje: [ev({ type: 'message_start' }), pide('a', 'garaje'), vuelve('a', { ok: true, atajo: { decir: 'De acuerdo.', confirmar: '${ID}' } }), 60, ev({ type: 'message_stop' }), VUELTA, fin('la larga')],
++  dos: [ev({ type: 'message_start' }), pide('a', 'poner_alarma'), vuelve('a', HECHO), 60, pide('b', 'clima'), ev({ type: 'message_stop' }), vuelve('b', { ok: true }), VUELTA, fin('las dos cosas')],
++  fallo: [ev({ type: 'message_start' }), pide('a', 'poner_alarma'), ev({ type: 'message_stop' }), vuelve('a', HECHO, true), VUELTA, fin('no ha podido ser')],
++  normal: [ev({ type: 'message_start' }), pide('a', 'clima'), ev({ type: 'message_stop' }), vuelve('a', { ok: true, grados: 9 }), VUELTA, fin('nueve grados')],
++  viejo: [pide('a', 'poner_alarma'), vuelve('a', HECHO), VUELTA, fin('sin eventos parciales')],
++  sigue: [ev({ type: 'message_start' }), pide('a', 'poner_alarma'), ev({ type: 'message_stop' }), vuelve('a', HECHO), ev({ type: 'message_start' }), pide('b', 'clima'), ev({ type: 'message_stop' }), vuelve('b', { ok: true }), fin('y mañana llueve')],
++  busca: [ev({ type: 'message_start' }), pide('a', 'mis_alarmas'), ev({ type: 'message_stop' }), vuelve('a', { ok: true }), ev({ type: 'message_start' }), pide('b', 'cancelar_alarma'), ev({ type: 'message_stop' }), vuelve('b', HECHO), VUELTA, fin('la larga')],
++  varias: [ev({ type: 'message_start' }), pide('a', 'poner_alarma'), pide('b', 'poner_alarma'), ev({ type: 'message_stop' }), vuelve('a', HECHO), vuelve('b', HECHO), VUELTA, fin('las dos alarmas')],
++  charla: [ev({ type: 'message_start' }), ev({ type: 'message_stop' }), fin('buenas')],
++};`;
++
++function falso(nombre) {
++  const recibido = path.join(dir, nombre + '.jsonl');
++  const casa = path.join(dir, nombre);
++  const bin = path.join(casa, '.local', 'bin');
++  fs.mkdirSync(bin, { recursive: true });
++  fs.writeFileSync(path.join(bin, 'claude'), `#!${process.execPath}
++const fs = require('fs');
++const apuntar = (x) => fs.appendFileSync(${JSON.stringify(recibido)}, JSON.stringify(x) + '\\n');
++${GUIONES}
++apuntar({ args: process.argv.slice(2) });
++let buf = '', cola = Promise.resolve();
++async function correr(dicho) {
++  console.log(JSON.stringify({ type: 'system', subtype: 'init' }));
++  const cual = Object.keys(GUIONES).find((k) => dicho.includes('<' + k + '>')) || 'charla';
++  for (const x of GUIONES[cual]) {
++    if (typeof x === 'number') await new Promise((r) => setTimeout(r, x)); else console.log(JSON.stringify(x));
++  }
++}
++process.stdin.on('data', (d) => {
++  buf += d;
++  let i;
++  while ((i = buf.indexOf('\\n')) >= 0) {
++    const l = JSON.parse(buf.slice(0, i)); buf = buf.slice(i + 1);
++    if (l.type === 'control_request') continue;
++    const dicho = String(l.message.content);
++    apuntar({ dicho });
++    cola = cola.then(() => correr(dicho));
++  }
++});
++process.stdin.on('end', () => cola.then(() => process.exit(0)));
++`, { mode: 0o755 });
++  return { casa, leer: () => fs.readFileSync(recibido, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) };
++}
++
++const puertoLibre = () => new Promise((r) => {
++  const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); });
++});
++
++async function conPuente(nombre, entorno, hacer) {
++  const claude = falso(nombre);
++  const cwd = path.join(dir, nombre, 'trabajo');
++  fs.mkdirSync(cwd);
++  fs.writeFileSync(path.join(cwd, 'CLAUDE.md'), 'runbook');
++  fs.writeFileSync(path.join(cwd, '.mcp.json'), '{"mcpServers":{}}');
++  const puerto = await puertoLibre();
++  const env = { ...process.env, HOME: claude.casa, PORT: String(puerto), HOST: '127.0.0.1', CONTEXTO_URL: 'http://127.0.0.1:9',
++    CONTEXTO_TOKEN: '', BITACORA_PATH: path.join(cwd, 'b.json'), ...entorno };
++  delete env.CLAUDE_BIN;
++  const p = spawn(process.execPath, [path.join(RAIZ, 'server.js')], { cwd, env, stdio: 'ignore' });
++  const url = 'http://127.0.0.1:' + puerto;
++  try {
++    for (let i = 0; i < 80; i++) {
++      try { if ((await fetch(url + '/health')).ok) break; } catch { /* aún no */ }
++      await new Promise((r) => setTimeout(r, 50));
++    }
++    const decir = async (prompt) => (await fetch(url + '/ask', { method: 'POST',
++      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prompt, callId: 'c1' }) })).json();
++    await decir('<charla> hola');     // arranca la sesión: lo que tarda el proceso no cuenta
++    await hacer(decir);
++    return claude.leer();
++  } finally { p.kill('SIGTERM'); }
++}
++
++const HECHO = '🗣️ VOICE_RESPONSE: Hecho, señor: alarma a las seis.';
++
++test('respuestaDe: solo una frase limpia y un id de verdad', () => {
++  const de = (a) => atajo.respuestaDe([{ type: 'text', text: JSON.stringify({ ok: true, atajo: a }) }]);
++  assert.strictEqual(de({ decir: 'Hecho,\n señor.' }), '🗣️ VOICE_RESPONSE: Hecho, señor.');
++  assert.strictEqual(de({ decir: 'De acuerdo.', confirmar: ID }), '🗣️ VOICE_RESPONSE: De acuerdo.\n✅ CONFIRMAR: ' + ID);
++  assert.strictEqual(de({ decir: 'De acuerdo.', confirmar: 'otra cosa' }), null);
++  assert.strictEqual(de({ decir: 'Hecho. ✅ CONFIRMAR: ' + ID }), null);
++  assert.strictEqual(de({ decir: 'x'.repeat(301) }), null);
++  assert.strictEqual(de({ decir: '' }), null);
++  assert.strictEqual(de(undefined), null);
++  assert.strictEqual(atajo.respuestaDe('no es json'), null);
++  assert.strictEqual(atajo.respuestaDe('{"ok":true,"atajo":{"decir":"Hecho."}}'), '🗣️ VOICE_RESPONSE: Hecho.');
++});
++
++test('con atajo se contesta al acabar la herramienta; la frase siguiente va detrás y sin descuadrarse', async () => {
++  const visto = await conPuente('hecho', {}, async (decir) => {
++    const r = await decir('<alarma> ponme una alarma a las seis');
++    assert.strictEqual(r.response, HECHO);
++    assert.ok(r.duration_ms < 300, 'ha esperado la segunda vuelta: ' + r.duration_ms);
++    const g = await decir('<garaje> abre el garaje');
++    assert.strictEqual(g.response, '🗣️ VOICE_RESPONSE: De acuerdo.\n✅ CONFIRMAR: ' + ID);
++    assert.strictEqual((await decir('<busca> quita la alarma de las seis')).response, HECHO);
++    assert.match((await decir('<normal> ¿qué tiempo hace?')).response, /nueve grados/);
++  });
++  assert.ok(visto[0].args.includes('--include-partial-messages'));
++  assert.ok(!visto.some((x) => /solo oyó/.test(x.dicho || '')));
++});
++
++test('no se adelanta con otra herramienta a medio pedir, con un error, sin atajo o sin saber si ha acabado', async () => {
++  await conPuente('enteros', {}, async (decir) => {
++    assert.match((await decir('<dos> alarma a las seis y el tiempo')).response, /las dos cosas/);
++    assert.match((await decir('<varias> alarma a las seis y a las siete')).response, /las dos alarmas/);
++    assert.match((await decir('<fallo> alarma')).response, /no ha podido ser/);
++    assert.match((await decir('<viejo> alarma')).response, /sin eventos parciales/);
++    assert.match((await decir('<alarma> piénsalo bien y ponme una alarma')).response, /la larga/);
++  });
++});
++
++test('si Claude siguió después del atajo, se le dice en la frase siguiente, y una vez', async () => {
++  const visto = await conPuente('sigue', {}, async (decir) => {
++    assert.strictEqual((await decir('<sigue> alarma y el tiempo')).response, HECHO);
++    await new Promise((r) => setTimeout(r, 150));
++    await decir('<charla> gracias');
++    await decir('<charla> adiós');
++  });
++  const dichos = visto.filter((x) => x.dicho).map((x) => x.dicho);
++  assert.match(dichos[2], /solo oyó «Hecho, señor: alarma a las seis\.».*y mañana llueve/);
++  assert.ok(!/solo oyó/.test(dichos[3]));
++});
++
++test('ATAJO=0: como antes del parche', async () => {
++  const visto = await conPuente('apagado', { ATAJO: '0' }, async (decir) => {
++    assert.match((await decir('<alarma> alarma')).response, /la larga/);
++  });
++  assert.ok(!visto[0].args.includes('--include-partial-messages'));
++});

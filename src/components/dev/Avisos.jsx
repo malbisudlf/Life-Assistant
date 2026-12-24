@@ -12,7 +12,7 @@ import { useState, useEffect, useCallback } from "react";
 
 import { API, authHeaders, apiFetch } from "../../lib/api";
 import { MONO, panelStyle, tituloStyle, COLOR_TONO, horaCorta, desdeHace,
-         leerAvisosDev, estadoRegla, reactivarRegla,
+         leerAvisosDev, estadoRegla, reactivarRegla, textoLlamadas,
          cambiarLlamadaRegla } from "../../lib/dev";
 import { Boton, Vacio } from "./ui";
 
@@ -172,6 +172,12 @@ export default function Avisos() {
               </div>
             ))}
           </div>
+          {Object.entries(datos.como_acaban_las_llamadas || {}).map(([motivo, cuenta]) => (
+            <div key={motivo} style={{ fontSize: 11, color: "var(--muted)", marginTop: 6 }}>
+              <span style={{ fontFamily: MONO, color: "var(--text)" }}>{motivo}</span>
+              {`: ${textoLlamadas(cuenta)}`}
+            </div>
+          ))}
           <div style={{ fontSize: 10, color: "var(--muted2)", marginTop: 8 }}>
             La llamada va siempre detrás del aviso, nunca en su lugar. No suena de noche ni
             pasada la hora de silencio, y las averías no gastan este tope.

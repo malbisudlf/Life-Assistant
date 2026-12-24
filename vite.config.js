@@ -1,7 +1,8 @@
-import { defineConfig } from 'vite'
+import { defineConfig, loadEnv } from 'vite'
 import react from '@vitejs/plugin-react'
 import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { API_POR_DEFECTO } from './src/lib/apiPorDefecto.js'
 
 // De qué commit se construyó esto. Lo pone Vercel en el entorno del build
 // (VERCEL_GIT_COMMIT_SHA) y aquí se hornea en el bundle, porque es la ÚNICA forma de que
@@ -27,9 +28,43 @@ export function esDeOtraCopia(raiz) {
   }
 }
 
+// La conexión con el backend (DNS + TCP + TLS) no empezaba hasta que el JavaScript estaba
+// bajado y ejecutado: en 4G, unos 350 ms de más antes de la primera respuesta. Con esta
+// etiqueta el navegador la abre mientras baja el JavaScript. Va aquí y no escrita en
+// `index.html` porque la dirección depende de `VITE_API_URL`. `crossorigin` hace falta: las
+// llamadas del dashboard van sin cookies, y sin él se abriría una conexión que no usan.
+export function conexionConElBackend(url) {
+  let origen
+  try { origen = new URL(url).origin } catch { return [] }
+  return [{ tag: 'link', attrs: { rel: 'preconnect', href: origen, crossorigin: '' }, injectTo: 'head-prepend' }]
+}
+
+function preconectarBackend() {
+  let url = API_POR_DEFECTO
+  return {
+    name: 'preconectar-backend',
+    configResolved(config) {
+      url = loadEnv(config.mode, config.envDir || config.root, 'VITE_').VITE_API_URL || API_POR_DEFECTO
+    },
+    transformIndexHtml: () => conexionConElBackend(url),
+  }
+}
+
 // https://vite.dev/config/
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), preconectarBackend()],
+  // React en su propio trozo. Es un tercio de lo que se baja al abrir y no cambia entre
+  // despliegues: junto con el código, cada despliegue obligaba a bajarlo otra vez. El
+  // `index.html` los pide a la vez (`modulepreload`), así que no es otra vuelta a la red.
+  build: {
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [{ name: 'react', test: /[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/ }],
+        },
+      },
+    },
+  },
   // Como una VITE_* más y no como un global propio: así se lee con
   // `import.meta.env.VITE_COMMIT_SHA`, igual que el resto de la configuración de
   // instancia, y no hay que enseñarle un nombre nuevo a ESLint.
