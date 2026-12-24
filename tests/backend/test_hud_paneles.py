@@ -4,6 +4,8 @@ Lo que se protege: que el modelo solo pueda elegir piezas del catálogo (ni HTML
 suyos), que las recetas no crezcan sin tope, que reponerlas desde el navegador pase por la
 misma validación y no pise lo que Jarvis haya cambiado, y que los datos pidan el JWT.
 """
+from datetime import timedelta
+
 import pytest
 
 import main
@@ -91,12 +93,14 @@ class TestLosDatos:
         assert r["puntos"] == [{"d": "2026-11-10", "v": 7.5}] and r["unidad"] == "h"
 
     def test_la_agenda_es_una_lista(self, client, auth_headers, monkeypatch):
-        hoy = main._ahora_local().date().isoformat()
+        hoy = main._ahora_local().date()
+        # Relativo a hoy: con una fecha escrita, el test fallaba el día en que llegaba esa fecha.
+        otro = hoy + timedelta(days=3)
         monkeypatch.setattr(main, "_j_agenda", lambda dias=1: {"eventos": [
-            {"dia": hoy, "hora": "15:00", "titulo": "Clase"},
-            {"dia": "2026-12-24", "hora": "00:00", "titulo": "Cena", "todo_el_dia": True}]})
+            {"dia": hoy.isoformat(), "hora": "15:00", "titulo": "Clase"},
+            {"dia": otro.isoformat(), "hora": "00:00", "titulo": "Cena", "todo_el_dia": True}]})
         r = client.get("/hud/datos", headers=auth_headers, params={"fuente": "agenda"}).json()
-        assert r["items"] == [{"a": "15:00", "b": "Clase"}, {"a": "24/12 todo el día", "b": "Cena"}]
+        assert r["items"] == [{"a": "15:00", "b": "Clase"}, {"a": f"{otro:%d/%m} todo el día", "b": "Cena"}]
 
     def test_el_trafico_es_una_cifra(self, client, auth_headers, monkeypatch):
         monkeypatch.setattr(main, "_j_trafico", lambda destino="", preguntar=True: {
