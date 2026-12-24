@@ -58,6 +58,7 @@ import zipfile
 # La lógica pura de la anticipación (docs/JARVIS_ANTICIPA.md): sin red, sin reloj.
 # WhatsApps al llegar a un sitio (docs/WHATSAPP.md): cuándo sale cada uno.
 import al_llegar
+import alexa as alexa_skill
 import ausencias
 import anticipa
 import limpieza
@@ -56025,3 +56026,308 @@ async def telegram_webhook(request: Request):
         return {"ok": True}
     _telegram_lanzar(update)
     return {"ok": True}
+
+
+# ── JARVIS EN EL ECHO: el skill de Alexa ──────────────────────────────────────
+# «Alexa, abre Jarvis», y desde ahí se habla sin repetir «Alexa» hasta que uno calla. Otra
+# boca para el mismo cerebro (`_jarvis_turno_voz`), con la lógica pura en `alexa.py` y el
+# paquete del skill en `alexa/`. Ver `docs/ALEXA.md`. Lo que manda aquí:
+#
+#   - **Alexa da unos ocho segundos** y un turno con herramientas puede tardar más. El turno
+#     va en su hilo: se espera `ALEXA_ESPERA_S` y, si no ha acabado, se dice que sigue y la
+#     siguiente frase recoge el resultado. Nunca se lanza un turno con otro en marcha.
+#   - **Nace apagado y falla cerrado**: sin `ALEXA_SKILL_ID` responde 404, y un Echo que no
+#     esté en `ALEXA_DEVICE_IDS` no llega a Jarvis. En casa vive más gente, y los Echo
+#     comparten cuenta: sin esa lista, cualquiera le hablaría desde la cocina.
+#   - **Lo que se confirma se pregunta con la frase del backend**, no con la del modelo, y
+#     solo vale el «sí» de la frase siguiente, en la misma sesión.
+ALEXA_SKILL_ID     = os.getenv("ALEXA_SKILL_ID", "").strip()
+ALEXA_DEVICE_IDS   = frozenset(d.strip() for d in os.getenv("ALEXA_DEVICE_IDS", "").split(",")
+                               if d.strip())
+# Con el Voice ID de Alexa: si se pone, solo le atiende esa voz. Vacío = no se mira.
+ALEXA_PERSON_ID    = os.getenv("ALEXA_PERSON_ID", "").strip()
+ALEXA_ESPERA_S     = float(os.getenv("ALEXA_ESPERA_S", "6"))
+ALEXA_CONTEXTO_MIN = int(os.getenv("ALEXA_CONTEXTO_MIN", "30"))
+# Una voz de Polly en español de España. Vacío = la de Alexa.
+ALEXA_VOZ          = os.getenv("ALEXA_VOZ", "Enrique").strip()
+
+_ALEXA_CONFIRMAR_S = 120        # lo que vale un «sí» desde que se preguntó
+_ALEXA_GUARDAR_S   = 600        # lo que se guarda una respuesta que no se llegó a decir
+_ALEXA_SIGO        = "Sigo en ello, señor. Dígame «¿y bien?» y se lo cuento."
+
+
+class _AlexaTrabajo:
+    """Un turno en marcha, o acabado y sin decir."""
+    def __init__(self):
+        self.listo = threading.Event()
+        self.texto = ""
+        self.propuesta: Optional[dict] = None
+        self.ts = time.time()
+
+
+_alexa_lock        = threading.Lock()     # el estado
+_alexa_turno_lock  = threading.Lock()     # una petición detrás de otra
+_alexa_ventana: deque = deque(maxlen=JARVIS_MAX_HISTORIAL)
+_alexa_ventana_ts  = 0.0
+_alexa_vistas: dict = {}                  # requestId → cuándo
+_alexa_certificados: dict = {}            # URL ya validada → PEM
+_alexa_pendiente: Optional[dict] = None   # lo último preguntado, con su sesión y su hora
+_alexa_trabajo: Optional[_AlexaTrabajo] = None
+
+
+def _alexa_apuntar(rol: str, texto: str) -> None:
+    global _alexa_ventana_ts
+    if not (texto or "").strip():
+        return
+    with _alexa_lock:
+        _alexa_ventana.append((rol, texto.strip()[:JARVIS_MAX_MENSAJE]))
+        _alexa_ventana_ts = time.time()
+
+
+def _alexa_historial() -> list:
+    with _alexa_lock:
+        if time.time() - _alexa_ventana_ts > ALEXA_CONTEXTO_MIN * 60:
+            _alexa_ventana.clear()
+        return [JarvisTurno(rol=rol, texto=texto) for rol, texto in _alexa_ventana]
+
+
+def _alexa_certificado(url: str) -> bytes:
+    """El PEM de esa URL (ya validada). Se guarda: cambia una vez al año."""
+    with _alexa_lock:
+        pem = _alexa_certificados.get(url)
+    if pem:
+        return pem
+    try:
+        r = http.get(url, timeout=3, allow_redirects=False)
+    except Exception as e:   # noqa: BLE001
+        raise alexa_skill.PeticionInvalida(f"no se pudo bajar ({type(e).__name__})") from e
+    if r.status_code != 200 or not r.content or len(r.content) > 64 * 1024:
+        raise alexa_skill.PeticionInvalida(f"el certificado respondió {r.status_code}")
+    return r.content
+
+
+def _alexa_comprobar(crudo: bytes, url_cert: str, firma: str) -> dict:
+    """La petición leída, o `PeticionInvalida`. En este orden: firma, hora, skill, repetida."""
+    ahora = datetime.now(timezone.utc)
+    url = alexa_skill.url_certificado(url_cert)
+    pem = _alexa_certificado(url)
+    # La cadena se comprueba en cada petición aunque el PEM esté guardado: así caduca solo.
+    alexa_skill.comprobar_firma(crudo, firma, alexa_skill.comprobar_cadena(pem, ahora))
+    try:
+        cuerpo = json.loads(crudo)
+    except ValueError as e:
+        raise alexa_skill.PeticionInvalida("no es JSON") from e
+    p = alexa_skill.leer(cuerpo if isinstance(cuerpo, dict) else {})
+    alexa_skill.comprobar_hora(p["hora"], ahora)
+    if not _token_ok(p["skill"], ALEXA_SKILL_ID):
+        raise alexa_skill.PeticionInvalida("es de otro skill")
+    with _alexa_lock:
+        if len(_alexa_certificados) >= 4 and url not in _alexa_certificados:
+            _alexa_certificados.clear()
+        _alexa_certificados[url] = pem
+        # Una petición firmada vale 150 s: grabada y repetida haría lo mismo dos veces.
+        limite = time.time() - 2 * alexa_skill.TOLERANCIA_S - 10
+        for vieja in [k for k, ts in _alexa_vistas.items() if ts < limite]:
+            del _alexa_vistas[vieja]
+        if not p["id"] or p["id"] in _alexa_vistas:
+            raise alexa_skill.PeticionInvalida("repetida")
+        _alexa_vistas[p["id"]] = time.time()
+    return p
+
+
+def _alexa_adelantar(p: dict, texto: str) -> None:
+    """«Miro la agenda, señor» mientras piensa. Es cosmético: un fallo no toca nada."""
+    base = alexa_skill.api_de_alexa(p["api"])
+    if not (base and p["token"] and texto):
+        return
+    try:
+        http.post(f"{base}/v1/directives", timeout=2,
+                  headers={"Authorization": f"Bearer {p['token']}"},
+                  json=alexa_skill.progresiva(p["id"], texto, ALEXA_VOZ))
+    except Exception as e:   # noqa: BLE001
+        logger.info("Alexa: no salió el relleno (%s)", type(e).__name__)
+
+
+def _alexa_decible(texto: str) -> str:
+    return " ".join(_frase_para_voz(linea) for linea in (texto or "").splitlines()
+                    if linea.strip())
+
+
+def _alexa_pensar(trabajo: _AlexaTrabajo, p: dict, texto: str) -> None:
+    """Un turno de Jarvis. Suelta el resultado en cuanto llega el `fin`; lo de después
+    (destilar la memoria) sigue en este hilo sin que nadie lo espere."""
+    _check_rate("jarvis", "alexa", JARVIS_MAX_REQUESTS, JARVIS_WINDOW_SECONDS)
+    cuerpo = JarvisIn(mensaje=texto[:JARVIS_MAX_MENSAJE], historial=_alexa_historial(), voz=True)
+    adelantado = False
+    for tipo, datos in _jarvis_turno_voz(cuerpo):
+        if tipo == "herramienta" and not adelantado:
+            adelantado = True
+            if time.time() - trabajo.ts < ALEXA_ESPERA_S - 1:
+                _alexa_adelantar(p, str(datos.get("decir") or ""))
+        elif tipo == "error":
+            trabajo.texto = str(datos.get("detalle") or "Se me ha cortado la respuesta.")
+            trabajo.listo.set()
+        elif tipo == "fin":
+            respuesta = (datos.get("respuesta") or "").strip() or "No sé qué decirle, señor."
+            _alexa_apuntar("user", texto)
+            _alexa_apuntar("assistant", respuesta)
+            trabajo.texto = _alexa_decible(respuesta)
+            if datos.get("pendiente"):
+                _alexa_proponer(trabajo, datos["pendiente"])
+            trabajo.listo.set()
+
+
+def _alexa_proponer(trabajo: _AlexaTrabajo, pendiente: dict) -> None:
+    """Lo que hay que confirmar, en una sola pregunta corta y escrita por el backend: lo que
+    se oye es lo que se hace, no lo que el modelo diga que va a hacer."""
+    nombre = str(pendiente.get("herramienta") or "")
+    argumentos = pendiente.get("argumentos") or {}
+    frase = _telegram_describir(nombre, argumentos)
+    if frase.get("error"):
+        trabajo.texto = f"No se lo propongo, señor: {frase['error']}"
+        return
+    texto = frase["texto"].replace("`", "")
+    trabajo.propuesta = {"herramienta": nombre, "argumentos": argumentos, "frase": texto}
+    trabajo.texto = _pregunta_hablada(nombre, texto)
+
+
+def _alexa_hacer(trabajo: _AlexaTrabajo, propuesta: dict) -> None:
+    """Lo que él ha confirmado con un «sí»."""
+    r = _jarvis_ejecutar_confirmado(propuesta["herramienta"], propuesta["argumentos"])
+    if r is None:
+        texto = "No ha salido: esa acción no se confirma por aquí."
+    elif r.get("error") or r.get("ok") is False:
+        texto = "No ha salido: " + str(r.get("error") or "sin motivo")[:300]
+    else:
+        texto = "Hecho, señor. " + _lo_hecho(propuesta["herramienta"], propuesta["argumentos"], r)
+    _alexa_apuntar("assistant", f"(Confirmado por el usuario: {propuesta['frase']}. {texto})")
+    trabajo.texto = _alexa_decible(texto)
+
+
+def _alexa_lanzar(tarea, *args) -> _AlexaTrabajo:
+    global _alexa_trabajo
+    trabajo = _AlexaTrabajo()
+    with _alexa_lock:
+        _alexa_trabajo = trabajo
+
+    def correr():
+        marca = _boca_actual.set("alexa")
+        try:
+            tarea(trabajo, *args)
+        except HTTPException as e:
+            logger.warning("Alexa: el turno falló (%s)", _detalle_http(e))
+            trabajo.texto = f"No he podido, señor. {_detalle_http(e)}."
+        except Exception as e:   # noqa: BLE001 — al Echo hay que decirle algo siempre
+            logger.exception("Alexa: el turno se rompió: %s", e)
+            if not trabajo.listo.is_set():
+                trabajo.texto = "Me he liado con eso, señor. Queda en el registro."
+        finally:
+            trabajo.texto = trabajo.texto or "No sé qué decirle, señor."
+            trabajo.listo.set()
+            _boca_actual.reset(marca)
+    threading.Thread(target=correr, daemon=True, name="alexa-turno").start()
+    return trabajo
+
+
+def _alexa_recoger(trabajo: _AlexaTrabajo, p: dict, hasta: float, antes: str = "") -> dict:
+    """Espera al turno hasta `hasta` (reloj monótono) y lo dice; si no llega, dice que sigue."""
+    global _alexa_trabajo, _alexa_pendiente
+    if not trabajo.listo.wait(max(0.0, hasta - time.monotonic())):
+        return alexa_skill.seguir(_ALEXA_SIGO, ALEXA_VOZ, "¿Señor?")
+    with _alexa_lock:
+        if _alexa_trabajo is trabajo:
+            _alexa_trabajo = None
+        if trabajo.propuesta:
+            # El plazo del «sí» cuenta desde que se pregunta, no desde que se pensó.
+            _alexa_pendiente = {**trabajo.propuesta, "sesion": p["sesion"], "ts": time.time()}
+    insistir = "¿Sí o no, señor?" if trabajo.propuesta else "¿Algo más, señor?"
+    return alexa_skill.seguir(antes + trabajo.texto, ALEXA_VOZ, insistir)
+
+
+def _alexa_atender(p: dict, hasta: float) -> dict:
+    """Una petición ya comprobada → lo que dice el Echo."""
+    global _alexa_pendiente, _alexa_trabajo
+    with _alexa_lock:
+        # Solo vale el «sí» de la frase siguiente: se saca aquí, se conteste lo que se conteste.
+        pendiente, _alexa_pendiente = _alexa_pendiente, None
+        trabajo = _alexa_trabajo
+        if trabajo and trabajo.listo.is_set() and time.time() - trabajo.ts > _ALEXA_GUARDAR_S:
+            trabajo = _alexa_trabajo = None
+    if pendiente and (pendiente["sesion"] != p["sesion"]
+                      or time.time() - pendiente["ts"] > _ALEXA_CONFIRMAR_S):
+        pendiente = None
+
+    if p["tipo"] == "SessionEndedRequest":
+        return alexa_skill.VACIA
+    if p["tipo"] == "LaunchRequest":
+        if trabajo:
+            return _alexa_recoger(trabajo, p, hasta, "Lo que me pidió, señor. ")
+        return alexa_skill.seguir("Dígame, señor.", ALEXA_VOZ, "¿Señor?")
+    if p["tipo"] != "IntentRequest":
+        return alexa_skill.terminar()
+
+    intent, texto = p["intent"], p["texto"]
+    if intent == "AMAZON.YesIntent":
+        texto = "sí"
+    elif intent == "AMAZON.NoIntent":
+        texto = "no"
+    elif intent in ("AMAZON.StopIntent", "AMAZON.CancelIntent", "AMAZON.NavigateHomeIntent"):
+        return alexa_skill.terminar("De acuerdo, no lo hago." if pendiente
+                                    else "A su disposición, señor.", ALEXA_VOZ)
+
+    if pendiente:
+        decision = _respuesta_si_no(texto, pendiente["frase"])
+        if decision:
+            _alexa_apuntar("user", texto)
+            return _alexa_recoger(_alexa_lanzar(_alexa_hacer, pendiente), p, hasta)
+        if decision is False:
+            _alexa_apuntar("assistant", f"(Cancelado por el usuario: {pendiente['frase']})")
+            return alexa_skill.seguir("De acuerdo, no lo hago.", ALEXA_VOZ)
+    if alexa_skill.se_despide(texto):
+        return alexa_skill.terminar("A su disposición, señor.", ALEXA_VOZ)
+    if trabajo:
+        # Diga lo que diga, primero lo que quedó a medias: dos turnos a la vez se pisarían.
+        return _alexa_recoger(trabajo, p, hasta)
+    if intent == "AMAZON.HelpIntent":
+        return alexa_skill.seguir("Pídame lo que quiera, señor: la agenda, la casa, un mensaje. "
+                                  "Para acabar, diga «gracias».", ALEXA_VOZ)
+    if not texto:
+        return alexa_skill.seguir("No le he entendido, señor. ¿Me lo repite?", ALEXA_VOZ,
+                                  "¿Señor?")
+    return _alexa_recoger(_alexa_lanzar(_alexa_pensar, p, texto), p, hasta)
+
+
+def _alexa_responder(crudo: bytes, url_cert: str, firma: str, hasta: float) -> dict:
+    try:
+        p = _alexa_comprobar(crudo, url_cert, firma)
+    except alexa_skill.PeticionInvalida as e:
+        logger.warning("Alexa: petición rechazada (%s)", e)
+        raise HTTPException(status_code=400, detail="Petición no válida")
+    cierre = p["tipo"] == "SessionEndedRequest"
+    if p["aparato"] not in ALEXA_DEVICE_IDS:
+        if cierre:
+            return alexa_skill.VACIA
+        # El id se registra a propósito: es como se da de alta un Echo (docs/ALEXA.md).
+        # Solo existe para este skill y no sirve de credencial.
+        logger.info("Alexa: Echo sin autorizar: %s", p["aparato"][:300])
+        return alexa_skill.terminar("Este Echo no está autorizado.", ALEXA_VOZ)
+    if ALEXA_PERSON_ID and not cierre and not _token_ok(p["persona"], ALEXA_PERSON_ID):
+        return alexa_skill.terminar("No reconozco su voz.", ALEXA_VOZ)
+    with _alexa_turno_lock:
+        return _alexa_atender(p, hasta)
+
+
+@app.post("/alexa")
+async def alexa_webhook(request: Request):
+    """Lo que manda el skill. Sin token: la llave es la firma de Amazon.
+
+    `async` solo para leer el cuerpo CRUDO (la firma es sobre sus bytes); lo demás bloquea
+    y va a un hilo."""
+    hasta = time.monotonic() + ALEXA_ESPERA_S
+    if not ALEXA_SKILL_ID:
+        raise HTTPException(status_code=404, detail="Not Found")
+    _check_rate("alexa", _client_ip(request), 60, 60)
+    crudo = await _leer_cuerpo_limitado(request, MAX_BODY_BYTES)
+    return await asyncio.to_thread(_alexa_responder, crudo,
+                                   request.headers.get("signaturecertchainurl", ""),
+                                   request.headers.get("signature-256", ""), hasta)

@@ -1,0 +1,33 @@
+{
+  "manifest": {
+    "manifestVersion": "1.0",
+    "publishingInformation": {
+      "locales": {
+        "es-ES": {
+          "name": "Jarvis",
+          "summary": "Asistente personal de uso privado.",
+          "description": "Asistente personal de uso privado. No se publica: vive en la fase de desarrollo.",
+          "examplePhrases": [
+            "Alexa, abre jarvis"
+          ],
+          "keywords": []
+        }
+      },
+      "isAvailableWorldwide": false,
+      "distributionCountries": [
+        "ES"
+      ],
+      "distributionMode": "PRIVATE",
+      "category": "SMART_HOME"
+    },
+    "apis": {
+      "custom": {
+        "endpoint": {
+          "uri": "https://<TU-BACKEND>/alexa",
+          "sslCertificateType": "Wildcard"
+        },
+        "interfaces": []
+      }
+    }
+  }
+}

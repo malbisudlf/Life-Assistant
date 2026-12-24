@@ -5,6 +5,8 @@ requests==2.33.1
 python-dotenv==1.2.2
 python-jose[cryptography]==3.5.0
 passlib[bcrypt]==1.7.4
+# Ya la traía python-jose; se nombra porque `alexa.py` comprueba con ella la firma de Amazon.
+cryptography==48.0.1
 openai==2.41.1
 httpx==0.28.1
 python-multipart==0.0.32
