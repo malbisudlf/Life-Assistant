@@ -193,6 +193,10 @@ el resto de patrones del backend en `docs/BACKEND_PATRONES.md`.
   de distinto —la ventana corta de conversación EN MEMORIA, la excepción meditada a «el
   backend no guarda conversaciones»— está en `docs/TELEGRAM.md`.
 
+- **Jarvis en un Echo** (`POST /alexa`, escrito el 2026-12-24 y sin encender): «Alexa, abre
+  Jarvis» con un skill sin publicar. Boca `alexa` en `jarvis_gasto`, el turno de
+  `/jarvis/voz` y la ventana en memoria como la de Telegram. Ver `docs/ALEXA.md`.
+
 - **Jarvis en internet** (`buscar_en_internet`, `leer_pagina`): dos invariantes, y las dos
   son de seguridad, no de comodidad. **Por teléfono no están**: allí Claude tiene shell, así
   que busca `_lectura_internet`, un modelo con estas dos como únicas herramientas y sin otro
