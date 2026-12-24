@@ -1,8 +1,8 @@
 diff --git a/claude-api-server/server.js b/claude-api-server/server.js
-index c895444..6df2f27 100644
+index c895444..112f0ba 100644
 --- a/claude-api-server/server.js
 +++ b/claude-api-server/server.js
-@@ -24,6 +24,15 @@ const {
+@@ -24,6 +24,17 @@ const {
    validateRequiredFields,
    buildRepairPrompt,
  } = require('./structured');
@@ -12,13 +12,15 @@ index c895444..6df2f27 100644
 +const contexto = require('./contexto');
 +// Parche 59: lo que se queda haciendo aparte mientras siguen hablando.
 +const { Trabajos } = require('./trabajos');
++// Parche 61: contestar al acabar la herramienta, sin la segunda vuelta de Claude.
++const atajo = require('./atajo');
 +const { randomUUID } = require('crypto');
 +const SESION_VIVA = process.env.SESION_VIVA !== '0';
 +const SESION_VIVA_MAX = parseInt(process.env.SESION_VIVA_MAX) || 6;
  
  const app = express();
  const PORT = process.env.PORT || 3333;
-@@ -88,6 +97,9 @@ function buildClaudeEnvironment() {
+@@ -88,6 +99,9 @@ function buildClaudeEnvironment() {
      PYENV_ROOT: path.join(HOME, '.pyenv'),
      BUN_INSTALL: path.join(HOME, '.bun'),
      // CRITICAL: These tell Claude Code it's running in the proper environment
@@ -28,7 +30,7 @@ index c895444..6df2f27 100644
      CLAUDECODE: '1',
      CLAUDE_CODE_ENTRYPOINT: 'cli',
    };
-@@ -114,7 +126,79 @@ console.log('[STARTUP] API keys loaded:', apiKeys.join(', '));
+@@ -114,7 +128,79 @@ console.log('[STARTUP] API keys loaded:', apiKeys.join(', '));
  const sessions = new Map();
  
  // Model selection - Sonnet for balanced speed/quality
@@ -109,7 +111,7 @@ index c895444..6df2f27 100644
  
  function parseClaudeStdout(stdout) {
    // Claude Code CLI may output JSONL; when it does, extract the `result` message.
-@@ -144,13 +228,15 @@ function parseClaudeStdout(stdout) {
+@@ -144,13 +230,15 @@ function parseClaudeStdout(stdout) {
    return { response, sessionId };
  }
  
@@ -127,7 +129,7 @@ index c895444..6df2f27 100644
    ];
  
    if (callId) {
-@@ -189,6 +275,160 @@ function runClaudeOnce({ fullPrompt, callId, timestamp }) {
+@@ -189,6 +277,165 @@ function runClaudeOnce({ fullPrompt, callId, timestamp }) {
    });
  }
  
@@ -193,6 +195,8 @@ index c895444..6df2f27 100644
 +    '--output-format', 'stream-json',
 +    '--verbose',
 +    '--model', CLAUDE_MODEL,
++    // Parche 61: dice cuándo acaba cada mensaje, que es lo que hace seguro el atajo.
++    ...(atajo.activo() ? ['--include-partial-messages'] : []),
 +    ...argsEsfuerzo(CLAUDE_ESFUERZO),
 +    ...argsFlacos(callId),
 +  ];
@@ -233,6 +237,8 @@ index c895444..6df2f27 100644
 +const conversa = new Map();
 +// sesión recién copiada -> lo que hay que decirle delante de su primera pregunta.
 +const alEstrenar = new Map();
++// Parche 61: sesión -> lo que Claude escribió después de un atajo y Mikel no oyó.
++const sinOir = new Map();
 +
 +function sesionDe(callId) { return conversa.get(callId) || callId; }
 +
@@ -259,6 +265,7 @@ index c895444..6df2f27 100644
 +  const v = vivas.get(id);
 +  if (v) v.cerrar();
 +  sessions.delete(id);
++  sinOir.delete(id);
 +  borrarMcpLlamada(id);
 +}
 +
@@ -288,7 +295,7 @@ index c895444..6df2f27 100644
  /**
   * Voice Context - Prepended to all voice queries
   *
-@@ -197,6 +437,18 @@ function runClaudeOnce({ fullPrompt, callId, timestamp }) {
+@@ -197,6 +444,18 @@ function runClaudeOnce({ fullPrompt, callId, timestamp }) {
   * - Output COMPLETED for status logging (12 words max)
   * - For Slack delivery requests: do the work, send to Slack, then acknowledge
   */
@@ -307,7 +314,7 @@ index c895444..6df2f27 100644
  const VOICE_CONTEXT = `[VOICE CALL CONTEXT]
  This query comes via voice call. You MUST include BOTH of these lines in your response:
  
-@@ -221,6 +473,24 @@ Example response:
+@@ -221,6 +480,24 @@ Example response:
  
  `;
  
@@ -332,7 +339,7 @@ index c895444..6df2f27 100644
  // Middleware
  app.use(express.json());
  
-@@ -265,8 +535,11 @@ app.post('/ask', async (req, res) => {
+@@ -265,8 +542,11 @@ app.post('/ask', async (req, res) => {
      });
    }
  
@@ -345,7 +352,7 @@ index c895444..6df2f27 100644
  
    console.log(`[${timestamp}] QUERY: "${prompt.substring(0, 100)}..."`);
    console.log(`[${timestamp}] MODEL: ${CLAUDE_MODEL}`);
-@@ -280,33 +553,102 @@ app.post('/ask', async (req, res) => {
+@@ -280,33 +560,119 @@ app.post('/ask', async (req, res) => {
       * 2. VOICE_CONTEXT - general voice call instructions
       * 3. User's prompt - what they actually said
       */
@@ -398,6 +405,10 @@ index c895444..6df2f27 100644
 +      fullPrompt += alEstrenar.get(sid);
 +      alEstrenar.delete(sid);
 +    }
++    if (sinOir.has(sid)) {
++      fullPrompt += sinOir.get(sid);
++      sinOir.delete(sid);
++    }
 +    fullPrompt += horaAhora() + prompt;
 +    // Parche 57: la frase, al backend, antes de que Claude pueda usar nada con ella.
 +    if (callId) await avisarTurno(sid, prompt);
@@ -414,7 +425,19 @@ index c895444..6df2f27 100644
 +          viva.fijarModelo(CLAUDE_MODEL_PESADO);
 +          if (CLAUDE_ESFUERZO) viva.fijarEsfuerzo(CLAUDE_ESFUERZO_PESADO);
 +        }
-+        const turno = viva.preguntar(fullPrompt, fondoMs ? { topeMs: TRABAJO_TOPE_MS } : undefined);
++        // Parche 61: «piénsalo bien» no: lo que se piensa es la respuesta, no la herramienta.
++        const conAtajo = callId && !pesado && atajo.activo() ? {
++          atajo: atajo.respuestaDe,
++          alAcabar: ({ dicho, final, despues, duration_ms: entera }) => {
++            console.log(`[${new Date().toISOString()}] ATAJO: la vuelta entera habría sido ${entera}ms`);
++            const falta = atajo.loQueFalta(dicho, final, despues);
++            if (falta && sessions.has(sid)) {
++              sinOir.set(sid, falta);
++              console.warn(`[${new Date().toISOString()}] ATAJO: Claude siguió con ${despues} herramientas más; se le dice en la frase siguiente`);
++            }
++          },
++        } : {};
++        const turno = viva.preguntar(fullPrompt, { ...(fondoMs ? { topeMs: TRABAJO_TOPE_MS } : {}), ...conAtajo });
 +        // Parche 59: si tarda, sigue aparte y se contesta ya.
 +        if (fondoMs && callId && !esAvisoSaliente && !await acabaAntes(turno, fondoMs)) {
 +          const trabajo = dejarAparte(callId, sid, turno, req.body.frase || prompt, timestamp);
@@ -428,6 +451,7 @@ index c895444..6df2f27 100644
 +          if (CLAUDE_ESFUERZO) viva.fijarEsfuerzo(CLAUDE_ESFUERZO);
 +        }
 +        duration_ms = r.duration_ms;
++        if (r.adelantada) console.log(`[${new Date().toISOString()}] ATAJO: contestado al acabar la herramienta (${duration_ms}ms)`);
 +        if (r.isError) {
 +          console.error(`[${new Date().toISOString()}] ERROR (sesión viva): ${r.response.substring(0, 500)}`);
 +          return res.json({ success: false, error: `Claude CLI failed: ${r.response}`, duration_ms });
@@ -466,7 +490,7 @@ index c895444..6df2f27 100644
  
      res.json({ success: true, response, sessionId, duration_ms });
  
-@@ -389,7 +731,7 @@ app.post('/ask-structured', async (req, res) => {
+@@ -389,7 +755,7 @@ app.post('/ask-structured', async (req, res) => {
  
      for (let attempt = 0; attempt <= retries; attempt++) {
        attemptsMade = attempt + 1;
@@ -475,7 +499,7 @@ index c895444..6df2f27 100644
        totalDuration += duration_ms;
  
        if (code !== 0) {
-@@ -472,11 +814,144 @@ app.post('/end-session', (req, res) => {
+@@ -472,11 +838,145 @@ app.post('/end-session', (req, res) => {
    const { callId } = req.body;
    const timestamp = new Date().toISOString();
  
@@ -494,6 +518,7 @@ index c895444..6df2f27 100644
 +    trabajos.colgado(callId);
 +  }
 +
++  sinOir.delete(callId);
    if (callId && sessions.has(callId)) {
      sessions.delete(callId);
      console.log(`[${timestamp}] SESSION ENDED: ${callId}`);
@@ -620,7 +645,7 @@ index c895444..6df2f27 100644
    res.json({ success: true });
  });
  
-@@ -503,17 +978,22 @@ app.get('/', (req, res) => {
+@@ -503,17 +1003,22 @@ app.get('/', (req, res) => {
      endpoints: {
        'POST /ask': 'Send a prompt to Claude',
        'POST /ask-structured': 'Send a prompt and return validated JSON (n8n)',
@@ -1253,7 +1278,7 @@ index 23326b5..db971f6 100644
    isAvailable
  };
 diff --git a/voice-app/lib/conversation-loop.js b/voice-app/lib/conversation-loop.js
-index ec1c60c..e67dfdf 100644
+index ec1c60c..8c43810 100644
 --- a/voice-app/lib/conversation-loop.js
 +++ b/voice-app/lib/conversation-loop.js
 @@ -13,29 +13,45 @@
@@ -1450,7 +1475,7 @@ index ec1c60c..e67dfdf 100644
  
      while (turnCount < maxTurns && callActive) {
        turnCount++;
-@@ -256,80 +315,292 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+@@ -256,80 +315,310 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
          break;
        }
  
@@ -1506,6 +1531,18 @@ index ec1c60c..e67dfdf 100644
 +      let llamado = false;
 +      // Parche 56: el audio de la frase, por si un «sí» dudoso necesita una segunda escucha.
 +      let audioDeLaFrase = null;
++      // Parche 20: lo que contestas a «¿lo hago?» lo decide la voice-app, no Claude.
++      const confirmar = function (pendiente, texto) {
++        return resolverConfirmacion(pendiente, texto, {
++          endpoint, session, ttsService, voiceId,
++          log: (m) => logger.info(m, { callUuid }),
++          reoir: audioDeLaFrase && typeof whisperClient.reoir === 'function'
++            ? function () { return whisperClient.reoir(audioDeLaFrase, OPCIONES_AUDIO); } : null,
++          // Parche 62: los dos Whisper de casa, en español, que votan un «sí» dudoso.
++          otrosOidos: audioDeLaFrase && typeof whisperClient.oidosDeCasa === 'function'
++            ? whisperClient.oidosDeCasa(audioDeLaFrase, OPCIONES_AUDIO) : []
++        });
++      };
 +      let fueInterrupcion = false;
 +      const crono = cronometro.turno(callUuid, 'saliente');
 +      const logCrono = (m) => logger.info(m, { callUuid });
@@ -1641,6 +1678,18 @@ index ec1c60c..e67dfdf 100644
 +
 +        logger.info('Transcribed', { callUuid, transcript });
 +
++        // Parche 62: con una pregunta en el aire, «T» o nada puede ser un «sí» que el oído rápido
++        // no ha sabido escribir. Se vota antes de decirle que no se le ha entendido.
++        if ((!transcript || transcript.trim().length < 2) && pendienteConfirmar && audioDeLaFrase) {
++          const rv = await confirmar(pendienteConfirmar, transcript || '');
++          if (rv.resuelta) {
++            pendienteConfirmar = rv.pendiente || null;
++            interrumpio = rv.interrumpio;
++            avisoLectura = rv.aviso;
++            continue;
++          }
++        }
++
 +        if ((!transcript || transcript.trim().length < 2) && pasiva.activa) {
 +          // Parche 35: ruido en mitad de una pregunta: sigue esperando el sí o el no.
 +          if (!pendienteConfirmar) pasiva.dormir();
@@ -1697,16 +1746,10 @@ index ec1c60c..e67dfdf 100644
 -        );
 -        if (callActive) await endpoint.play(promptUrl);
 -        continue;
-+      // Parche 20: lo que contestas a «¿lo hago?» lo decide la voice-app, no Claude.
 +      if (pendienteConfirmar) {
 +        const pendiente = pendienteConfirmar;
 +        pendienteConfirmar = null;
-+        const rc = await resolverConfirmacion(pendiente, transcript, {
-+          endpoint, session, ttsService, voiceId,
-+          log: (m) => logger.info(m, { callUuid }),
-+          reoir: audioDeLaFrase && typeof whisperClient.reoir === 'function'
-+            ? function () { return whisperClient.reoir(audioDeLaFrase, OPCIONES_AUDIO); } : null
-+        });
++        const rc = await confirmar(pendiente, transcript);
 +        if (rc.resuelta) {
 +          pendienteConfirmar = rc.pendiente || null;
 +          interrumpio = rc.interrumpio;
@@ -1799,7 +1842,7 @@ index ec1c60c..e67dfdf 100644
        }
  
        // ============================================
-@@ -339,36 +610,26 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+@@ -339,36 +628,26 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
        // Check if call still active before thinking feedback
        if (!callActive) break;
  
@@ -1855,7 +1898,7 @@ index ec1c60c..e67dfdf 100644
  
        // Check if call ended during Claude processing
        if (!callActive) {
-@@ -376,14 +637,64 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+@@ -376,14 +655,64 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
          break;
        }
  
@@ -1923,7 +1966,7 @@ index ec1c60c..e67dfdf 100644
  
        logger.info('Turn complete', { callUuid, turn: turnCount });
      }
-@@ -391,15 +702,17 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+@@ -391,15 +720,17 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
      // Max turns reached
      if (turnCount >= maxTurns && callActive) {
        const maxUrl = await ttsService.generateSpeech(
@@ -1943,7 +1986,7 @@ index ec1c60c..e67dfdf 100644
      logger.error('Conversation loop error', {
        callUuid,
        error: error.message,
-@@ -409,7 +722,7 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+@@ -409,7 +740,7 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
      try {
        if (session) session.setCaptureEnabled(false);
        if (callActive) {
@@ -1952,7 +1995,7 @@ index ec1c60c..e67dfdf 100644
          await endpoint.play(errUrl);
        }
      } catch (e) {
-@@ -417,6 +730,12 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+@@ -417,6 +748,12 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
      }
    } finally {
      logger.info('Conversation loop cleanup', { callUuid });
@@ -1965,7 +2008,7 @@ index ec1c60c..e67dfdf 100644
  
      // Remove dialog listener
      dialog.off('destroy', onDialogDestroy);
-@@ -447,6 +766,7 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
+@@ -447,6 +784,7 @@ async function runConversationLoop(endpoint, dialog, callUuid, options) {
        }
      }
    }
@@ -4070,7 +4113,7 @@ index 234b7b5..e5491fd 100644
 +  vozPedida
  };
 diff --git a/voice-app/lib/whisper-client.js b/voice-app/lib/whisper-client.js
-index fae405d..a9673a7 100644
+index fae405d..ea64e59 100644
 --- a/voice-app/lib/whisper-client.js
 +++ b/voice-app/lib/whisper-client.js
 @@ -1,6 +1,12 @@
@@ -4303,7 +4346,7 @@ index fae405d..a9673a7 100644
    }
  
    // Convert PCM to WAV if needed
-@@ -71,42 +248,80 @@ async function transcribe(audioBuffer, options = {}) {
+@@ -71,42 +248,91 @@ async function transcribe(audioBuffer, options = {}) {
      wavBuffer = audioBuffer;
    }
  
@@ -4397,12 +4440,23 @@ index fae405d..a9673a7 100644
 +  if (!process.env.OPENAI_API_KEY) return Promise.resolve("");
 +  const o = opciones || {};
 +  return pedirAOpenAI(pcmToWav(audioBuffer, o.sampleRate || 8000), o.language || "es", null, OPENAI_RESERVA);
++}
++
++// Parche 62: los dos modelos del oído de jacobo (`small` y `turbo`), en español forzado, para
++// votar un «sí» que el oído rápido no ha entendido. Lista vacía si el oído está caído.
++function oidosDeCasa(audioBuffer, opciones) {
++  if (!oidoDisponible()) return [];
++  const o = Object.assign({ format: "pcm" }, opciones || {}, { language: "es", soloOido: true });
++  return [true, false].map(function (rapido) {
++    return function () { return transcribe(audioBuffer, Object.assign({}, o, { rapido: rapido })); };
++  });
  }
  
  module.exports = {
    transcribe,
 +  sombra,
 +  reoir,
++  oidosDeCasa,
    pcmToWav,
 -  isAvailable
 +  isAvailable,

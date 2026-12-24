@@ -2643,8 +2643,8 @@ Vuelta atrás: los `.bak-p60`, o `CLAUDE_ESFUERZO=` (vacío) en el servicio.
 ## El parche 61: contestar al acabar la herramienta (2026-12-23)
 
 `telefono/parche-61.diff`, solo el `claude-api-server` (`atajo.js`, nuevo; `sesion-viva.js` y
-`server.js`), más el backend y el RUNBOOK. No hay que reconstruir la voice-app. **Escrito y
-medido, sin aplicar.**
+`server.js`), más el backend y el RUNBOOK. No hay que reconstruir la voice-app. **Aplicado
+en caja el 2026-12-24**, con el backend `3df555b` y el RUNBOOK a la vez.
 
 **Dónde se va el tiempo de Claude** (156 frases de Mikel en 45 días, de las transcripciones de
 `caja`; segundos dentro de la sesión, sin oído ni voz):
@@ -2811,7 +2811,7 @@ pregunta: 18 falsos de 150. Los dos Whisper a la vez: atascan la gráfica y uno 
 **Un «Okay» del oído rápido vale medio voto**, igual que «See»: contado como claro, con un «Te»
 del otro oído abría la puerta sin que nadie hubiera oído un sí (visto al revisarlo, el 24).
 
-**Aplicarlo.** No necesita variables ni tocar jacobo, y no comparte ningún fichero con el 61:
+**Aplicado en caja el 2026-12-24** (imagen `antes-p62`). No necesita variables ni tocar jacobo, y no comparte ningún fichero con el 61:
 comprobado sobre la foto, entran los dos en cualquier orden. Sin llamadas en curso:
 
 ```bash
