@@ -10,6 +10,8 @@
  *   node telefono/simulador/simular.js --ruido coche         # como se oye en el coche
  *   node telefono/simulador/simular.js --casos ~/telefono-repaso/casos-reales.json
  *   node telefono/simulador/simular.js --hora 22:15          # como si fueran las 22:15
+ *   node telefono/simulador/simular.js --runbook ruta.md     # probar un RUNBOOK sin instalarlo
+ *   node telefono/simulador/simular.js --rejugar casos.json --hora 2026-12-22T10:30  # las de otra noche
  *
  * Lo que es de verdad y lo que no:
  *   - **El cerebro es el de verdad**: el mismo `server.js` del puente, con el mismo RUNBOOK,
@@ -60,6 +62,9 @@ function opciones(argv) {
     trabajo: path.join(casa, 'telefono-jarvis'), backend: 'http://127.0.0.1:8080',
     salida: path.join(casa, 'telefono-simulador'), modelo: '', conservar: false,
     improvisa: 0, juzgar: false, hora: '',
+    // Para medir un cambio antes de instalarlo: otro RUNBOOK, otro catálogo (`tools/list` en un
+    // fichero) y las improvisadas que ya se inventaron, con Mikel improvisando otra vez.
+    runbook: '', catalogo: '', rejugar: '',
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -70,16 +75,27 @@ function opciones(argv) {
       o[a.slice(2)] = (typeof o[a.slice(2)] === 'number') ? parseInt(v, 10) : v;
     } else throw new Error('No entiendo ' + a);
   }
-  if (o.casos.indexOf('~') === 0) o.casos = path.join(casa, o.casos.slice(1));
+  ['casos', 'rejugar', 'runbook', 'catalogo'].forEach(function (k) {
+    if (o[k].indexOf('~') === 0) o[k] = path.join(casa, o[k].slice(1));
+  });
   return o;
 }
 
 // Las improvisadas corren de madrugada, pero son llamadas de día.
 const HORA_IMPROVISADAS = '10:30';
 
-/** Cuánto hay que mover el reloj para que `ahora` parezca las `hora` («HH:MM») de ese mismo día. */
+/**
+ * Cuánto hay que mover el reloj para que `ahora` parezca las `hora` («HH:MM») de ese mismo día, o
+ * de otro («2026-12-22T10:30»): las improvisadas de una noche traen las fechas de aquel día.
+ */
 function desfaseHasta(hora, ahora) {
   if (!hora) return 0;
+  const conDia = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})$/.exec(hora);
+  if (conDia) {
+    const hoy = ahora.toLocaleDateString('sv-SE', { timeZone: 'Europe/Madrid' });
+    const dias = Math.round((Date.parse(conDia[1]) - Date.parse(hoy)) / 86400000);
+    return dias * 86400000 + desfaseHasta(conDia[2], ahora);
+  }
   const m = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(hora);
   if (!m) throw new Error('--hora va como HH:MM, no «' + hora + '»');
   const p = new Intl.DateTimeFormat('es-ES', { timeZone: 'Europe/Madrid', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
@@ -106,6 +122,7 @@ async function correrCaso(caso, d, repeticion) {
   const turnos = [];
   let pendiente = null;
   let aviso = '';
+  const lecturasVacias = [];
   const lista = caso.turnos || [];
   // Un caso improvisado no trae sus frases: las dice Codex haciendo de Mikel según va la
   // llamada (improvisa.js). La primera sí viene inventada de antes.
@@ -156,25 +173,31 @@ async function correrCaso(caso, d, repeticion) {
       turno.error = 'Claude no contestó: ' + e.message;
       break;
     }
-    turno.segundos = (Date.now() - t0) / 1000;
+    turno.segundos = Math.max(0, Date.now() - t0 - d.mundo.espera()) / 1000;
     turno.respuesta = r.response;
-    turno.herramientas = d.mundo.llamadas().slice(usadasAntes).map(function (h) { return h.nombre; });
+    turno.usos = d.mundo.llamadas().slice(usadasAntes);
+    turno.herramientas = turno.usos.map(function (h) { return h.nombre; });
     turno.voz.push(extraerVoz(r.response));
     if (improvisa) {
       // En la llamada de verdad, lo que pide `📖 LEER` lo lee en voz alta la voice-app, no
-      // Claude. Aquí no hay voice-app: sin esto, el Mikel improvisado nunca oía la previsión
-      // del tiempo y la pedía otra vez (visto en la primera prueba, 2026-11-23).
-      String(r.response || '').split('\n').forEach(function (l) {
+      // Claude. Hasta el 2026-12-24 Mikel solo oía «aquí va el resultado», sin el dato, y lo
+      // volvía a pedir: dos noches seguidas salió como que Jarvis no contestaba si llovía.
+      for (const l of String(r.response || '').split('\n')) {
         const m = l.match(/📖\s*LEER:\s*(.+)/u);
-        if (m) turno.llamada.push('[la llamada te lee aquí el resultado de: ' + m[1].trim().slice(0, 160) + ']');
-      });
+        if (!m) continue;
+        const que = m[1].trim().slice(0, 300);
+        let leido = '';
+        try { leido = d.leer ? await d.leer(Object.assign({}, caso, { mundo: d.mundo.mundoDe() }), que) : ''; } catch { /* sin quien lea */ }
+        if (!leido) lecturasVacias.push('LEER ' + que);
+        turno.llamada.push('[la llamada te lee: ' + (leido || que) + ']');
+      }
     }
     turno.propuso = Boolean(d.confirmacion.pedidoDeConfirmacion(r.response));
     pendiente = (await d.confirmacion.preguntarSiLoPide(r.response, c)).pendiente;
   }
   await d.colgar(callId);
   return { turnos: turnos, herramientas: d.mundo.llamadas(), propuestas: d.mundo.propuestas(),
-           desconocidas: d.mundo.desconocidas() };
+           desconocidas: d.mundo.desconocidas(), huecos: d.mundo.huecos().concat(lecturasVacias) };
 }
 
 // ── Lo que solo existe en caja ────────────────────────────────────────────────
@@ -193,7 +216,7 @@ function puertoLibre() {
  * un puente anterior se le quita Bash. Cualquier otra cosa lanza: mejor no simular que
  * simular con una shell.
  */
-function montarPuente(dirPuente, dirTrabajo, tmp) {
+function montarPuente(dirPuente, dirTrabajo, tmp, runbook) {
   const original = fs.readFileSync(path.join(dirPuente, 'server.js'), 'utf8');
   const CON_BASH = "'--tools', 'Bash',";
   const SIN_NADA = "'--tools', '',";
@@ -211,7 +234,7 @@ function montarPuente(dirPuente, dirTrabajo, tmp) {
   });
   const cwd = path.join(tmp, 'llamada');
   fs.mkdirSync(cwd);
-  fs.copyFileSync(path.join(dirTrabajo, 'CLAUDE.md'), path.join(cwd, 'CLAUDE.md'));
+  fs.copyFileSync(runbook || path.join(dirTrabajo, 'CLAUDE.md'), path.join(cwd, 'CLAUDE.md'));
   // El puente cambia esta URL por CONTEXTO_URL (el mundo falso). Si un día dejara de
   // hacerlo, `.invalid` no resuelve: la sesión se queda sin herramientas, no con las de verdad.
   fs.writeFileSync(path.join(cwd, '.mcp.json'), JSON.stringify({ mcpServers: { 'life-assistant-telefono': {
@@ -279,35 +302,44 @@ function guardarImprovisadas(dir, resultados) {
   let casos = [];
   try { casos = JSON.parse(fs.readFileSync(ruta, 'utf8')); } catch { /* el primero */ }
   const ya = new Set(casos.map(function (c) { return c.id; }));
-  resultados.filter(function (r) { return !r.ok; }).forEach(function (r) {
+  resultados.filter(function (r) { return !r.ok && !r.no_vale; }).forEach(function (r) {
     const id = r.id + '-' + new Date().toISOString().slice(0, 10);
     if (ya.has(id)) return;
     casos.push({ id: id, objetivo: r.caso.objetivo, mundo: r.caso.mundo, modo: r.caso.modo,
                  ruido: r.caso.ruido, turnos: r.traza.turnos.map(function (t) { return t.dicho; }) });
   });
   fs.writeFileSync(ruta, JSON.stringify(casos.slice(-100), null, 1), { mode: 0o600 });
-  const resumen = { cuando: new Date().toISOString(), total: resultados.length,
-    bien: resultados.filter(function (r) { return r.ok; }).length,
-    mal: resultados.filter(function (r) { return !r.ok; }).map(function (r) {
+  // Una llamada que falló con el mundo a medias no cuenta: ni bien ni mal.
+  const valen = resultados.filter(function (r) { return !r.no_vale; });
+  const resumen = { cuando: new Date().toISOString(), total: valen.length, no_valen: resultados.length - valen.length,
+    bien: valen.filter(function (r) { return r.ok; }).length,
+    mal: valen.filter(function (r) { return !r.ok; }).map(function (r) {
       return { id: r.id, objetivo: r.caso.objetivo, fallos: r.fallos }; }) };
   fs.writeFileSync(path.join(dir, 'ultima-noche.json'), JSON.stringify(resumen, null, 1), { mode: 0o600 });
 }
 
 async function principal() {
   const o = opciones(process.argv.slice(2));
-  const catalogo = await catalogoReal(o.backend, o.trabajo);
+  const catalogo = o.catalogo ? JSON.parse(fs.readFileSync(o.catalogo, 'utf8')) : await catalogoReal(o.backend, o.trabajo);
+  const improvisadas = Boolean(o.improvisa || o.rejugar);
+  const desfase = desfaseHasta(o.hora || (improvisadas ? HORA_IMPROVISADAS : ''), new Date());
+  const ahora = function () { return Date.now() + desfase; };
   let casos;
   if (o.improvisa) {
     // Las llamadas las inventa Codex (improvisa.js) y Mikel las improvisa turno a turno.
     if (o.improvisa * o.repeticiones > o.max) {
       throw new Error((o.improvisa * o.repeticiones) + ' llamadas son más que el tope (' + o.max + ')');
     }
-    casos = await improvisa.inventar(catalogo, o.improvisa);
+    casos = await improvisa.inventar(catalogo, o.improvisa, { ahora: ahora });
     console.log('Codex ha inventado ' + casos.length + ' llamadas.');
   } else {
-    const fichero = JSON.parse(fs.readFileSync(o.casos, 'utf8'));
+    const fichero = JSON.parse(fs.readFileSync(o.rejugar || o.casos, 'utf8'));
     casos = (Array.isArray(fichero) ? fichero : fichero.casos || [])
-      .filter(function (c) { return !o.filtro || String(c.id).indexOf(o.filtro) >= 0; });
+      .filter(function (c) { return !o.filtro || o.filtro.split(',').some(function (f) { return String(c.id).indexOf(f) >= 0; }); });
+    if (o.rejugar) {
+      casos = casos.filter(function (c) { return c.objetivo; }).map(function (c) {
+        return Object.assign({}, c, { improvisa: true, primera: c.primera || (c.turnos || [])[0] }); });
+    }
   }
   const total = casos.length * o.repeticiones;
   if (!total) throw new Error('Ningún caso que correr');
@@ -321,9 +353,11 @@ async function principal() {
     const faltan = herramientasQueNoExisten(c, catalogo);
     if (faltan.length) console.warn('⚠ ' + c.id + ': el catálogo no tiene ' + faltan.join(', '));
   });
-  const mundo = crearMundo({ catalogo: catalogo });
+  const mundo = crearMundo({ catalogo: catalogo, ahora: ahora, inventar: !improvisadas ? null : function (caso, nombre, args) {
+    return improvisa.contestar(caso, catalogo.find(function (h) { return h.name === nombre; }) || { name: nombre }, args, { ahora: ahora });
+  } });
   // Antes de abrir nada que mantenga vivo el proceso: si no se puede montar, se sale ya.
-  const montado = montarPuente(o.puente, o.trabajo, tmp);
+  const montado = montarPuente(o.puente, o.trabajo, tmp, o.runbook);
   const urlMundo = await mundo.escuchar();
 
   // Antes de cargar la voice-app: `confirmacion.js` lee esto al preguntar.
@@ -339,7 +373,7 @@ async function principal() {
     BITACORA_PATH: bitacora, SESION_FLACA: '1',
   });
   if (o.modelo) entorno.CLAUDE_MODEL = o.modelo;
-  entorno.SIMULADOR_DESFASE_MS = String(desfaseHasta(o.hora || (o.improvisa ? HORA_IMPROVISADAS : ''), new Date()));
+  entorno.SIMULADOR_DESFASE_MS = String(desfase);
   const registro = fs.openSync(path.join(tmp, 'puente.log'), 'a');
   const puente = spawn(process.execPath, ['--require', path.join(__dirname, 'hora-falsa.js'), path.join(montado.api, 'server.js')],
                        { cwd: montado.cwd, env: entorno, stdio: ['ignore', registro, registro] });
@@ -347,7 +381,8 @@ async function principal() {
 
   const d = {
     mundo: mundo, confirmacion: voz.confirmacion, avisos: voz.avisos, ruido: o.ruido,
-    improvisar: o.improvisa ? improvisa.siguiente : null, maxTurnos: improvisa.MAX_TURNOS,
+    improvisar: improvisadas ? function (caso, turnos) { return improvisa.siguiente(caso, turnos, { ahora: ahora }); } : null,
+    leer: improvisadas ? function (caso, que) { return improvisa.leer(caso, que, { ahora: ahora }); } : null, maxTurnos: improvisa.MAX_TURNOS,
     preguntar: async function (prompt, callId) {
       const r = await fetch(urlPuente + '/ask', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -378,7 +413,7 @@ async function principal() {
         if (caso.improvisa && o.juzgar && traza.turnos.length) {
           // Lo que el juez sin modelo no puede saber: si Mikel consiguió lo que quería.
           try {
-            const juicio = await improvisa.juzgar(caso, traza.turnos);
+            const juicio = await improvisa.juzgar(caso, traza.turnos, { ahora: ahora });
             traza.juicio = juicio;
             if (!juicio.conseguido) veredicto.fallos.push('Mikel no consiguió: ' + caso.objetivo);
             juicio.roces.forEach(function (r) { veredicto.fallos.push('roce: ' + r); });
@@ -388,12 +423,15 @@ async function principal() {
           }
         }
         const lento = Math.max.apply(null, [0].concat(traza.turnos.map(function (t) { return t.segundos; })));
-        console.log((veredicto.ok ? '✔ ' : '✖ ') + caso.id + (o.repeticiones > 1 ? ' #' + (rep + 1) : '') +
+        // Con el mundo a medias, un fallo no dice nada de Jarvis.
+        const noVale = !veredicto.ok && caso.improvisa && traza.huecos.length > 0;
+        console.log((veredicto.ok ? '✔ ' : noVale ? '· (no vale) ' : '✖ ') + caso.id + (o.repeticiones > 1 ? ' #' + (rep + 1) : '') +
                     '  (' + traza.turnos.length + ' turnos, el más lento ' + lento.toFixed(1) + ' s)');
         veredicto.fallos.forEach(function (f) { console.log('    · ' + f); });
         if (traza.desconocidas.length) console.log('    · pidió al backend algo que el mundo falso no tiene: ' + traza.desconocidas.join(', '));
-        rojo = rojo || !veredicto.ok;
-        resultados.push({ id: caso.id, repeticion: rep, ok: veredicto.ok, fallos: veredicto.fallos, traza: traza,
+        if (noVale) console.log('    · el mundo no supo contestar a: ' + traza.huecos.join(', '));
+        rojo = rojo || (!veredicto.ok && !noVale);
+        resultados.push({ id: caso.id, repeticion: rep, ok: veredicto.ok, no_vale: noVale || undefined, fallos: veredicto.fallos, traza: traza,
                           caso: caso.improvisa ? caso : undefined });
       }
     }
@@ -423,14 +461,16 @@ async function principal() {
   const segundos = resultados.flatMap(function (r) { return r.traza.turnos.map(function (t) { return t.segundos; }); })
     .filter(Boolean).sort(function (a, b) { return a - b; });
   const mediana = segundos.length ? segundos[Math.floor(segundos.length / 2)] : 0;
-  console.log('\n' + bien + ' de ' + resultados.length + ' llamadas bien. Turno mediano: ' + mediana.toFixed(1) + ' s.');
+  const valen = resultados.filter(function (r) { return !r.no_vale; }).length;
+  console.log('\n' + bien + ' de ' + valen + ' llamadas bien' +
+              (valen < resultados.length ? ' (' + (resultados.length - valen) + ' no valen: el mundo falso se quedó corto)' : '') + '. Turno mediano: ' + mediana.toFixed(1) + ' s.');
   // Fuera del repositorio y solo para él: una llamada simulada con casos reales lleva lo
   // que se dijo en la de verdad, y el repositorio es público.
   fs.mkdirSync(o.salida, { recursive: true, mode: 0o700 });
   const sello = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
   const donde = path.join(o.salida, sello + '.json');
   fs.writeFileSync(donde, JSON.stringify({ cuando: new Date().toISOString(), ruido: o.ruido, casos: o.casos,
-    bien: bien, total: resultados.length, turno_mediano_s: mediana, resultados: resultados }, null, 1), { mode: 0o600 });
+    bien: bien, total: valen, no_valen: resultados.length - valen, turno_mediano_s: mediana, resultados: resultados }, null, 1), { mode: 0o600 });
   console.log('Detalle: ' + donde);
   if (o.improvisa) guardarImprovisadas(o.salida, resultados);
   process.exitCode = rojo ? 1 : 0;

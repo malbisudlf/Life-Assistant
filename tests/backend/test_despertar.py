@@ -270,7 +270,7 @@ class TestFalloConNombre:
     @pytest.mark.parametrize("hora, ruta, mensaje", [
         (10, "/ha/brief-tick?token=ha-poll-token", "Resumen diario: fallo al enviarlo por hora tope"),
         (7, "/despertar?token=brief-token", "Despertar: fallo al construir o enviar el resumen"),
-        (7, "/brief/send?token=brief-token",
+        (11, "/brief/send?token=brief-token",
          "Resumen diario: fallo inesperado al construir o enviar el correo"),
     ])
     def test_el_fallo_del_envio_dice_su_tipo(self, client, mock_requests, graph_token,
@@ -924,9 +924,10 @@ class TestEsperaAlSueno:
         llegue la noche, o a la hora tope sin ella."""
         sueno_de_hoy(mock_requests, False)
         preparar(mock_requests, monkeypatch)
-        avisos = []
+        avisos, caducan = [], []
         monkeypatch.setattr(main, "_apuntar_aviso",
-                            lambda regla, texto, **kw: avisos.append((regla, texto)) or True)
+                            lambda regla, texto, **kw: avisos.append((regla, texto))
+                            or caducan.append(kw.get("caduca")) or True)
         reloj(monkeypatch, 7, 15)
         client.post("/despertar?token=brief-token&fuente=cargador")
 
@@ -937,6 +938,8 @@ class TestEsperaAlSueno:
         assert r.json()["aviso_sueno_sin_sincronizar"] is True
         assert _SMTPFalso.enviados == []
         assert [t for regla, t in avisos if regla == "reloj_sync"], "tiene que avisar al movil"
+        # Retenido por una clase, el 23/12/2026 sonó a las 19:00: pasada la hora tope, no.
+        assert caducan[0] == _a_las(*main.HORA_TOPE)
         assert main._despertar_esperado(_a_las(8, 5)) == _a_las(7, 15)
 
         # El siguiente tick no vuelve a avisar: una vez por espera.
@@ -1412,6 +1415,14 @@ class TestDondeEstaElAtasco:
         assert len(textos) == 1
         assert "exportador" in textos[0] and "auto_export" in textos[0]
         assert "pulsera" in textos[0], "hay que decir también lo que NO es"
+
+    def test_si_el_siguiente_envio_esta_al_caer_se_espera(
+            self, client, mock_requests, graph_token, monkeypatch):
+        """Exportó a las 07:12 y manda cada hora: a las 08:05 el aviso llegaba un minuto
+        antes que el dato."""
+        assert self._avisar_a_las_ocho(
+            client, mock_requests, monkeypatch,
+            [{"created_at": self._utc(7, 12), "fuente": "auto_export"}]) == []
 
     def test_sin_poder_preguntar_se_queda_el_consejo_de_siempre(
             self, client, mock_requests, graph_token, monkeypatch):

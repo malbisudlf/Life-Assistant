@@ -15,6 +15,7 @@ const path = require('path');
 
 const improvisa = require('../improvisa');
 const { crearMundo } = require('../mundo');
+const { ahoraDicho, enMadrid } = require('../estado');
 const { correrCaso } = require('../simular');
 
 test('codex: sin terminal, sin web, sin la config del usuario', function () {
@@ -95,4 +96,106 @@ test('el repaso cuenta la noche del simulador, y dice si anoche no corrió', fun
     assert.doesNotMatch(falta.informe, /5 de 6/);
     assert.strictEqual(simulacionDeAnoche(dir, Date.now() + 49 * 3600 * 1000).mal, 0);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ── El mundo se acuerda (2026-12-24) ─────────────────────────────────────────
+
+const JUEVES = Date.parse('2026-12-24T09:30:00Z');   // 10:30 en Madrid
+function mundoDe(caso, inventar) {
+  const m = crearMundo({ catalogo: [], ahora: function () { return JUEVES; }, inventar: inventar });
+  m.poner(caso);
+  return m;
+}
+async function pedir(m, nombre, args) {
+  const r = await m.rpc({ id: 1, method: 'tools/call', params: { name: nombre, arguments: args || {} } });
+  return JSON.parse(r.json.result.content[0].text);
+}
+
+test('mundo: lo que se apunta el viernes queda el viernes, diga lo que diga el caso', async function () {
+  // El caso de la noche del 24 de diciembre, con su respuesta escrita para el sábado.
+  const m = mundoDe({ objetivo: 'un aviso el viernes', mundo: {
+    recordarme: { ok: true, fecha: '2026-12-26', hora: '09:00', id: 'rec-93' },
+    cancelar_recordatorio: { ok: true, id: 'rec-92' } } });
+  const r = await pedir(m, 'recordarme', { texto: 'Entregar el trabajo', fecha: '2026-12-25', hora: '09:00' });
+  assert.strictEqual(r.cuando, '2026-12-25 09:00');
+  assert.deepStrictEqual((await pedir(m, 'mis_recordatorios')).recordatorios.map(function (x) { return x.cuando; }), ['2026-12-25 09:00']);
+  assert.strictEqual((await pedir(m, 'cancelar_recordatorio', { recordatorio_id: r.id })).id, r.id);
+  assert.deepStrictEqual((await pedir(m, 'mis_recordatorios')).recordatorios, []);
+  assert.strictEqual((await pedir(m, 'recordarme', { texto: 'x', fecha: '2026-12-24', hora: '09:00' })).motivo, 'Esa hora ya ha pasado');
+});
+
+test('mundo: alarmas y citas parten de lo que traía el caso, y un caso a mano manda', async function () {
+  const m = mundoDe({ objetivo: 'x', mundo: { mis_alarmas: { alarmas: [{ id: 'a1', cuando: '2026-12-25 08:30', repetir: [1, 2, 3, 4, 5] }] },
+                                              crear_evento: { ok: false, motivo: 'Outlook no responde' } } });
+  assert.strictEqual((await pedir(m, 'poner_alarma', { hora: '6:00', repetir: [5] })).cuando, '2026-12-25 06:00');
+  assert.strictEqual((await pedir(m, 'dejame_dormir', { hora: '08:30' })).cuantas, 1);
+  assert.deepStrictEqual((await pedir(m, 'mis_alarmas')).alarmas.map(function (a) { return Boolean(a.saltada); }), [true, false]);
+  assert.strictEqual((await pedir(m, 'cancelar_alarma', { alarma_id: 'no' })).hecho, false);
+  assert.strictEqual((await pedir(m, 'crear_evento', { titulo: 'x', fecha: '2026-12-25' })).motivo, 'Outlook no responde');
+  const aMano = mundoDe({ mundo: { recordarme: { ok: true, fecha: 'la que sea' } } });
+  assert.deepStrictEqual(await pedir(aMano, 'recordarme', {}), { ok: true, fecha: 'la que sea' });
+});
+
+test('mundo: la pregunta dice qué se manda y a quién', async function () {
+  const m = mundoDe({ objetivo: 'x', mundo: { whatsapp_chats: { resultados: [{ nombre: 'Ane', chat: 'c1' }, { nombre: 'Pádel', chat: 'g1', grupo: true }] } } });
+  const url = await m.escuchar();
+  const pregunta = async function (nombre, args) {
+    const id = m.usar(nombre, args).resultado.id;
+    return (await (await fetch(url + '/telefono/confirmar/' + id)).json()).pregunta;
+  };
+  try {
+    assert.strictEqual(await pregunta('whatsapp_enviar', { chat: 'c1', texto: 'No llego' }), '¿Mando por WhatsApp a Ane: «No llego»?');
+    assert.strictEqual(await pregunta('whatsapp_programar', { chat: 'g1', texto: 'Voy', fecha: '2026-12-25', hora: '10:00' }),
+      '¿Mando por WhatsApp mañana a las 10:00 al grupo «Pádel»: «Voy»?');
+    assert.strictEqual(await pregunta('whatsapp_programar', { chat: 'c1', texto: 'Ya', lugar: 'casa' }), '¿Mando por WhatsApp al llegar a casa a Ane: «Ya»?');
+    assert.strictEqual(await pregunta('garaje', { accion: 'cerrar' }), '¿Cierro la puerta del garaje?');
+    assert.strictEqual(await pregunta('llamar_a_alguien', { nombre: 'Ane', mensaje: 'Hola: soy yo' }), '¿Llamo a Ane?');
+    assert.strictEqual(await pregunta('encargos_lote', { encargos: [
+      { herramienta: 'crear_evento', argumentos: { titulo: 'Pádel', fecha: '2026-12-26', hora_inicio: '10:00' } },
+      { herramienta: 'whatsapp_enviar', argumentos: { chat: 'c1', texto: 'Voy' } }] }),
+      'Son 2 cosas: Pádel, el sábado 26/12 a las 10:00; WhatsApp a Ane: Voy. ¿Todo?');
+  } finally { await m.cerrar(); }
+});
+
+test('mundo: lo que el caso no previó se inventa una vez; si no se puede, es un hueco', async function () {
+  let veces = 0;
+  const m = mundoDe({ objetivo: 'x', mundo: {} }, async function (caso, nombre) {
+    if (nombre === 'trafico') throw new Error('sin Codex');
+    veces++; return { ok: true, libres: 12 }; });
+  assert.strictEqual((await pedir(m, 'parking_deusto')).libres, 12);
+  assert.strictEqual((await pedir(m, 'parking_deusto')).libres, 12);
+  assert.strictEqual(veces, 1);
+  await pedir(m, 'trafico');
+  assert.deepStrictEqual(m.huecos(), ['trafico']);
+});
+
+test('quien improvisa y quien juzga saben la fecha, lo que se oyó y con qué argumentos', function () {
+  assert.strictEqual(ahoraDicho(JUEVES), 'jueves 24 de diciembre de 2026, a las 10:30');
+  assert.strictEqual(enMadrid(JUEVES), '2026-12-24 10:30');
+  const t = [{ dicho: 'el viernes a las nueve', oido: 'el viernes a las', voz: ['Hecho.'], herramientas: ['recordarme'],
+               usos: [{ nombre: 'recordarme', args: { fecha: '2026-12-25' } }] }];
+  const juez = improvisa.escribirConversacion(t, true);
+  assert.match(juez, /\(se oyó: el viernes a las\)/);
+  assert.match(juez, /usó: recordarme \{"fecha":"2026-12-25"\}/);
+  assert.doesNotMatch(improvisa.escribirConversacion(t), /oyó|usó/);
+  const c = improvisa.aCasos({ casos: [{ id: 'a', objetivo: 'o', primera: 'p', mundo: [
+    { herramienta: 'recordarme', respuesta_json: '{}' }, { herramienta: 'clima', respuesta_json: '{"max":1}' }] }] },
+    [{ name: 'recordarme' }, { name: 'clima' }]);
+  assert.deepStrictEqual(c[0].mundo, { clima: { max: 1 } });
+});
+
+test('Mikel oye lo que la llamada lee, y lo que tarda en inventarse no es de Jarvis', async function () {
+  const m = mundoDe({}, async function () { await new Promise(function (r) { setTimeout(r, 60); }); return { ok: true }; });
+  const d = {
+    mundo: m, ruido: 'limpio', maxTurnos: 1, avisos: { pasiva: '', interrupcion: '' },
+    confirmacion: { pedidoDeConfirmacion: function () { return null; }, preguntarSiLoPide: async function () { return {}; } },
+    improvisar: async function () { return { fin: true }; },
+    leer: async function (caso, que) { return que.startsWith('internet') ? 'Lloverá de cuatro a siete.' : ''; },
+    preguntar: async function () { await pedir(m, 'clima'); return { response: '🗣️ VOICE_RESPONSE: Lo busco.\n📖 LEER: internet pregunta=¿llueve?' }; },
+    colgar: async function () {},
+  };
+  const traza = await correrCaso({ id: 'x', improvisa: true, objetivo: 'o', primera: '¿llueve?', mundo: {} }, d, 0);
+  assert.deepStrictEqual(traza.turnos[0].llamada, ['[la llamada te lee: Lloverá de cuatro a siete.]']);
+  assert.ok(traza.turnos[0].segundos < 0.05, String(traza.turnos[0].segundos));
+  assert.deepStrictEqual(traza.huecos, []);
 });

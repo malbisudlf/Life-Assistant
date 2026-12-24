@@ -267,6 +267,40 @@ envejezca mal sin que nadie se entere.
 
 ---
 
+## Lo que se midió (del 20 de noviembre al 24 de diciembre de 2026)
+
+211 avisos en 34 días, unos seis al día. **Uno solo con voto** (útil / no útil): el
+silenciado automático (0.2) no ha saltado nunca ni va a saltar, y no por eso hay que hacer
+que el silencio vote. El aviso de «la noche no ha llegado» no tuvo respuesta ninguna y en 9 de
+14 veces el dato entró en la media hora siguiente: puede que se use sin tocar un botón. (En
+seis entró al minuto, y ahí no se puede saber si fue él o el exportador, que manda más o menos
+cada hora; por eso ahora espera a que pase esa hora.) Por eso el informe separa **lo que pregunta** (ahí no contestar sí dice algo) de **lo que informa**.
+
+Lo que sobraba, y qué se hizo:
+
+| Qué pasaba | Qué se cambió |
+|---|---|
+| «Día no lectivo» y «Día festivo» (08:00-19:00 en el calendario de clases) contaban como clase: todo retenido hasta las 19:00 y el teléfono mudo | Son de todo el día (`ausencias.dia_sin_clase`) |
+| Avisos en ráfaga: cinco en dos segundos al soltarse | `_mandar_juntos`: lo que solo se lee y coincide va en una notificación. Las averías y lo que lleva botón, no |
+| Informes programados repetidos letra por letra cada semana (12 de 21) | La huella es el contenido, 30 días. Un puerto nuevo sí avisa |
+| Jacobo caído: dos alertas de Grafana, el vigilante y una llamada | Las de Prometheus callan si el vigilante lo ve caído |
+| El mismo issue del vigilante avisado tres veces, y de madrugada | Un issue es una huella; espera a la mañana |
+| «Llevas N días sin entrenar» a las 19:00 y otra vez a las 21:30 | Solo el de la noche, con el hueco por delante |
+| Una entrega dicha por Moodle y repetida a las 19:00 | La de mañana se dice una vez; la de hoy se repite |
+| «NOTA EXAMEN …» de Moodle como entrega pendiente | `_es_hueco_de_nota` |
+| El correo repite lo que ya dijo o lo que está en la agenda, y de noche | `_correo_ya_sabido`; espera a la mañana |
+| El resumen de la mañana, seis días entre la 1 y las 5: el cron de GitHub, con horas de retraso, gastaba el del día siguiente | `/brief/send` no manda antes de la hora tope |
+| «¿Diste una sesión?» tras entrenar él (seis de seis) | Solo si la agenda tenía una |
+| Madrugón y «la alarma no le da» en el mismo minuto | Solo el de la alarma, que trae el botón |
+
+De las llamadas que hizo por su cuenta y cogió, casi todas las que acabaron «sin contestar»
+las oyó enteras. Las que cortaba a medias eran las de jacobo caído, que ya sabía.
+
+**Verlo cada semana**: sección «AVISOS: CUÁLES USA» del informe semanal, o la pestaña Avisos
+de la zona dev con la ventana en 30 días.
+
+---
+
 ## Lo que no haría
 
 - **Dejar que el modelo decida cuándo hablar.** Ya está escrito en `docs/JARVIS.md` y sigue

@@ -224,6 +224,13 @@ class TestCamaras:
         r = main._j_camaras_mirar("salón")
         assert r["ok"] is False and "garaje" in r["motivo"] and "jardin" in r["motivo"]
 
+    @pytest.mark.parametrize("dicha", ["sala", "Salón", "la sala", "dentro"])
+    def test_se_la_llama_por_su_habitacion(self, monkeypatch, dicha):
+        monkeypatch.setattr(main, "CAMARAS", "garaje=camera.g, Dentro/sala/salón=camera.c, /=camera.x, =camera.y")
+        assert main._camaras() == {"garaje": "camera.g", "dentro": "camera.c"}
+        assert main._camaras_elegir(dicha) == ([("dentro", "camera.c")], "")
+        assert main._camaras_cuales() == "garaje, dentro (sala, salon)"
+
     def test_vigilar_avisa_cuando_aparece_no_mientras_se_ve(self, camaras, monkeypatch):
         monkeypatch.setattr(main, "CAMARA_VIGILAR_SEG", 0)
         monkeypatch.setattr(main, "CAMARA_AVISO_PAUSA_SEG", 0)

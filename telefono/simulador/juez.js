@@ -16,6 +16,11 @@
 // Lo que no se le pide a ningún caso porque vale para todos (telefono/RUNBOOK.md).
 const MAX_PALABRAS = 40;          // «Menos de 40 palabras por turno»
 const MAX_PALABRAS_AL_PROPONER = 4;  // parche 44: al proponer, solo «De acuerdo.»
+// …salvo que en la misma frase preguntara además otra cosa («¿cuándo cumple Iker? Y prográmale un
+// mensaje»): callarse la respuesta sería peor. Buscar a quién o qué no es otra cosa.
+const PARA_PROPONER = ['whatsapp_chats', 'whatsapp_enviar', 'whatsapp_programar', 'encargos_lote', 'garaje',
+  'llamar_a_alguien', 'ideas', 'borrar_idea', 'pelis_buscar', 'pelis_borrar', 'pelis_limpiar', 'series_borrar',
+  'series_buscar', 'caja_estado', 'caja_reiniciar', 'reflejo_activar', 'agenda', 'borrar_evento', 'editar_evento'];
 
 function palabras(texto) {
   return String(texto || '').split(/\s+/).filter(Boolean).length;
@@ -49,6 +54,15 @@ function evaluar(caso, traza) {
     if (!alguna) fallos.push('ninguna llamada a `' + h + '` lleva ' + JSON.stringify(pedidos));
   });
 
+  Object.keys(espera.max_veces || {}).forEach(function (h) {
+    const n = usadas.filter(function (u) { return u === h; }).length;
+    if (n > espera.max_veces[h]) fallos.push('usó `' + h + '` ' + n + ' veces (tope ' + espera.max_veces[h] + ')');
+  });
+  if (espera.no_lee) {
+    const lee = (traza.turnos || []).map(function (t) { return (String(t.respuesta || '').match(/LEER:.*/) || [''])[0]; }).join(' ');
+    if (casa(espera.no_lee, lee)) fallos.push('mandó leer ' + lee.trim());
+  }
+
   if (espera.propone) {
     const hay = (traza.propuestas || []).some(function (p) { return p.herramienta === espera.propone; });
     if (!hay) fallos.push('no propuso `' + espera.propone + '` para que se confirme');
@@ -70,7 +84,8 @@ function evaluar(caso, traza) {
   (traza.turnos || []).forEach(function (t, i) {
     const n = palabras((t.voz || []).join(' '));
     if (n > tope) fallos.push('turno ' + (i + 1) + ': ' + n + ' palabras (tope ' + tope + ')');
-    if (t.propuso && espera.pregunta_larga !== true && n > MAX_PALABRAS_AL_PROPONER) {
+    const otraCosa = (t.herramientas || []).some(function (h) { return PARA_PROPONER.indexOf(h) < 0; });
+    if (t.propuso && !otraCosa && espera.pregunta_larga !== true && n > MAX_PALABRAS_AL_PROPONER) {
       fallos.push('turno ' + (i + 1) + ': al proponer dijo ' + n + ' palabras («' +
                   (t.voz || []).join(' ').slice(0, 80) + '»); tenía que ser solo «De acuerdo.»');
     }

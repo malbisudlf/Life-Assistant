@@ -56,10 +56,13 @@ import wave
 import zipfile
 
 # La lógica pura de la anticipación (docs/JARVIS_ANTICIPA.md): sin red, sin reloj.
+# WhatsApps al llegar a un sitio (docs/WHATSAPP.md): cuándo sale cada uno.
+import al_llegar
 import ausencias
 import anticipa
 import limpieza
 import jacobo
+import parking
 # La constelación de la vista J.A.R.V.I.S.: de lo que dice Prometheus a nodos y enlaces.
 import constelacion
 # Dónde tropezó Jarvis (docs/EVALS.md, «Fricción»): detectores puros, sin red.
@@ -69,8 +72,15 @@ import premortem
 import reflejos_aprendidos
 import animo
 import llamada as llamada_plus
+# Cuánto tarda cada ruta y cada llamada de salida (`GET /dev/rendimiento`): solo cuentas.
+import medidor
+import nombres_voz
 # Lo puro de los recordatorios por sitio o por persona (docs/JARVIS.md).
 import recordar
+# «Cuando pase X en casa, haz Y» (docs/JARVIS.md): qué aparato es y cuándo salta.
+import casa_cuando
+# De unas fotos por Telegram a un anuncio de segunda mano (docs/VENDER.md).
+import ventas
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("life-assistant")
@@ -785,6 +795,29 @@ HTTP_TIMEOUT = float(os.getenv("HTTP_TIMEOUT", "15"))
 # retener un hilo del pool, evita que un pico se vea como «No se pudo consultar Outlook».
 GRAPH_REINTENTOS    = 2
 GRAPH_ESPERA_MAX    = 4.0
+# Y el límite del que habla ese 429: cuatro peticiones a la vez por buzón. Desde que los
+# calendarios se leen en paralelo hay que contarlas AQUÍ y no en cada pool: el dashboard
+# pide agenda y clases a la vez, y el tick y la copia del correo van por su lado. OneDrive
+# no es el buzón y no gasta turno.
+GRAPH_A_LA_VEZ      = 4
+_graph_turnos       = threading.BoundedSemaphore(GRAPH_A_LA_VEZ)
+
+# Sube cada vez que ESTE backend escribe en un calendario. Quien guarda una copia de la
+# agenda guarda también este número, y si ha cambiado la copia no vale: así una cita recién
+# creada, movida o borrada se ve en la siguiente lectura sin que cada sitio que escribe
+# tenga que acordarse de avisar (son ocho, y el noveno se olvidaría).
+_agenda_gen = 0
+
+
+def _agenda_ha_cambiado() -> None:
+    global _agenda_gen
+    _agenda_gen += 1
+
+
+# Lo que tarda cada ruta, cada llamada de salida y cada paso del tick, desde el arranque.
+_medidas_rutas   = medidor.Medidor()
+_medidas_salidas = medidor.Medidor()
+_medidas_tick    = medidor.Medidor()
 
 
 class _SesionConTimeout(requests.Session):
@@ -804,8 +837,33 @@ class _SesionConTimeout(requests.Session):
     def request(self, method, url, **kwargs):
         kwargs.setdefault("timeout", HTTP_TIMEOUT)
         # Solo lecturas (GET): reintentar un POST podría duplicar un evento.
-        es_graph = str(method).upper() == "GET" and str(url).startswith("https://graph.microsoft.com/")
-        r = super().request(method, url, **kwargs)
+        de_graph = str(url).startswith("https://graph.microsoft.com/")
+        es_graph = str(method).upper() == "GET" and de_graph
+        try:
+            return self._pedir_con_reintentos(method, url, es_graph, kwargs)
+        finally:
+            # También si falló: un timeout al escribir pudo llegar a Outlook, y entonces la
+            # copia de antes miente.
+            if de_graph and not es_graph and ("/events" in str(url) or "/calendars" in str(url)):
+                _agenda_ha_cambiado()
+
+    def _una_vez(self, method, url, kwargs):
+        """La petición, con su turno si es del buzón de Graph, y apuntando lo que tardó."""
+        buzon = (str(url).startswith("https://graph.microsoft.com/")
+                 and not str(url).startswith("https://graph.microsoft.com/v1.0/me/drive"))
+        # Con tope: un turno que no llega no puede ser peor que el 429 que evita.
+        turno  = buzon and _graph_turnos.acquire(timeout=HTTP_TIMEOUT)
+        inicio = time.monotonic()
+        try:
+            return super().request(method, url, **kwargs)
+        finally:
+            if turno:
+                _graph_turnos.release()
+            _medidas_salidas.apuntar(medidor.clave_salida(method, url),
+                                     (time.monotonic() - inicio) * 1000)
+
+    def _pedir_con_reintentos(self, method, url, es_graph, kwargs):
+        r = self._una_vez(method, url, kwargs)
         for intento in range(GRAPH_REINTENTOS if es_graph else 0):
             if r.status_code != 429:
                 break
@@ -814,7 +872,7 @@ class _SesionConTimeout(requests.Session):
             except (TypeError, ValueError):
                 espera = 1.0 * (intento + 1)
             time.sleep(min(max(espera, 0.5), GRAPH_ESPERA_MAX))
-            r = super().request(method, url, **kwargs)
+            r = self._una_vez(method, url, kwargs)
         return r
 
 
@@ -1270,12 +1328,18 @@ async def registrar_peticiones(request: Request, call_next):
     try:
         respuesta = await call_next(request)
         ms = (time.monotonic() - inicio) * 1000
+        # Por la PLANTILLA de la ruta («/jobs/{job_id}»), no por la URL: con ids dentro
+        # cada petición sería una clave distinta y no se podría sumar nada.
+        _medidas_rutas.apuntar(
+            f"{request.method} {getattr(request.scope.get('route'), 'path', '(sin ruta)')}", ms)
         if respuesta.status_code >= 500:
             logger.error("%s → %d (%.0f ms)", ruta, respuesta.status_code, ms)
         # El 401 se queda fuera: es el JWT caducando, que el frontend ya resuelve solo
         # mandando al login. El 403 SÍ entra — es un token de servicio que no cuadra,
         # o sea una integración (Watch, HA, Shortcut) que ha dejado de entrar.
-        elif respuesta.status_code >= 400 and respuesta.status_code != 401:
+        elif (respuesta.status_code >= 400 and respuesta.status_code != 401
+              # Lo que el endpoint ya ha contado con más detalle no se apunta dos veces.
+              and not getattr(request.state, "ya_registrado", False)):
             logger.warning("%s → %d (%.0f ms)", ruta, respuesta.status_code, ms)
         elif ms > LOG_SLOW_MS:
             logger.warning("%s tardó %.0f ms", ruta, ms)
@@ -2243,6 +2307,7 @@ def callback(code: str, state: str = ""):
         _clases_cal_cache = None
         _tipo_cal_cache.clear()
         _agenda_cal_cache.clear()
+        _agenda_ha_cambiado()
         return {"status": "ok", "message": "Autenticado correctamente"}
     return {"error": result.get("error_description")}
 
@@ -2256,6 +2321,29 @@ def get_events(credentials: HTTPAuthorizationCredentials = Depends(verify_token)
 # Páginas de `calendarView` que se siguen como mucho al mirar el pasado (`agenda_pasada`):
 # un año de agenda son unos cientos de eventos, y esto viaja luego dentro de un prompt.
 CALENDARIO_PAGINAS_MAX = 5
+
+
+def _graph_a_la_vez(urls: list, headers: dict):
+    """Las respuestas de Graph a esas URLs, pedidas a la vez y entregadas EN ORDEN.
+
+    Un calendario solo tardaba entre 0,3 y 0,45 s y la agenda, que los pedía en fila, 1,1 s
+    (deducido del registro de `caja`, dos cargas del dashboard del 23/12/2026); y se lee en
+    cada carga, en cada llamada y en cada tick. Quien las recibe las mira en el orden de siempre, así que si fallan dos
+    manda el mismo error que en serie. Una excepción sale al pedir la suya, como antes. El
+    tope de cuatro a la vez por buzón lo pone la sesión (`_graph_turnos`).
+    """
+    if len(urls) == 1:
+        yield http.get(urls[0], headers=headers)
+        return
+    pool = ThreadPoolExecutor(max_workers=min(len(urls), GRAPH_A_LA_VEZ))
+    try:
+        for f in [pool.submit(contextvars.copy_context().run, http.get, u, headers=headers)
+                  for u in urls]:
+            yield f.result()
+    finally:
+        # Sin esperar: si quien las lee se va antes (un fallo en la primera), no tiene que
+        # aguantar a que contesten las demás.
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 def _eventos_entre(start: str, end: str, paginas: int = 1) -> dict:
@@ -2279,9 +2367,12 @@ def _eventos_entre(start: str, end: str, paginas: int = 1) -> dict:
         for tipo, cal in _calendarios_extra(headers)]
 
     events = []
-    for extra, tipo_fijo, url in fuentes:
+    primeras = _graph_a_la_vez([url for _, _, url in fuentes], headers)
+    for (extra, tipo_fijo, url), primera in zip(fuentes, primeras):
         for _pagina in range(max(1, paginas)):
-            response = http.get(url, headers=headers)
+            # La primera página de cada calendario ya viene pedida; las demás (solo al mirar
+            # el pasado) van detrás, porque su enlace sale de la anterior.
+            response = primera if _pagina == 0 else http.get(url, headers=headers)
             response.encoding = "utf-8"
             if extra and response.status_code == 404:
                 _agenda_cal_cache.clear()
@@ -3084,6 +3175,21 @@ def _todo_crear(titulo: str, fecha: str | None = None, nota: str | None = None) 
     return {"ok": True, "id": (r.json() or {}).get("id"), "titulo": titulo, "fecha": fecha or None}
 
 
+def _todo_completar(tarea_id: str) -> str:
+    """Da por hecha una tarea de la lista por defecto. Devuelve el motivo si no se pudo, o
+    '' si quedó hecha (completar una ya completada también es '')."""
+    try:
+        token = _todo_token()
+        r = http.patch(f"{TODO_URL}/{quote(_todo_lista(token), safe='')}/tasks/"
+                       f"{quote(str(tarea_id), safe='')}",
+                       headers={"Authorization": f"Bearer {token}"}, json={"status": "completed"})
+    except TareasApagadas as e:
+        return str(e)
+    except requests.RequestException:
+        return "Microsoft To Do no contesta."
+    return "Esa tarea ya no está en To Do." if r.status_code == 404 else _todo_fallo(r, "completar")
+
+
 @app.get("/tareas")
 def get_tareas(_: dict = Depends(verify_token)):
     """Las tareas pendientes de Microsoft To Do."""
@@ -3105,7 +3211,12 @@ def _j_tareas() -> dict:
 
 def _j_crear_tarea(titulo: str, fecha: str | None = None, nota: str | None = None) -> dict:
     """Solo se llega aquí desde /jarvis/ejecutar, con la tarea ya aprobada."""
-    return _todo_crear(titulo, fecha, nota)
+    resultado = _todo_crear(titulo, fecha, nota)
+    if VENTAS and resultado.get("ok") and ventas.es_tarea_de_vender(titulo):
+        # Aquí se quedaba lo que quería vender (2026-12-20): apuntado y sin anuncio.
+        resultado["nota"] = ("Dile en una frase que, si manda fotos por Telegram diciendo «véndeme "
+                             "esto», le preparas el anuncio.")
+    return resultado
 
 
 # ── DOCUMENTOS (OneDrive) ─────────────────────────────────────────────────────
@@ -4144,6 +4255,23 @@ def _moodle_cuando(iso: str) -> str:
 
 # ── Moodle → calendario ──
 
+# «NOTA EXAMEN ORDINARIA»: donde el profesor cuelga la nota, no algo que entregar. En
+# diciembre de 2026 dio tres avisos de «sigue sin entregar» y salió en una llamada.
+_HUECO_DE_NOTA_RE = re.compile(
+    r"^\W*(?:notas?|calificacion(?:es)?)\b.*\b(?:examen|parcial|final|ordinaria|extraordinaria)\b")
+_CURSO_MOODLE_RE = re.compile(r"\s*\(20\d\d-\d\d\s+(.+?)(?:\s*\([a-z]{2}\))?(?:\s*\(\d+\))?\)\s*$")
+
+
+def _es_hueco_de_nota(titulo) -> bool:
+    return bool(_HUECO_DE_NOTA_RE.search(_sin_tildes(str(titulo or ""))))
+
+
+def _sin_curso(titulo: str) -> str:
+    """«Entrega 1 (2026-27 Redes (es)(31))» → «Entrega 1, de Redes». Lo de los paréntesis
+    se leía en voz alta entero, y en el móvil se comía los 200 caracteres del aviso."""
+    return _CURSO_MOODLE_RE.sub(r", de \1", str(titulo or ""))
+
+
 def _moodle_titulo(e: dict) -> str:
     curso = f" ({e['curso']})" if e.get("curso") else ""
     return f"{ENTREGAS_MARKER} {e['nombre']}{curso}"[:300]
@@ -4427,6 +4555,8 @@ def _moodle_avisar(entregas: list, nuevas: list, primera: bool, outlook: dict) -
     nuevas_ids = {e["id"] for e in nuevas}
     lejanas = []
     for e in entregas:
+        if _es_hueco_de_nota(e["nombre"]):
+            continue
         horas = ((_moodle_ts(e["vence"]) or 0) - ahora) / 3600
         urgente = 0 < horas <= MOODLE_AVISO_HORAS
         if e["id"] in nuevas_ids and not urgente:
@@ -4437,12 +4567,13 @@ def _moodle_avisar(entregas: list, nuevas: list, primera: bool, outlook: dict) -
         # Ya te lo dijo el aviso al salir de la uni: no se repite.
         if evento and evento != MOODLE_SIN_EVENTO and _ya_dicho(REGLA_ENTREGA_UNI, _huella_entrega({"id": evento})):
             continue
-        inicio = "Nueva en Moodle: " if e["id"] in nuevas_ids else ""
-        curso = f" ({e['curso']})" if e["curso"] else ""
+        # Cuándo vence, lo primero: el título de la notificación son los primeros 60
+        # caracteres, y con el nombre delante no se leía ni el día.
+        nueva = " (es nueva)" if e["id"] in nuevas_ids else ""
         puestos += int(_apuntar_aviso(
             REGLA_MOODLE_VENCE,
-            f"{inicio}«{e['nombre']}»{curso} vence {_moodle_cuando(e['vence'])} y en Moodle "
-            "sigue sin entregar.",
+            f"Vence {_moodle_cuando(e['vence'])} y en Moodle sigue sin entregar{nueva}: "
+            f"«{_sin_curso(_moodle_titulo(e).replace(ENTREGAS_MARKER, '').strip())}».",
             prioridad=PRIO_ALTA, huella=_huella_moodle_vence(e["id"], e["vence"]),
             caduca=datetime.fromtimestamp(_moodle_ts(e["vence"]), timezone.utc),
             motivo={"moodle_id": e["id"], "vence": e["vence"], "horas": round(horas, 1),
@@ -4648,14 +4779,24 @@ def _moodle_uni() -> dict:
     if copia and time.time() - _moodle_uni_cache.get("ts", 0) < MOODLE_UNI_CACHE_S:
         return copia
     ahora = time.time()
-    cursos = _moodle_llamar("core_enrol_get_users_courses", {"userid": _moodle_id_usuario()})
+    usuario = _moodle_id_usuario()
+    # Las tres no dependen entre sí, y luego va una por asignatura con nota: en fila, el
+    # widget tardaba entre 2,3 y 3,1 s (registro de `caja`, 23/12/2026). Se recogen en el
+    # orden de antes, así que manda el mismo fallo si fallan varias.
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        f_cursos, f_notas, f_entregas = (
+            pool.submit(contextvars.copy_context().run, *trabajo) for trabajo in (
+                (_moodle_llamar, "core_enrol_get_users_courses", {"userid": usuario}),
+                (_moodle_llamar, "gradereport_overview_get_course_grades"),
+                (_moodle_entregas,)))
+    cursos = f_cursos.result()
     if not isinstance(cursos, list):
         raise MoodleApagado("Moodle ha devuelto algo que no es una lista de asignaturas.")
     incompleto = []
 
     notas = {}
     try:
-        crudo = _moodle_llamar("gradereport_overview_get_course_grades")
+        crudo = f_notas.result()
         for g in (crudo or {}).get("grades") or []:
             nota = str(g.get("grade") or "").strip()
             if g.get("courseid") is not None and nota and nota != "-":
@@ -4665,7 +4806,7 @@ def _moodle_uni() -> dict:
 
     pendientes: dict = {}
     try:
-        entregas, _completa = _moodle_entregas()
+        entregas, _completa = f_entregas.result()
         for e in entregas:
             pendientes.setdefault(e.get("curso_id"), []).append(e)
     except MoodleApagado:
@@ -4673,24 +4814,32 @@ def _moodle_uni() -> dict:
         incompleto.append("entregas")
 
     base = MOODLE_URL[:-len(MOODLE_SERVICIO)] if MOODLE_URL.endswith(MOODLE_SERVICIO) else MOODLE_URL
+    # Una asignatura con algo por entregar sale aunque no parezca de este curso: es justo la
+    # que no se puede esconder.
+    visibles = [c for c in cursos if isinstance(c, dict) and isinstance(c.get("id"), int)
+                and (pendientes.get(c["id"]) or _moodle_es_de_este_curso(c, ahora))]
+
+    def _sobre_10(curso_id: int) -> Optional[dict]:
+        try:
+            return _moodle_nota_sobre_10(curso_id)
+        except MoodleApagado:
+            return None
+
+    # Una llamada por asignatura con nota, no por asignatura: casi todas las de principio
+    # de curso no tienen ninguna. Si una falla, su nota sale tal cual.
+    con_nota = [c["id"] for c in visibles if notas.get(c["id"])]
+    sobre = {}
+    if con_nota:
+        with ThreadPoolExecutor(max_workers=min(4, len(con_nota))) as pool:
+            futuros = [(i, pool.submit(contextvars.copy_context().run, _sobre_10, i))
+                       for i in con_nota]
+            sobre = {i: f.result() for i, f in futuros}
+
     asignaturas = []
-    for c in cursos:
-        if not isinstance(c, dict) or not isinstance(c.get("id"), int):
-            continue
-        suyas = pendientes.get(c["id"], [])
-        # Una asignatura con algo por entregar sale aunque no parezca de este curso: es
-        # justo la que no se puede esconder.
-        if not suyas and not _moodle_es_de_este_curso(c, ahora):
-            continue
+    for c in visibles:
+        suyas    = pendientes.get(c["id"], [])
         progreso = c.get("progress")
-        sobre_10 = None
-        if notas.get(c["id"]):
-            # Una llamada por asignatura con nota, no por asignatura: casi todas las de
-            # principio de curso no tienen ninguna. Si esta falla, la nota sale tal cual.
-            try:
-                sobre_10 = _moodle_nota_sobre_10(c["id"])
-            except MoodleApagado:
-                pass
+        sobre_10 = sobre.get(c["id"])
         asignaturas.append({
             "id":         c["id"],
             "nombre":     _moodle_nombre_curso(c.get("fullname") or c.get("shortname")),
@@ -5573,11 +5722,46 @@ def delete_libro(
 
 # ── HOME ASSISTANT INTEGRATION ────────────────────────────────────────────────
 
+# HA pregunta «¿hay algo dentro de un cuarto de hora?» cada minuto, y cada pregunta eran
+# una petición a Graph por calendario: 1.440 al día por cada uno, para una respuesta que
+# casi siempre es «nada».
+#
+# La copia dura tres minutos porque el aviso tiene una ventana de cinco (de 17 a 13 minutos
+# antes): una cita apuntada desde el móvil entra a tiempo aunque caiga justo tras una
+# lectura. Y dos cosas para que nunca hable de una agenda vieja: lo que escribe el backend
+# la tira en el acto (`_agenda_gen`), y ANTES DE ANUNCIAR algo de una copia con más de un
+# minuto se vuelve a preguntar, que es cuando importa que la cita se haya movido.
+EVENTOS_PRONTO_COPIA_S   = 180
+EVENTOS_PRONTO_FRESCO_S  = 50
+_eventos_pronto: dict = {}      # {"ts", "gen", "eventos"}
+
+
+def _evento_en_un_cuarto(eventos: list, now: datetime) -> Optional[dict]:
+    for event in sorted(eventos, key=lambda e: normalize_graph_dt(e.get("start", {}))):
+        if event.get("isAllDay"):
+            continue
+        start_iso = normalize_graph_dt(event.get("start", {}))
+        event_dt = datetime.fromisoformat(start_iso.replace("Z", "+00:00"))
+        minutes_until = (event_dt - now).total_seconds() / 60
+        if 13 <= minutes_until <= 17:
+            return {"title": _clean_class_title(event.get("subject", "")), "start": start_iso}
+    return None
+
+
 @app.get("/ha/events/soon")
 def ha_events_soon(request: Request, token: str = ""):
     """Devuelve el primer evento que empieza en ~15 min. HA lo consulta cada minuto."""
     if not _token_ok(_extract_service_token(request, token), HA_POLL_TOKEN):
         raise HTTPException(status_code=403, detail="Forbidden")
+
+    copia, edad = dict(_eventos_pronto), time.time() - _eventos_pronto.get("ts", 0)
+    if copia.get("gen") == _agenda_gen and 0 <= edad < EVENTOS_PRONTO_COPIA_S:
+        evento = _evento_en_un_cuarto(copia["eventos"], datetime.now(timezone.utc))
+        if not evento or edad < EVENTOS_PRONTO_FRESCO_S:
+            return {"event": evento}
+    # El número se mira ANTES de preguntar: si alguien escribe mientras Graph contesta, lo
+    # que se guarde nace caducado.
+    gen = _agenda_gen
 
     # También envuelto: renovar el token es otra llamada de red (MSAL, y la lectura de
     # `oauth_tokens` en Supabase), y fuera del try un fallo ahí daba el 500 que el
@@ -5604,36 +5788,31 @@ def ha_events_soon(request: Request, token: str = ""):
                 f"?startDateTime={now.strftime('%Y-%m-%dT%H:%M:%SZ')}"
                 f"&endDateTime={end.strftime('%Y-%m-%dT%H:%M:%SZ')}"
                 "&$top=20&$select=subject,start,isAllDay&$orderby=start/dateTime")
-    eventos = []
+    eventos, enteros = [], True
     try:
         # También todos los demás calendarios: el aviso del pádel no puede desaparecer por
         # haberlo cambiado de calendario, ni el del trabajo por vivir en el suyo.
         urls = ["https://graph.microsoft.com/v1.0/me" + consulta] + [
             f"https://graph.microsoft.com/v1.0/me/calendars/{quote(cal, safe='')}" + consulta
             for _, cal in _calendarios_extra(headers)]
-        for url in urls:
-            response = http.get(url, headers=headers)
+        for response in _graph_a_la_vez(urls, headers):
             # Sin esta comprobación, un fallo de Graph acababa en `.json()` sobre un cuerpo
             # que puede no ser JSON (500 con HTML → excepción y 500 propio) o en un
             # `.get("value")` vacío que HA interpreta como "no hay nada a la vista". Se
             # registra y se sigue con lo que haya: aquí un calendario de menos es un aviso
             # de menos, no una agenda que miente.
             if _graph_fallo(response, "calendarView (ha/events/soon)"):
+                enteros = False
                 continue
             eventos += response.json().get("value", [])
     except requests.RequestException as e:
         logger.error("calendarView (ha/events/soon): sin respuesta de Graph (%s)", type(e).__name__)
-        if not eventos:
-            return {"event": None}
-    for event in sorted(eventos, key=lambda e: normalize_graph_dt(e.get("start", {}))):
-        if event.get("isAllDay"):
-            continue
-        start_iso = normalize_graph_dt(event.get("start", {}))
-        event_dt = datetime.fromisoformat(start_iso.replace("Z", "+00:00"))
-        minutes_until = (event_dt - now).total_seconds() / 60
-        if 13 <= minutes_until <= 17:
-            return {"event": {"title": _clean_class_title(event.get("subject", "")), "start": start_iso}}
-    return {"event": None}
+        enteros = False
+    # Solo se guarda una lectura ENTERA: con un calendario de menos, la copia callaría un
+    # aviso durante tres minutos; sin guardarla, el minuto siguiente lo vuelve a intentar.
+    if enteros:
+        _eventos_pronto.update(ts=time.time(), gen=gen, eventos=eventos)
+    return {"event": _evento_en_un_cuarto(eventos, now)}
 
 
 # ── JOB QUEUE (SUPABASE) ─────────────────────────────────────────────────────
@@ -6942,17 +7121,25 @@ def get_finanzas(
     `configurado: false` y el frontend dice qué falta, igual que hace el calendario cuando
     no hay sesión de Outlook. Lo mismo para `revolut` si no hay sesión de Enable Banking.
     """
-    revolut = _revolut_datos_cache(refrescar)
+    # Las dos fuentes a la vez: son bancos distintos y en fila era lo más lento de abrir el
+    # dashboard (4,3 y 4,6 s en las dos cargas que hay en el registro de `caja` del 23/12/2026).
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        f_revolut = pool.submit(contextvars.copy_context().run, _revolut_datos_cache, refrescar)
+        cartera   = _finanzas_cartera(refrescar)
+        return {**cartera, "revolut": f_revolut.result()}
 
+
+def _finanzas_cartera(refrescar: bool) -> dict:
+    """La mitad de Indexa de `/finanzas/resumen`, con su copia en memoria."""
     if not INDEXA_TOKEN:
-        return {"configurado": False, "motivo": "Falta INDEXA_TOKEN en el backend", "revolut": revolut}
+        return {"configurado": False, "motivo": "Falta INDEXA_TOKEN en el backend"}
 
     global _finanzas_cache
     if not refrescar:
         with _finanzas_lock:
             guardado = _finanzas_cache
         if guardado and time.time() - guardado[0] < INDEXA_TTL_MINUTOS * 60:
-            return {**guardado[1], "revolut": revolut, "de_cache": True}
+            return {**guardado[1], "de_cache": True}
 
     # La consulta se hace FUERA del lock. Dos cargas simultáneas tras un cold start pueden
     # preguntar las dos a Indexa; retenerlas aquí a cambio dejaría a la segunda esperando
@@ -6965,7 +7152,7 @@ def get_finanzas(
 
     with _finanzas_lock:
         _finanzas_cache = (time.time(), datos)
-    return {**datos, "revolut": revolut, "de_cache": False}
+    return {**datos, "de_cache": False}
 
 
 # ── FINANZAS: Enable Banking (Revolut) ─────────────────────────────────────────
@@ -7162,13 +7349,24 @@ def _revolut_datos() -> dict:
     # objetos con esos campos ya incluidos, pero la API real no los da en este paso.
     cuentas, saldo_total, moneda = [], 0.0, "EUR"
     sin_sumar: set = set()
-    for uid in r.json().get("accounts", []):
-        rd = http.get(f"{ENABLE_BANKING_API_URL}/accounts/{uid}/details", headers=_eb_headers())
+    uids = r.json().get("accounts", [])
+
+    def _de_cada_una(que: str) -> list:
+        return [http.get(f"{ENABLE_BANKING_API_URL}/accounts/{uid}/{que}", headers=_eb_headers())
+                for uid in uids]
+
+    # Los nombres por un lado y los saldos por otro, y DENTRO de cada lado en fila a
+    # propósito: es el mismo banco, y un saldo rechazado por pedir demasiado a la vez no se
+    # ve como error, se ve como una cuenta menos en el total.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        f_nombres = pool.submit(_de_cada_una, "details")
+        saldos    = _de_cada_una("balances")
+        nombres   = f_nombres.result()
+    for rd, rb in zip(nombres, saldos):
         nombre = rd.json().get("name") if rd.status_code < 300 else None
         if rd.status_code >= 300:
             logger.error("Enable Banking GET /accounts/{id}/details: %s %s", rd.status_code, (rd.text or "")[:500])
 
-        rb = http.get(f"{ENABLE_BANKING_API_URL}/accounts/{uid}/balances", headers=_eb_headers())
         if rb.status_code >= 300:
             logger.error("Enable Banking GET /accounts/{id}/balances: %s %s", rb.status_code, (rb.text or "")[:500])
             continue
@@ -8147,6 +8345,53 @@ async def health_ingest(request: Request, token: str = ""):
     return await asyncio.to_thread(_health_ingest_procesar, request, raw)
 
 
+# ── El envío que llega vacío ──
+# El 24/12/2026 se miró por TANDAS (lo que manda cada ejecución del Atajo, seguido) y no
+# petición a petición, y el dibujo cambió: una ejecución llega entera o llega vacía entera,
+# nunca mezclada. Es lo que hace un iPhone BLOQUEADO: iOS cifra los datos de Salud, la
+# exportación sale sin nada y «Obtener contenido de URL» manda 0 bytes. Los otros disparos
+# del día lo tapan, menos cuando el único de la mañana es el de quitar el cargador con la
+# pantalla apagada: el 23 y el 24 el resumen salió sin la noche, y el aviso al móvil culpaba
+# «al exportador» cuando bastaba con desbloquear y volver a lanzarlo.
+#
+# El servidor no puede inventarse el dato, pero sí decir eso. En memoria: solo sirve para la
+# frase de esta mañana y para no repetir el mismo WARNING ochenta veces al día.
+INGESTA_VACIA_AVISO_S = 6 * 3600
+INGESTA_TANDA_S       = 120
+_ingestas_vacias: dict = {}      # etiqueta → {"ts", "tandas", "dicho"}
+_ingestas_vacias_lock = threading.Lock()
+
+
+def _apuntar_ingesta_vacia(etiqueta: str) -> tuple:
+    """(tandas vacías seguidas, si toca decirlo en WARNING). Las demás van por INFO."""
+    ahora = time.time()
+    with _ingestas_vacias_lock:
+        d = _ingestas_vacias.setdefault(etiqueta, {"ts": 0.0, "tandas": 0, "dicho": 0.0})
+        if not d["tandas"] or ahora - d["ts"] > INGESTA_TANDA_S:
+            d["tandas"] += 1
+        d["ts"] = ahora
+        toca = ahora - d["dicho"] >= INGESTA_VACIA_AVISO_S
+        if toca:
+            d["dicho"] = ahora
+        return d["tandas"], toca
+
+
+def _ingesta_con_datos(etiqueta: str) -> None:
+    with _ingestas_vacias_lock:
+        if etiqueta in _ingestas_vacias:
+            _ingestas_vacias[etiqueta]["tandas"] = 0
+
+
+def _ingesta_vacia_tras(cuando: datetime) -> Optional[datetime]:
+    """Cuándo llegó vacío el último envío de Mikel, si fue después de `cuando` y desde
+    entonces no ha entrado ninguno con datos. None si no."""
+    with _ingestas_vacias_lock:
+        d = dict(_ingestas_vacias.get("Ingesta de salud") or {})
+    if not d.get("tandas") or d["ts"] <= cuando.timestamp():
+        return None
+    return datetime.fromtimestamp(d["ts"], LOCAL_TZ)
+
+
 def _leer_lote_salud(request: Request, raw: bytes, etiqueta: str = "Ingesta de salud",
                      claves: tuple = ("metrics", "workouts")) -> dict:
     """El cuerpo de Health Auto Export ya normalizado, o un 400 que dice qué llegó.
@@ -8175,9 +8420,13 @@ def _leer_lote_salud(request: Request, raw: bytes, etiqueta: str = "Ingesta de s
             # JSON sin campos, y también lo que deja una automatización REST a medio
             # configurar. Sigue siendo 400: para lo que quiera que haya al otro lado,
             # este envío no ha guardado nada.
-            logger.warning(
-                "%s: cuerpo VACÍO (0 bytes), el cliente no mandó ningún dato. "
-                "Forma: %s", etiqueta, forma)
+            tandas, toca = _apuntar_ingesta_vacia(etiqueta)
+            # El middleware apuntaría además su «→ 400»: es la misma noticia dos veces.
+            request.state.ya_registrado = True
+            (logger.warning if toca else logger.info)(
+                "%s: cuerpo VACÍO (0 bytes), el cliente no mandó ningún dato (tanda vacía "
+                "n.º %d seguida; suele ser el iPhone bloqueado). Forma: %s",
+                etiqueta, tandas, forma)
             raise HTTPException(status_code=400, detail=_diagnostico_cuerpo(
                 request, raw,
                 "El cuerpo llegó vacío (0 bytes): el cliente no mandó ningún dato. "
@@ -8185,6 +8434,7 @@ def _leer_lote_salud(request: Request, raw: bytes, etiqueta: str = "Ingesta de s
         logger.warning("%s: cuerpo no reconocido, lote rechazado. Forma: %s", etiqueta, forma)
         raise HTTPException(status_code=400, detail=_diagnostico_cuerpo(
             request, raw, "El cuerpo no es un objeto JSON. Esto es lo que recibí:"))
+    _ingesta_con_datos(etiqueta)
     return body
 
 
@@ -9793,18 +10043,194 @@ def _lugar_actual_seguro() -> Optional[dict]:
         return None
 
 
+# ── NO VOY (2026-12-24) ───────────────────────────────────────────────────────
+# «Estos días no voy a clase: déjalas en el calendario, pero no las tengas en cuenta» y «la
+# piscina, de momento, en pausa». Qué es cada cosa y cuándo cuenta, en `ausencias.py`; aquí,
+# dónde se guarda y quién lo mira: el silencio de clase, la agenda de Jarvis, los huecos, el
+# resumen, el pre-mortem, el parking y los avisos de salir. El calendario no se toca, y los
+# exámenes y las entregas siguen contando.
+AUSENCIAS_FICHERO = os.getenv("AUSENCIAS_FICHERO", "/datos-wa/no_voy.json").strip()
+_ausencias_lock   = threading.Lock()
+_ausencias_filas: Optional[list] = None
+
+
+def _ausencias_cargar() -> Optional[list]:
+    """Lo apuntado, leído del fichero una vez. None si existe y no se deja leer. Con el lock."""
+    global _ausencias_filas
+    if _ausencias_filas is None:
+        filas = []
+        if AUSENCIAS_FICHERO:
+            try:
+                with open(AUSENCIAS_FICHERO, encoding="utf-8") as f:
+                    filas = [x for x in json.load(f) if ausencias.valida(x)]
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError, TypeError) as e:
+                logger.warning("No voy: no se pudo leer lo apuntado (%s)", type(e).__name__)
+                return None
+        _ausencias_filas = filas
+    return _ausencias_filas
+
+
+def _ausencias_vivas() -> list:
+    """Las que valen hoy o más adelante. Si no se pueden leer, ninguna: todo cuenta."""
+    with _ausencias_lock:
+        return ausencias.vigentes(_ausencias_cargar() or [], _ahora_local().date())
+
+
+def _ausencias_dichas() -> list:
+    """«no va a clase hasta nuevo aviso», una por cosa."""
+    hoy = _ahora_local().date()
+    return [ausencias.frase(f, hoy) for f in _ausencias_vivas()]
+
+
+def _no_va(ev: dict, de_clases: bool = False, filas: Optional[list] = None) -> bool:
+    """¿Ha dicho que a este evento no va?"""
+    filas = _ausencias_vivas() if filas is None else filas
+    titulo = str(ev.get("title") or "")
+    if not filas or ENTREGAS_MARKER in titulo:
+        return False
+    try:
+        return ausencias.falta(filas, titulo, _j_local(ev.get("start") or "").date(), de_clases)
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
+def _a_lo_que_va(eventos, de_clases: bool = False) -> list:
+    """Los eventos sin aquellos a los que ha dicho que no va."""
+    filas = _ausencias_vivas()
+    return [ev for ev in eventos or [] if not _no_va(ev, de_clases, filas)] if filas else list(eventos or [])
+
+
+def _no_voy_calendario() -> Optional[list]:
+    """(título, inicio, si es clase) de lo que viene, o None si Outlook no contesta."""
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_ev = pool.submit(get_events, credentials=None)
+        f_cl = pool.submit(get_class_events, credentials=None)
+        try:
+            eventos, clases = f_ev.result(), f_cl.result()
+        except Exception as e:   # noqa: BLE001
+            logger.warning("No voy: el calendario no respondió (%s)", _causa(e))
+            return None
+    if not isinstance(eventos, dict) or "error" in eventos:
+        return None
+    if not isinstance(clases, dict) or ("error" in clases and "available" not in clases):
+        return None
+    salida = []
+    for lista, de_clases in ((eventos.get("events"), False), (clases.get("events"), True)):
+        for ev in lista or []:
+            titulo, oculto = _titulo_de_evento(ev)
+            if oculto or ENTREGAS_MARKER in titulo or (de_clases and ev.get("isAllDay")):
+                continue
+            try:
+                salida.append((titulo[:80], _j_local(ev.get("start") or ""), de_clases))
+            except (ValueError, TypeError, AttributeError):
+                continue
+    return sorted(salida, key=lambda x: x[1])
+
+
+def _no_voy_fechas(desde: str, hasta: str, hoy: date) -> tuple:
+    """(desde, hasta o "", motivo). Sin fechas, hasta que diga; con una sola, ese día."""
+    desde, hasta = str(desde or "").strip(), str(hasta or "").strip()
+    if hasta and not _DATE_RE.match(hasta):
+        if _sin_tildes(hasta).strip() not in ("avise", "siempre", "indefinido"):
+            return "", "", "Las fechas van como YYYY-MM-DD, o hasta='avise' si no tiene fin."
+        sin_fin, hasta = True, ""
+    else:
+        sin_fin = not desde and not hasta
+    try:
+        ini = datetime.strptime(desde, "%Y-%m-%d").date() if desde else hoy
+        fin = datetime.strptime(hasta, "%Y-%m-%d").date() if hasta else (None if sin_fin else ini)
+    except ValueError:
+        return "", "", "Las fechas van como YYYY-MM-DD."
+    if fin and (fin < ini or fin < hoy):
+        return "", "", "Ese tramo ya ha pasado, o acaba antes de empezar."
+    return max(ini, hoy).isoformat(), fin.isoformat() if fin else "", ""
+
+
+def _j_no_voy(que: str = "", desde: str = "", hasta: str = "", vuelvo: bool = False) -> dict:
+    """Deja de contar con unas clases o una cita que se repite, sin tocar el calendario."""
+    global _ausencias_filas
+    hoy, que = _ahora_local().date(), " ".join(str(que or "").split())[:60]
+    if not que:
+        return {"ok": True, "vigentes": _ausencias_dichas()}
+    desde, hasta, motivo = _no_voy_fechas(desde, hasta, hoy)
+    if motivo:
+        return {"ok": False, "motivo": motivo}
+    vuelvo  = vuelvo is True or str(vuelvo).strip().lower() == "true"
+    general = ausencias.es_general(que)
+    citas   = _no_voy_calendario()
+    if citas is None and not general:
+        return {"ok": False, "motivo": "No he podido leer el calendario para saber a qué se refiere."}
+    suyas, exacto = [], False
+    if general:
+        prueba = [{"que": ausencias.CLASES, "desde": hoy.isoformat()}]
+        suyas = [c for c in citas or [] if c[2] and ausencias.falta(prueba, c[0], c[1].date(), True)]
+    else:
+        # Si lo que dice es el título entero de algo, es eso y no lo que lo contenga: su
+        # «Entrenamiento» no es el «Entrenamiento» que da a otra gente.
+        entero = next((c[0] for c in citas if ausencias.mismo_nombre(que, c[0])), "")
+        que, exacto = entero or que, bool(entero)
+        suyas = [c for c in citas if ausencias.coincide(que, c[0], exacto)]
+        if not suyas and not vuelvo:
+            return {"ok": False, "motivo": f"No veo nada en el calendario que se llame «{que}». Si es "
+                                           "una de estas, repite con su nombre; si no, pregúntale.",
+                    "hay": list(dict.fromkeys(c[0] for c in citas))[:15]}
+    fin = hasta or ausencias.SIN_FIN
+    dentro = [c for c in suyas if desde <= c[1].date().isoformat() <= fin]
+    if suyas and not dentro and not general and not vuelvo:
+        return {"ok": False, "motivo": f"En esas fechas no hay «{que}». La próxima: "
+                                       f"{suyas[0][1].strftime('%Y-%m-%d a las %H:%M')}."}
+    de_clase = general or any(c[2] for c in suyas)
+    with _ausencias_lock:
+        filas = _ausencias_cargar()
+        if filas is None:
+            return {"ok": False, "motivo": "No he podido leer lo que ya había apuntado."}
+        filas = ausencias.vigentes(filas, hoy)
+        if vuelvo:
+            nuevas, cambio = ausencias.quitar(filas, que, desde, hasta, de_clase, exacto)
+            if not cambio:
+                return {"ok": True, "hecho": False, "motivo": f"Ya contaba con {'las clases' if general else que}.",
+                        "vigentes": [ausencias.frase(f, hoy) for f in filas]}
+        else:
+            nuevas = ausencias.poner(filas, que, desde, hasta, de_clase, exacto)
+        if len(nuevas) > ausencias.MAX_FILAS:
+            return {"ok": False, "motivo": "Hay demasiadas ausencias apuntadas; quite alguna antes."}
+        _ausencias_filas = nuevas
+        guardado = _json_guardar(AUSENCIAS_FICHERO, nuevas)
+    # Lo que ya estaba pensado con lo de antes.
+    _contexto_voz_cache.clear()
+    _parking_citas_cache.update(ts=0.0, dia=None, citas=None)
+    logger.info("No voy: %s (%d apuntadas)", "vuelve a contar" if vuelvo else "deja de contar", len(nuevas))
+    cosa, tramo = "las clases" if general else que, ausencias.tramo(desde, hasta, hoy)
+    salida = {"ok": True, "hecho": True, "vigentes": [ausencias.frase(f, hoy) for f in nuevas],
+              "frase": (f"Vuelvo a contar con {cosa}" if vuelvo else f"No cuento con {cosa}")
+                       + f", {tramo}." + ("" if vuelvo else " En el calendario sigue todo.")}
+    if dentro:
+        salida["cuantas"] = len(dentro)
+        salida["cuales"] = [f"{t} {i.strftime('%Y-%m-%d %H:%M')}" for t, i, _ in dentro[:5]]
+    if not guardado and AUSENCIAS_FICHERO:
+        salida["aviso"] = "No se ha podido guardar en disco: si el backend se reinicia, se pierde."
+    return salida
+
+
 # Las clases de hoy, recordadas un rato: `_clase_en_curso` lo preguntan el despacho de
 # avisos y la puerta del teléfono, y cada pregunta sería una lectura de 60 días del
 # calendario de clases. Diez minutos es menos de lo que dura una clase y más que el tick.
 LUGAR_CLASES_CACHE_S = 600
 _clases_hoy: dict = {"ts": 0.0, "eventos": None}
+# «Examen RL», no «Estudiar examen» ni «Nota examen»: solo el que empieza llamándose así.
+_EXAMEN_RE = re.compile(r"^\W*examen\b")
 
 
 def _clase_en_curso(ahora: Optional[datetime] = None) -> Optional[dict]:
-    """La clase que está en curso ahora (del calendario de clases), o None.
+    """La clase que está en curso ahora (del calendario de clases), o None. Un examen es
+    una clase, y suele estar en el otro calendario: en diciembre de 2026 el teléfono sonó
+    dos veces la mañana de uno.
 
     None también si no se puede saber: esto decide CALLAR avisos y el teléfono, y ante la
-    duda se habla. No mira si estás en la uni; eso lo hace quien llama, que ya lo sabe.
+    duda se habla. Dónde estás solo se mira en una clase a la que has dicho que no vas: si
+    aun así constas en la uni, es que has ido.
     """
     ahora = ahora or _ahora_local()
     if time.time() - _clases_hoy["ts"] > LUGAR_CLASES_CACHE_S:
@@ -9813,12 +10239,22 @@ def _clase_en_curso(ahora: Optional[datetime] = None) -> Optional[dict]:
         except Exception as e:
             logger.warning("Lugares: no se pudieron leer las clases (%s)", type(e).__name__)
             eventos = None
+        try:
+            examenes = [e for e in _sin_error(get_events(credentials=None), "events")
+                        if _EXAMEN_RE.search(_sin_tildes(str(e.get("title") or "")))]
+        except Exception as e:
+            logger.warning("Lugares: no se pudieron leer los exámenes (%s)", type(e).__name__)
+            examenes = []
+        eventos = (eventos or []) + examenes
         _clases_hoy.update(ts=time.time(), eventos=eventos)
     for ev in _clases_hoy["eventos"] or []:
         if ev.get("isAllDay"):
             continue
         ini, fin = _fecha_utc(ev.get("start")), _fecha_utc(ev.get("end"))
         if ini and fin and ini <= ahora.astimezone(timezone.utc) < fin:
+            # «No voy a clase» (`no_voy`): no está en el aula, salvo que conste en la uni.
+            if _no_va(ev, True) and (_lugar_actual_seguro() or {}).get("lugar") != LUGAR_UNI:
+                continue
             return {"titulo": ev.get("title") or "clase", "fin": fin.astimezone(LOCAL_TZ)}
     return None
 
@@ -9913,6 +10349,9 @@ def _procesar_lugar() -> dict:
 
 def _procesar_lugar_seguro() -> dict:
     """Ni el aviso de presencia ni el tick pueden caerse por esto."""
+    # Antes y aparte: un «ya he llegado» no espera a que el lugar sea firme (`LUGAR_ESTABLE_MIN`
+    # y el tick: el 2026-12-23 fueron ocho minutos).
+    _wa_llegar_mirar()
     try:
         return _procesar_lugar()
     except Exception:
@@ -10024,6 +10463,24 @@ def _entreno_del_reloj_entre(desde: datetime, hasta: datetime) -> Optional[bool]
     return False
 
 
+def _daba_sesion(desde: datetime, hasta: datetime) -> Optional[bool]:
+    """Si la agenda tenía un entrenamiento a otra gente en ese rato. None = no se sabe.
+
+    Las sesiones que da están en el calendario (las apunta él o el preparador). Preguntar
+    sin mirarlo salió mal siempre: seis preguntas en un mes y ninguna era una sesión, mientras
+    que las de verdad las apuntaba él sin que nadie preguntara."""
+    datos = get_events(credentials=None)
+    if not isinstance(datos, dict) or datos.get("error"):
+        return None
+    margen = timedelta(minutes=30)
+    for ev in datos.get("events") or []:
+        ini, fin = _fecha_utc(ev.get("start")), _fecha_utc(ev.get("end"))
+        if (ini and fin and not ev.get("isAllDay") and ini - margen < hasta and fin + margen > desde
+                and _AGENDA_DE_OTROS.search(_sin_tildes(str(ev.get("title") or "")).strip())):
+            return True
+    return False
+
+
 def _regla_sesion_gimnasio(desde: datetime, hasta: datetime) -> int:
     """Al salir del gimnasio tras un buen rato: ¿diste una sesión? Con un botón que la apunta.
 
@@ -10047,6 +10504,8 @@ def _regla_sesion_gimnasio(desde: datetime, hasta: datetime) -> int:
         # aviso que enseña a no leer los demás.
         return 0
     if _entreno_del_reloj_entre(desde, hasta):
+        return 0
+    if _daba_sesion(desde, hasta) is False:
         return 0
     horas = int(minutos // 60)
     rato  = f"{horas} h {int(minutos % 60)} min" if horas else f"{int(minutos)} min"
@@ -10097,7 +10556,7 @@ def _regla_entregas_al_salir() -> int:
     puestos = 0
     for ev in _entregas_proximas():
         # Ya avisó Moodle de esta misma entrega (`_moodle_avisar`): no se dice dos veces.
-        if _moodle_vence_dicho(ev):
+        if _moodle_vence_dicho(ev) or _es_hueco_de_nota(ev.get("title")):
             continue
         limpio = (ev.get("title") or "").replace(ENTREGAS_MARKER, "").strip() or "(sin título)"
         cuando = "hoy" if ev["dias"] == 0 else "mañana"
@@ -11868,6 +12327,8 @@ def construir_brief() -> dict:
         clases,  clases_ok  = _calendario_del_pool(f_clases, "events")
         # Cada sección cae por su cuenta (ver `_seccion_del_pool`). La instantánea no
         # pasa por ahí porque `_instantanea_previa` ya captura sus propios fallos.
+        # A lo que ha dicho que no va (`no_voy`), ni en la agenda ni en el pre-mortem.
+        eventos, clases = _a_lo_que_va(eventos), _a_lo_que_va(clases, True)
         caidas: list = []
         clima         = _seccion_del_pool(f_clima,  "clima",         caidas)
         salud         = _seccion_del_pool(f_salud,  "salud",         caidas)
@@ -11952,6 +12413,13 @@ def construir_brief() -> dict:
         except Exception as e:
             logger.error("Resumen diario: el pre-mortem falló (%s)", _causa(e))
             datos.setdefault("secciones_caidas", []).append("premortem")
+    # El parking de la uni, los días que va: con lo ya medido, sin preguntar a su web.
+    try:
+        del_parking = _brief_parking(eventos, clases)
+        if del_parking:
+            datos["parking"] = del_parking
+    except Exception as e:
+        logger.error("Resumen diario: el parking falló (%s)", _causa(e))
     cambios = _cambios_desde(previa, datos)
     if cambios:
         datos["cambios"] = cambios
@@ -11992,6 +12460,105 @@ def _brief_clima() -> dict:
         "viento":      datos.get("wind"),
         "lluvia_prob": (datos.get("daily") or [{}])[0].get("precip_prob"),
     }
+
+
+# ── El tiempo que se pregunta ────────────────────────────────────────────────
+# `clima` solo sabía el máximo y el mínimo de hoy. «¿Llueve luego?» y «el tiempo de mañana»
+# acababan en una búsqueda en internet: diez segundos de música y, por teléfono, una respuesta
+# que Jarvis no ve y no puede repetir (la llamada del 2026-12-21). Open-Meteo lo da todo en la
+# misma petición gratis.
+CLIMA_DIAS       = 7
+CLIMA_LLUVIA_MIN = 40    # % desde el que una hora cuenta como «va a llover»
+_CIELO_WMO = ((0, "despejado"), (2, "nubes y claros"), (3, "nublado"), (48, "niebla"),
+              (57, "llovizna"), (67, "lluvia"), (77, "nieve"), (82, "chubascos"),
+              (86, "nieve"), (99, "tormenta"))
+
+
+def _cielo_txt(codigo) -> str:
+    if not isinstance(codigo, (int, float)):
+        return ""
+    return next((texto for tope, texto in _CIELO_WMO if codigo <= tope), "")
+
+
+def _lluvia_txt(por_hora: list) -> str:
+    """De `[(hora, %), ...]` a «lluvia probable de 16 a 19 h (hasta un 70 %)»."""
+    if not por_hora:
+        return ""
+    pico = max(p for _, p in por_hora)
+    if pico < CLIMA_LLUVIA_MIN:
+        return f"no se espera lluvia (como mucho, un {pico} %)"
+    tramos: list = []
+    for h, p in por_hora:
+        if p < CLIMA_LLUVIA_MIN:
+            continue
+        if tramos and tramos[-1][1] == h:
+            tramos[-1][1] = h + 1
+        else:
+            tramos.append([h, h + 1])
+    if sum(b - a for a, b in tramos) >= 0.75 * len(por_hora):
+        cuando = "casi todo el rato"
+    else:
+        cuando = " y ".join(f"de {a} a {b} h" for a, b in tramos[:3])
+    return f"lluvia probable {cuando} (hasta un {pico} %)"
+
+
+def _clima_fecha(dia: str) -> Optional[date]:
+    """hoy, mañana, pasado mañana, un día de la semana o YYYY-MM-DD, dentro de la previsión."""
+    hoy, d = _ahora_local().date(), _sin_tildes(str(dia or "hoy")).strip()
+    cerca = {"": 0, "hoy": 0, "esta tarde": 0, "esta noche": 0, "manana": 1, "pasado manana": 2, "pasado": 2}
+    semana = [_sin_tildes(x) for x in DIAS_SEMANA]
+    if d in cerca:
+        fecha = hoy + timedelta(days=cerca[d])
+    elif d.removeprefix("el ") in semana:
+        fecha = hoy + timedelta(days=(semana.index(d.removeprefix("el ")) - hoy.weekday()) % 7)
+    else:
+        try:
+            fecha = date.fromisoformat(d[:10])
+        except ValueError:
+            return None
+    return fecha if hoy <= fecha < hoy + timedelta(days=CLIMA_DIAS) else None
+
+
+def _j_clima(dia: str = "") -> dict:
+    fecha = _clima_fecha(dia)
+    if fecha is None:
+        return {"ok": False, "motivo": f"La previsión llega a {CLIMA_DIAS} días, desde hoy."}
+    coords = coords_presencia()
+    lat, lon = coords if coords else (WEATHER_LAT, WEATHER_LON)
+    ahora = _ahora_local()
+    es_hoy = fecha == ahora.date()
+    try:
+        r = http.get("https://api.open-meteo.com/v1/forecast", params={
+            "latitude": lat, "longitude": lon, "timezone": "auto",
+            "current": "temperature_2m,weather_code,apparent_temperature,wind_speed_10m,precipitation",
+            "daily": "weather_code,temperature_2m_max,temperature_2m_min,wind_speed_10m_max",
+            "hourly": "precipitation_probability",
+            "start_date": fecha.isoformat(), "end_date": fecha.isoformat()}, timeout=10)
+        if r.status_code >= 300:
+            raise RuntimeError(f"HTTP {r.status_code}")
+        datos = r.json()
+        daily, horas = datos["daily"], datos.get("hourly") or {}
+        por_hora = [(int(str(t)[11:13]), int(p)) for t, p in
+                    zip(horas.get("time") or [], horas.get("precipitation_probability") or [])
+                    if isinstance(p, (int, float)) and (not es_hoy or int(str(t)[11:13]) >= ahora.hour)]
+        salida = {"ok": True, "dia": f"{_dia_txt(fecha.isoformat())} ({fecha.isoformat()})",
+                  "cielo": _cielo_txt(daily["weather_code"][0]),
+                  "max": round(daily["temperature_2m_max"][0]), "min": round(daily["temperature_2m_min"][0]),
+                  "lluvia": _lluvia_txt(por_hora) or "sin dato de lluvia"}
+        viento = (daily.get("wind_speed_10m_max") or [None])[0]
+        if isinstance(viento, (int, float)) and viento >= 40:
+            salida["viento_kmh"] = round(viento)
+        if es_hoy:
+            c = datos["current"]
+            salida["ahora"] = {"grados": round(c["temperature_2m"]), "cielo": _cielo_txt(c.get("weather_code")),
+                               "lloviendo": bool(c.get("precipitation"))}
+            if isinstance(c.get("apparent_temperature"), (int, float)):
+                salida["ahora"]["sensacion"] = round(c["apparent_temperature"])
+            salida["lluvia"] += ", de aquí a la noche" if por_hora else ""
+    except (requests.RequestException, RuntimeError, ValueError, TypeError, KeyError, IndexError) as e:
+        logger.error("Clima: la previsión no ha llegado (%s)", _causa(e))
+        return {"ok": False, "motivo": "El servicio del tiempo no contesta ahora mismo."}
+    return salida
 
 
 def _brief_presencia() -> dict:
@@ -12354,6 +12921,9 @@ def render_brief_texto(d: dict) -> str:
     L.append("")
     L.append("## CLASES DE HOY")
     L += _lineas_eventos(d["clases"])
+    if d.get("parking"):
+        L.append(f"  Parking de Deusto, para llegar a lo de las {d['parking']['para']}: "
+                 f"{d['parking']['frase']}")
     L.append("")
 
     L.append(f"## ENTREGAS (próximos {BRIEF_DIAS_ENTREGAS} días)")
@@ -12551,22 +13121,33 @@ def _informe_salud(semanas: int, hoy) -> dict:
     return salida
 
 
+INFORME_AVISOS_DIAS = 28
+
+
 def _informe_avisos() -> dict:
-    """Cuántos avisos mandó cada regla y cuántos sirvieron.
+    """Qué avisos usa y cuáles no: lo mismo que la pestaña Avisos de la zona dev, en cuatro
+    semanas y con las de esta aparte.
 
-    Es la señal de utilidad mirada desde arriba, y lo que evita que el sistema envejezca
-    mal sin que nadie se entere: una regla que lleva veinte avisos y ninguna respuesta
-    puede estar funcionando perfectamente y no servir para nada, y eso no se ve mirando
-    los avisos de uno en uno.
-
-    Un fallo leyéndolo no tumba el informe: la sección se queda fuera y ya está.
+    Antes daba los totales de siempre de `avisos_reglas`, y esos números no se movían de una
+    semana a otra ni decían si contestaba: de 211 avisos en un mes, votó uno.
     """
+    ahora = datetime.now(timezone.utc)
+    desde = ahora - timedelta(days=INFORME_AVISOS_DIAS)
     try:
-        r = http.get(f"{AVISOS_REGLAS_URL}?select=regla,enviados,utiles,no_utiles,"
-                     "silenciada,ultima_vez&order=enviados.desc", headers=supabase_headers())
-        if r.status_code >= 300:
-            raise RuntimeError(f"Supabase devolvió {r.status_code}")
-        return {"reglas": r.json()}
+        r = http.get(f"{RECORDATORIOS_URL}?enviado=is.true&regla=not.is.null"
+                     f"&enviado_at=gte.{quote(desde.isoformat(), safe='')}"
+                     "&select=id,regla,enviado_at,util&limit=1000", headers=supabase_headers())
+        e = http.get(f"{AVISOS_REGLAS_URL}?select=*&limit=200", headers=supabase_headers())
+        if r.status_code >= 300 or e.status_code >= 300:
+            raise RuntimeError(f"Supabase devolvió {r.status_code}/{e.status_code}")
+        salidos = r.json() or []
+        reglas = _reglas_con_estadistica(salidos, e.json(), _avisos_contestados(desde.isoformat()))
+        semana = (ahora - timedelta(days=7)).isoformat()
+        for fila in reglas:
+            fila["semana"] = sum(1 for a in salidos if a.get("regla") == fila["regla"]
+                                 and str(a.get("enviado_at") or "") >= semana)
+        return {"dias": INFORME_AVISOS_DIAS, "reglas": reglas,
+                "llamadas": _llamadas_como_acabaron(desde)}
     except Exception as e:
         logger.warning("Informe semanal: no se pudo leer la utilidad de los avisos (%s)", e)
         return {}
@@ -12705,18 +13286,34 @@ def render_informe_texto(d: dict) -> str:
 
     # Qué avisos mandó y cuáles sirvieron. Va aquí y no en el correo diario porque es
     # una pregunta de tendencia: en un día no se ve si una regla ha dejado de valer.
-    reglas = ((d.get("avisos") or {}).get("reglas")) or []
-    if reglas:
-        L.append("")
-        L.append("## AVISOS: QUÉ SE MANDÓ Y QUÉ SIRVIÓ")
-        L.append("  Sin respuesta NO cuenta como \"no sirvió\": el silencio no vota.")
-        for r in reglas:
-            estado = " [SILENCIADA]" if r.get("silenciada") else ""
-            L.append(f"  {str(r.get('regla') or '?'):<16} {r.get('enviados', 0):>3} enviados · "
-                     f"{r.get('utiles', 0)} útiles · {r.get('no_utiles', 0)} no{estado}")
+    L += _render_avisos(d.get("avisos") or {})
 
     L += _render_bitacora(d)
     return "\n".join(L) + "\n"
+
+
+def _render_avisos(avisos: dict) -> list:
+    """«Qué avisos usa»: por regla, cuántos y cuántos contestó, y las llamadas."""
+    reglas = avisos.get("reglas") or []
+    if not reglas and not avisos.get("llamadas"):
+        return []
+    L = ["", f"## AVISOS: CUÁLES USA  (últimos {avisos.get('dias') or '?'} días; entre "
+             "paréntesis, esta semana)",
+         "  Solo los que preguntan se pueden ignorar. El resto informa y no pide respuesta."]
+    for r in reglas:
+        uso = f"{r.get('contestados', 0)} contestados" if r.get("pregunta") else "informa"
+        L.append(f"  {str(r.get('regla') or '?'):<18} {r.get('enviados', 0):>3} "
+                 f"({r.get('semana', 0)}) · {uso}{' [SILENCIADA]' if r.get('silenciada') else ''}")
+    nunca = [f"{r['regla']} ({r['enviados']})" for r in reglas
+             if r.get("pregunta") and r.get("enviados", 0) >= 5 and not r.get("contestados")]
+    if nunca:
+        L.append("  Preguntan y no las contesta nunca, candidatas a quitar: " + ", ".join(nunca) + ".")
+    nombres = (("hablada", "con conversación"), ("oida", "oída entera y colgada"),
+               ("a_medias", "colgada a medias"), ("sin_coger", "sin coger"), ("fallo", "fallida"))
+    for motivo, c in sorted((avisos.get("llamadas") or {}).items()):
+        L.append(f"  Llamadas por {motivo}: "
+                 + ", ".join(f"{c[k]} {n}" for k, n in nombres if c.get(k)))
+    return L
 
 
 def _render_bitacora(d: dict) -> list:
@@ -14069,6 +14666,12 @@ def _donde_esta_el_atasco(desde: datetime, ahora: datetime) -> str:
     está callado es el camino.
     """
     ultima = _ultima_exportacion()
+    vacia  = _ingesta_vacia_tras(max(desde, ultima[0]) if ultima else desde)
+    if vacia:
+        # El Atajo SÍ corre: mandarte a mirar por qué no exporta sería mandarte al sitio
+        # equivocado (ver «El envío que llega vacío»).
+        return (f"El Atajo corrió a las {vacia:%H:%M} y salió vacío, como con el iPhone "
+                "bloqueado: desbloquéalo y lánzalo.")
     if ultima is None:
         return "Abre la app del reloj para que sincronice."
     cuando, fuente = ultima
@@ -14081,6 +14684,9 @@ def _donde_esta_el_atasco(desde: datetime, ahora: datetime) -> str:
     de = f" ({fuente})" if fuente else ""
     return (f"El móvil no exporta desde hace {cuanto}{de}: el atasco es el "
             "exportador, no la pulsera.")
+
+
+EXPORTADOR_CICLO_MIN = 60
 
 
 def _vigilar_espera_sueno() -> dict:
@@ -14132,6 +14738,11 @@ def _vigilar_espera_sueno() -> dict:
 
     if (ahora - desde) < timedelta(minutes=BRIEF_ESPERA_SUENO_MIN):
         return {}
+    # El exportador manda más o menos cada hora. Si el último envío fue justo antes de
+    # levantarte, el siguiente está al caer: en 6 de 14 avisos la noche entró sola al minuto.
+    ultima = _ultima_exportacion()
+    if ultima and ultima[0] <= desde and ahora - ultima[0] < timedelta(minutes=EXPORTADOR_CICLO_MIN):
+        return {}
     # Pausado o apagado DESPUÉS de abrir la espera: el aviso prometería un correo que no
     # va a salir y gastaría uno de los avisos del día. Antes de marcarla avisada, para que
     # si se reactiva a media mañana el aviso todavía pueda salir.
@@ -14147,6 +14758,9 @@ def _vigilar_espera_sueno() -> dict:
         f"{_donde_esta_el_atasco(desde, ahora)} "
         f"A las {HORA_TOPE[0]:02d}:{HORA_TOPE[1]:02d} el resumen sale sin ella.",
         prioridad=PRIO_ALTA,
+        # Pasada la hora tope ya no es verdad ni sirve: el 23/12/2026 esperó a que acabara
+        # una clase y sonó a las 19:00 diciendo «llevas 46 min despierto».
+        caduca=ahora.replace(hour=HORA_TOPE[0], minute=HORA_TOPE[1], second=0, microsecond=0),
         id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"life-assistant:sueno-sin-sincronizar:{ahora.date()}")),
         huella=f"sin_sincronizar:{ahora.date().isoformat()}",
     ):
@@ -14478,8 +15092,9 @@ class _CronoTick:
         try:
             return paso()
         finally:
-            self.tramos.append((getattr(paso, "__name__", "?").strip("_"),
-                                time.monotonic() - inicio))
+            nombre, tardo = getattr(paso, "__name__", "?").strip("_"), time.monotonic() - inicio
+            self.tramos.append((nombre, tardo))
+            _medidas_tick.apuntar(nombre, tardo * 1000)
 
     def decir_si_fue_lento(self) -> None:
         total = sum(t for _, t in self.tramos)
@@ -14488,6 +15103,36 @@ class _CronoTick:
         peores = sorted(self.tramos, key=lambda x: -x[1])[:3]
         logger.warning("Tick lento (%.0f s): %s", total,
                        ", ".join(f"{n} {t:.1f} s" for n, t in peores))
+
+
+# Una vez al día queda también en el registro del contenedor: así se puede comparar un
+# despliegue con el anterior, que se lleva por delante lo que hay en memoria.
+RENDIMIENTO_CADA_S   = 24 * 3600
+_rendimiento_escrito = time.time()
+
+
+def _escribir_rendimiento_si_toca() -> None:
+    global _rendimiento_escrito
+    if time.time() - _rendimiento_escrito < RENDIMIENTO_CADA_S:
+        return
+    _rendimiento_escrito = time.time()
+    for nombre, m in (("rutas", _medidas_rutas), ("salidas", _medidas_salidas),
+                      ("tick", _medidas_tick)):
+        logger.info("Rendimiento, %s (veces, mediana/p95): %s", nombre,
+                    medidor.en_una_linea(m.resumen(12), 12))
+
+
+@app.get("/dev/rendimiento")
+def dev_rendimiento(credentials: HTTPAuthorizationCredentials = Depends(verify_token)):
+    """Qué tarda y qué se repite, medido aquí mismo desde que arrancó el proceso.
+
+    `rutas` es lo que espera quien llama; `salidas`, lo que el backend pide fuera (por
+    tabla o por servicio, sin ids ni query), y `tick`, los pasos del reloj de cada cinco
+    minutos. Ordenado por el tiempo TOTAL, que es lo que dice dónde merece la pena tocar.
+    """
+    return {"desde": datetime.fromtimestamp(_ARRANQUE_PROCESO, timezone.utc).isoformat(),
+            "rutas": _medidas_rutas.resumen(), "salidas": _medidas_salidas.resumen(),
+            "tick": _medidas_tick.resumen()}
 
 
 @app.post("/ha/brief-tick")
@@ -14521,6 +15166,8 @@ def ha_brief_tick(request: Request, token: str = ""):
     previos = {# El lugar primero: las llegadas y salidas apuntan avisos, y el despacho de
                # este mismo tick decide con el lugar ya al día qué sale y qué espera.
                **paso(_procesar_lugar_seguro),
+               # Las plazas del parking de Deusto, cada diez minutos y en su hilo.
+               **paso(_parking_tick_seguro),
                **paso(_avisar_reloj_seguro), **paso(_vigilar_espera_sueno_seguro),
                **paso(_vigilar_ingesta_seguro), **paso(_vigilar_gemelos_seguro),
                **paso(_vigilar_espacio_seguro), **paso(_vigilar_migraciones_seguro),
@@ -14549,12 +15196,15 @@ def ha_brief_tick(request: Request, token: str = ""):
                # Lunes y jueves: la llamada con lo fuera de lo común del calendario.
                **paso(_agenda_rara_seguro),
                # El pódcast de la mañana, por Telegram, cuando ya hay de qué hablar.
-               **paso(_podcast_seguro)}
+               **paso(_podcast_seguro),
+               # Lo que lleva días en venta: una propuesta de bajar el precio, y solo una.
+               **paso(_ventas_empujon_seguro)}
     avisos  = {**paso(_despachar_recordatorios), **previos, **paso(_informe_semanal_seguro),
                # Y detrás del despacho: lo que el móvil no haya recogido a tiempo se
                # rescata por correo, para que cambiar de canal no pierda avisos.
                **paso(_rescatar_avisos_seguro)}
     paso.decir_si_fue_lento()
+    _escribir_rendimiento_si_toca()
     ahora  = _ahora_local()
     if (ahora.hour, ahora.minute) < HORA_TOPE:
         return {"enviado": False, "motivo": "aún no es la hora tope", **avisos}
@@ -14706,6 +15356,14 @@ def send_brief(request: Request, token: str = "", forzar: int = 0):
             _mandar_brief(datos)
             logger.info("Resumen diario enviado a %s (%s), forzado a mano", BRIEF_TO, datos["fecha"])
             return {"ok": True, "enviado": True, "enviado_a": BRIEF_TO, "fecha": datos["fecha"]}
+        # Esto es la red de seguridad: antes de la hora tope no hay nada que salvar. El cron de
+        # GitHub llega con hasta diecisiete horas de retraso, y cuando cruzaba la medianoche
+        # gastaba el correo del día SIGUIENTE: del 10 al 16 de diciembre de 2026 el resumen
+        # salió seis veces entre la una y las cinco de la madrugada, sin la noche dentro.
+        ahora = _ahora_local()
+        if (ahora.hour, ahora.minute) < HORA_TOPE:
+            return {"ok": True, "enviado": False,
+                    "motivo": f"antes de las {HORA_TOPE[0]:02d}:{HORA_TOPE[1]:02d} no toca"}
         resultado = enviar_brief_si_toca("respaldo")
     except HTTPException:
         raise
@@ -15340,6 +15998,7 @@ TABLAS_CONOCIDAS = {
     "jarvis_patrones":       "20261115_jarvis_anticipa",
     "jarvis_anticipa_borrados": "20261115_jarvis_anticipa",
     "jarvis_friccion":       "20261210_jarvis_friccion",
+    "jarvis_ventas":         "20261223_jarvis_ventas",
     "salud_familia":         "20261015_salud_familia",
     "salud_familia_envios":  "20261015_salud_familia",
     "lecturas_telefono":     "20261025_lecturas_telefono",
@@ -16085,11 +16744,37 @@ def dev_avisos(dias: int = 7,
         "canal":       "movil" if _movil_vivo() else "correo",
         "presupuesto": {"gastado": _contar_enviados_hoy(), "tope": AVISOS_MAX_DIA},
         "enviados":    salidos,
-        "reglas":      _reglas_con_estadistica(salidos, estado_reglas),
+        "reglas":      _reglas_con_estadistica(salidos, estado_reglas, _avisos_contestados(desde)),
+        "como_acaban_las_llamadas": _llamadas_como_acabaron(datetime.fromisoformat(desde)),
         "de_usuario":  reglas_usuario,
         "vigilancias": vigiladas,
         "llamadas":    _llamadas_para_panel(estado_reglas),
     }
+
+
+def _avisos_contestados(desde: str) -> set:
+    """Los ids de aviso cuya pregunta contestó. Las del vigilante, la revisión y el
+    despliegue se deciden en `revision_hallazgos`; las demás, en `jarvis_preguntas`."""
+    ids = set()
+    for url, cuando in ((PREGUNTAS_URL, "respondido_at"), (REVISION_URL, "decidido_at")):
+        try:
+            r = http.get(f"{url}?{cuando}=gte.{quote(desde, safe='')}&select=id&limit=1000",
+                         headers=supabase_headers())
+            if r.status_code < 300:
+                ids |= {str(f.get("id")) for f in r.json() or []}
+        except Exception as e:   # noqa: BLE001 — es una estadística
+            logger.warning("Avisos: no se pudo leer lo contestado (%s)", type(e).__name__)
+    return ids
+
+
+def _llamadas_como_acabaron(desde: datetime) -> dict:
+    """{motivo: {hablada, oida, a_medias, sin_coger, fallo}} de las llamadas desde entonces."""
+    salida: dict = {}
+    for f in _json_leer(LLAMADAS_FIN_FICHERO, []):
+        if f.get("ts", 0) >= desde.timestamp():
+            fila = salida.setdefault(str(f.get("motivo") or "?"), {})
+            fila[f.get("como")] = fila.get(f.get("como"), 0) + 1
+    return salida
 
 
 def _llamadas_para_panel(estado_reglas) -> dict:
@@ -16108,7 +16793,7 @@ def _llamadas_para_panel(estado_reglas) -> dict:
     }
 
 
-def _reglas_con_estadistica(salidos, estado_reglas):
+def _reglas_con_estadistica(salidos, estado_reglas, contestados=frozenset()):
     """Cruza lo que salió con lo que el gobierno de avisos sabe de cada regla.
 
     Son dos cuentas distintas y por eso hay que juntarlas: la tabla `avisos_reglas` guarda
@@ -16122,8 +16807,10 @@ def _reglas_con_estadistica(salidos, estado_reglas):
     for a in salidos or []:
         clave = a.get("regla") or "sin regla"
         r = por_regla.setdefault(clave, {"regla": clave, "enviados": 0, "utiles": 0,
-                                         "no_utiles": 0, "sin_votar": 0, "ultimo": None})
+                                         "no_utiles": 0, "sin_votar": 0, "ultimo": None,
+                                         "pregunta": clave in _REGLAS_PREGUNTA, "contestados": 0})
         r["enviados"] += 1
+        r["contestados"] += int(a.get("id") in contestados or a.get("util") is not None)
         if a.get("util") is True:
             r["utiles"] += 1
         elif a.get("util") is False:
@@ -17756,7 +18443,7 @@ def _regla_silenciada(regla: str) -> bool:
         return False
 
 
-def _ya_dicho(regla: str, huella: str) -> bool:
+def _ya_dicho(regla: str, huella: str, dias: int = 0) -> bool:
     """Si ya se avisó de ESTA MISMA situación hace poco.
 
     La idempotencia vieja era por día: impedía dos avisos iguales el mismo día pero no
@@ -17765,7 +18452,8 @@ def _ya_dicho(regla: str, huella: str) -> bool:
     """
     if not regla or not huella:
         return False
-    desde = (datetime.now(timezone.utc) - timedelta(days=AVISOS_REPETIR_DIAS)).isoformat()
+    desde = (datetime.now(timezone.utc)
+             - timedelta(days=dias or AVISOS_REPETIR_DIAS)).isoformat()
     try:
         r = http.get(f"{RECORDATORIOS_URL}?regla=eq.{quote(regla, safe='')}"
                      f"&huella=eq.{quote(huella, safe='')}"
@@ -17812,7 +18500,7 @@ def _apuntar_aviso(regla: str, texto: str, *, prioridad: int = PRIO_NORMAL,
                    cuando: Optional[datetime] = None, caduca: Optional[datetime] = None,
                    huella: str = "", id: str = "", voz: bool = False,
                    entidades: Optional[list] = None,
-                   motivo: Optional[dict] = None) -> bool:
+                   motivo: Optional[dict] = None, repetir_dias: int = 0) -> bool:
     """Única puerta por la que una regla deja un aviso. True si quedó apuntado.
 
     Aquí se aplican el silenciado y la memoria de lo ya dicho; el presupuesto se aplica
@@ -17830,7 +18518,8 @@ def _apuntar_aviso(regla: str, texto: str, *, prioridad: int = PRIO_NORMAL,
     """
     if _regla_silenciada(regla):
         return False
-    if huella and _ya_dicho(regla, huella):
+    if huella and (_ya_dicho(regla, huella, repetir_dias) if repetir_dias
+                   else _ya_dicho(regla, huella)):
         return False
 
     fila = {
@@ -18408,14 +19097,17 @@ def _alarma_reprogramar(fila: dict, estado_previo: str, ahora: datetime) -> Opti
     proxima = _alarma_proxima(cuando, dias, ahora)
     if proxima is None:
         return None
-    if not _alarma_reservar(fila, estado_previo, {
-            "estado":        "armada",
-            "cuando":        proxima.astimezone(timezone.utc).isoformat(),
-            "intentos":      0,
-            "avisado_at":    None,
-            "escalado_at":   None,
-            "confirmado_at": None,
-            "saltar":        None}):
+    cambios = {"estado":        "armada",
+               "cuando":        proxima.astimezone(timezone.utc).isoformat(),
+               "intentos":      0,
+               "avisado_at":    None,
+               "escalado_at":   None,
+               "confirmado_at": None}
+    # La marca de ESTA vez se borra. Una de más adelante («la de las 8:30, el jueves no», dicho
+    # el martes) tiene que llegar viva al jueves: ni se toca.
+    if str(fila.get("saltar") or "") <= cuando.astimezone(LOCAL_TZ).date().isoformat():
+        cambios["saltar"] = None
+    if not _alarma_reservar(fila, estado_previo, cambios):
         return None
     # El reloj puede estar durmiendo hasta dentro de horas: sin esto, la alarma rearmada
     # no sonaría hasta que otra cosa despertara al tick.
@@ -18873,8 +19565,10 @@ def _alarma_crear(fecha: str, hora: str, etiqueta: str = "", repetir=None) -> di
         return {"ok": False, "motivo": motivo}
 
     cuenta = http.get(f"{ALARMAS_URL}?estado=in.({','.join(ALARMA_VIVOS)})"
-                      f"&select=id&limit={ALARMAS_MAX + 1}", headers=supabase_headers())
-    if cuenta.status_code < 300 and len(cuenta.json()) >= ALARMAS_MAX:
+                      f"&select=id,cuando,estado,repetir,saltar&limit={ALARMAS_MAX + 1}",
+                      headers=supabase_headers())
+    puestas = (cuenta.json() or []) if cuenta.status_code < 300 else []
+    if len(puestas) >= ALARMAS_MAX:
         return {"ok": False, "motivo": f"Ya hay {ALARMAS_MAX} alarmas puestas"}
 
     r = http.post(
@@ -18889,9 +19583,12 @@ def _alarma_crear(fecha: str, hora: str, etiqueta: str = "", repetir=None) -> di
     # El tick puede estar durmiendo hasta dentro de horas: hay que decirle que ahora hay
     # algo antes. Sin esto, una alarma puesta para dentro de dos minutos no sonaría.
     _alarma_marcar_pendiente(cuando)
+    # «Despiértame a las 6» con la de las 8:30 puesta: que se sepa sin otra consulta.
+    otras = [] if dias else _alarma_horas([f for f in puestas if _alarma_suena_el(f, cuando.date())])
     return {"ok": True, "id": (r.json() or [{}])[0].get("id"),
             "cuando": cuando.strftime("%Y-%m-%d %H:%M"), "etiqueta": etiqueta,
-            "repetir": dias, "repeticion": _alarma_repeticion_texto(dias)}
+            "repetir": dias, "repeticion": _alarma_repeticion_texto(dias),
+            **({"ese_dia_tambien_suenan": otras} if otras else {})}
 
 
 def _alarma_editar(alarma_id: str, fecha: str, hora: str, etiqueta: str = "",
@@ -18969,6 +19666,9 @@ def _alarma_listar(filas: Optional[list] = None) -> list:
                       "intentos": int(fila.get("intentos") or 0),
                       "repetir": _alarma_dias(fila.get("repetir")),
                       "saltada": fila.get("estado") == "armada" and _alarma_saltada(fila),
+                      # Un día suelto en que no suena, aunque no sea la próxima vez.
+                      **({"no_suena_el": str(fila["saltar"])} if str(fila.get("saltar") or "")
+                         >= cuando.astimezone(LOCAL_TZ).date().isoformat() else {}),
                       # «5 minutos más»: a qué hora vuelve a sonar.
                       "vuelve": (_alarma_cuando(fila, "avisado_at").astimezone(LOCAL_TZ)
                                  .strftime("%H:%M")
@@ -19069,6 +19769,93 @@ def _alarma_dejame_dormir(deshacer: bool = False) -> dict:
             "cuantas": len(tocadas), "alarmas": detalle}
 
 
+# ── Una alarma, un día ───────────────────────────────────────────────────────
+# «La de las ocho y media, quítala, pero solo mañana» (cinco veces en noviembre y diciembre de
+# 2026): cancelar la mataba para siempre y «déjame dormir» se llevaba también la que sí quería.
+# Es la misma marca `saltar`, puesta en una alarma concreta y un día concreto.
+
+def _alarma_suena_el(fila: dict, dia: date) -> bool:
+    """¿Sonaría esa alarma ese día? Cuenta la semanal que aún no ha llegado a él."""
+    cuando = _alarma_cuando(fila)
+    if cuando is None or str(fila.get("saltar") or "") == dia.isoformat():
+        return False
+    suyo = cuando.astimezone(LOCAL_TZ).date()
+    if suyo == dia:
+        return fila.get("estado") == "armada"
+    return suyo < dia and dia.isoweekday() in _alarma_dias(fila.get("repetir"))
+
+
+def _alarma_hora_local(fila: dict) -> str:
+    return _alarma_cuando(fila).astimezone(LOCAL_TZ).strftime("%H:%M")
+
+
+def _alarma_horas(filas: list) -> list:
+    return sorted({_alarma_hora_local(f) for f in filas})
+
+
+def _alarma_saltar_dia(dia: str = "", hora: str = "", deshacer: bool = False, menos: str = "") -> dict:
+    """Que ese día no suene la de esa hora (o ninguna, sin hora). Las demás, y los demás días,
+    siguen igual. `menos` es la que se queda: la que se acaba de poner."""
+    dia, hora = str(dia or "").strip(), str(hora or "").strip()
+    if re.fullmatch(r"\d:\d\d", hora):
+        hora = f"0{hora}"
+    if hora and not _HORA_RE.match(hora):
+        return {"ok": False, "motivo": "La hora va como HH:MM"}
+    hoy, filas = datetime.now(LOCAL_TZ).date(), [f for f in _alarma_leer_vivas() if _alarma_cuando(f)]
+    es_la_hora = lambda f: not hora or _alarma_hora_local(f) == hora   # noqa: E731
+
+    def _de(d: date) -> list:
+        """Las que tocan ese día: las que suenan o, al deshacer, las que están saltadas."""
+        return [f for f in filas if str(f.get("id") or "") != menos
+                and (str(f.get("saltar") or "") == d.isoformat() if deshacer else _alarma_suena_el(f, d))]
+
+    if dia:
+        try:
+            el_dia = datetime.strptime(dia, "%Y-%m-%d").date()
+        except ValueError:
+            return {"ok": False, "motivo": "El día va como YYYY-MM-DD"}
+        if el_dia < hoy:
+            return {"ok": False, "motivo": "Ese día ya ha pasado"}
+    else:
+        # Solo la hora: la próxima vez que suene esa.
+        el_dia = next((d for d in (hoy + timedelta(days=n) for n in range(8))
+                       if any(map(es_la_hora, _de(d)))), hoy)
+    del_dia = _de(el_dia)
+    tocan   = [f for f in del_dia if es_la_hora(f) and re.match(_UUID_PATTERN, str(f.get("id") or ""))]
+    iso     = el_dia.isoformat()
+    if not tocan:
+        return {"ok": True, "hecho": False, "dia": iso,
+                "motivo": ("Ese día no hay nada saltado" if deshacer else "Ese día no suena ninguna")
+                          + (f" a las {hora}" if hora else ""),
+                "ese_dia_suenan": _alarma_horas([f for f in filas if _alarma_suena_el(f, el_dia)])}
+    # Una marca por alarma: si ya tenía otro día por delante, ponerle este borraría aquel.
+    ocupadas = [] if deshacer else [
+        f for f in tocan if _alarma_dias(f.get("repetir")) and str(f.get("saltar") or "") >= max(
+            hoy.isoformat(), _alarma_cuando(f).astimezone(LOCAL_TZ).date().isoformat())]
+    ids = [str(f["id"]) for f in tocan if f not in ocupadas]
+    tocadas = []
+    if ids:
+        r = http.patch(f"{ALARMAS_URL}?id=in.({','.join(ids)})&estado=in.({','.join(ALARMA_VIVOS)})",
+                       headers={**supabase_headers(), "Prefer": "return=representation"},
+                       json={"saltar": None if deshacer else iso})
+        if r.status_code >= 300:
+            raise _supabase_error(r)
+        cambiadas = {str(f.get("id")) for f in r.json() or []}
+        tocadas = [f for f in tocan if str(f["id"]) in cambiadas]
+    hechas = {str(f["id"]) for f in tocadas}
+    siguen = [f for f in filas if _alarma_suena_el(f, el_dia) and str(f.get("id")) not in hechas]
+    if deshacer:
+        siguen += tocadas
+    logger.info("Alarmas: %d %s el %s", len(tocadas), "vuelven a sonar" if deshacer else "no suenan", iso)
+    salida = {"ok": True, "hecho": bool(tocadas), "dia": iso, "deshecho": deshacer,
+              "cambiadas": _alarma_horas(tocadas), "ese_dia_suenan": _alarma_horas(siguen)}
+    if ocupadas:
+        salida["motivo"] = "; ".join(
+            f"La de las {_alarma_hora_local(f)} ya se salta el {f['saltar']} y solo sé saltarme un día "
+            "de cada alarma" for f in ocupadas)
+    return salida
+
+
 def _alarma_cancelar(alarma_id: str) -> dict:
     alarma_id = str(alarma_id or "").strip()
     if not re.match(_UUID_PATTERN, alarma_id):
@@ -19152,8 +19939,22 @@ def _alarma_confirmar_sonando_segura(origen: str, acusar: bool = True) -> dict:
         return {"ok": False, "hecho": False, "motivo": "no se pudo mirar si sonaba"}
 
 
-def _j_poner_alarma(fecha: str = "", hora: str = "", etiqueta: str = "", repetir=None) -> dict:
-    return _alarma_crear(fecha, hora, etiqueta, repetir)
+def _j_poner_alarma(fecha: str = "", hora: str = "", etiqueta: str = "", repetir=None,
+                    solo_esta: bool = False) -> dict:
+    r = _alarma_crear(fecha, hora, etiqueta, repetir)
+    if not (solo_esta is True and r.get("ok") and r.get("id") and r.get("ese_dia_tambien_suenan")):
+        return r
+    # Puesta ya está: que falle lo de callar las otras no puede contarse como que no hay alarma.
+    try:
+        s = _alarma_saltar_dia(r["cuando"][:10], menos=str(r["id"]))
+    except Exception as e:   # noqa: BLE001
+        logger.warning("Alarmas: puesta, pero las demás de ese día siguen (%s)", _causa(e))
+        return {**r, "motivo": "La alarma está puesta, pero no he podido saltar las otras de ese día."}
+    r.pop("ese_dia_tambien_suenan")
+    otras = [h for h in s.get("ese_dia_suenan") or [] if h != r["cuando"][-5:]]
+    return {**r, "ese_dia_no_suenan": s.get("cambiadas") or [],
+            **({"ese_dia_tambien_suenan": otras} if otras else {}),
+            **({"motivo": s["motivo"]} if s.get("motivo") else {})}
 
 
 def _j_mis_alarmas() -> dict:
@@ -19164,7 +19965,9 @@ def _j_cancelar_alarma(alarma_id: str) -> dict:
     return _alarma_cancelar(alarma_id)
 
 
-def _j_dejame_dormir(deshacer: bool = False) -> dict:
+def _j_dejame_dormir(deshacer: bool = False, dia: str = "", hora: str = "") -> dict:
+    if str(dia or "").strip() or str(hora or "").strip():
+        return _alarma_saltar_dia(dia, hora, bool(deshacer))
     return _alarma_dejame_dormir(bool(deshacer))
 
 
@@ -19278,6 +20081,9 @@ def ha_alarma_tick(request: Request, token: str = ""):
     _wa_pend_lanzar()
     # Y el de Frigate: «hay alguien en el jardín» tampoco aguanta cinco minutos.
     _frigate_vig_lanzar()
+    # Y el de «cuando se abra la puerta…»: si hay órdenes esperando y su hilo no corre (un
+    # reinicio), aquí se levanta.
+    _casa_cuando_lanzar()
     # El buscador de la vida: cada VIDA_CADA_MIN, lo nuevo de cada fuente a jacobo.
     _vida_lanzar()
     # Las fotos de OneDrive, descritas por el modelo de visión de jacobo.
@@ -19732,6 +20538,11 @@ def _vigilar_ingesta() -> dict:
     texto = (f"Llevas {round(horas)} h sin que llegue ningún dato de salud. "
              "Mira si Health Auto Export o el Atajo de iOS han dejado de correr: "
              "los días que pasen no se recuperan.")
+    vacia = _ingesta_vacia_tras(cuando)
+    if vacia:
+        texto = (f"Llevas {round(horas)} h sin datos de salud. El Atajo corre, pero llega vacío "
+                 f"(el último, a las {vacia:%H:%M}): pasa si se lanza con el iPhone bloqueado. "
+                 "Desbloquéalo y lánzalo a mano.")
     # La huella son los días de silencio, no la fecha: así el segundo día de una caída
     # no repite el aviso del primero, pero un silencio que se alarga sí vuelve a hablar.
     if not _apuntar_aviso("ingesta", texto, prioridad=PRIO_ALTA,
@@ -20847,6 +21658,7 @@ def _vigilar_sistema() -> dict:
         detalle = a["texto"]
         if veces > 1 and desde:
             detalle += f" Lleva {veces} avisos desde el {desde}."
+        a["issue_url"] = (estado or {}).get("issue_url") or ""
         # El issue solo la primera vez: uno por día del mismo fallo convierte el repo en
         # el mismo ruido del que este vigilante viene a salvarte.
         if a.get("issue") and estado and not estado.get("issue_url"):
@@ -20859,6 +21671,7 @@ def _vigilar_sistema() -> dict:
             # forma de lo mismo. Quien lea el aviso ya tiene el enlace y las cifras.
             url = _vigilante_issue_de_firmas(claves_firma)
             if url:
+                a["issue_url"] = url
                 _vigilante_guardar_issue(a["clave"], url)
                 detalle += f" Ya hay un issue abierto por esto: {url}"
                 issues.append(url)
@@ -20884,6 +21697,7 @@ def _vigilar_sistema() -> dict:
                       "mirarlo resulta que no lo era, ciérralo.",
                 )
                 if url:
+                    a["issue_url"] = url
                     _vigilante_guardar_issue(a["clave"], url)
                     _vigilante_marcar_firmas(claves_firma, url)
                     detalle += f" He abierto un issue: {url}"
@@ -20894,10 +21708,19 @@ def _vigilar_sistema() -> dict:
     if lista:
         partes.append("\n" + lista)
 
-    logger.warning("Vigilante: %d avería(s), %d reparada(s)", len(averias), len(reparadas))
+    # Con su nombre: veinte veces en dos días decía «1 avería(s)» sin decir cuál era.
+    logger.warning("Vigilante: %d avería(s), %d reparada(s): %s", len(averias), len(reparadas),
+                   ", ".join(x["clave"] for x in averias + reparadas))
     # La huella son las averías concretas: mientras sean las mismas no hace falta
     # repetirlo cada día, pero una avería NUEVA vuelve a hablar el mismo día.
-    huella = ",".join(sorted(a["clave"] for a in averias)) or "solo_reparaciones"
+    # Con dos precisiones, porque el conjunto de formas cambia solo de una hora a otra y con
+    # él la huella: el 4 de diciembre de 2026 el mismo issue avisó a las 21:00, a las 3:45 y
+    # a las 7:00, y una caída de Graph, a las 23:40, a las 0:40 y a la 1:45. Lo que ya tiene
+    # issue es ESE issue, y lo que no es código es su origen, digan lo que digan los errores.
+    huella = ",".join(sorted({
+        a.get("issue_url") or (a["clave"] if a.get("issue") or a["clave"].count(":") < 2
+                               else a["clave"].rsplit(":", 1)[0])
+        for a in averias})) or "solo_reparaciones"
     # El id del aviso lleva la huella, no solo el día: si por la tarde aparece una avería
     # distinta, el uuid de "hoy" chocaría contra el de la mañana y el aviso nuevo no
     # saldría — que es justo lo contrario de lo que promete el párrafo de arriba.
@@ -20935,7 +21758,9 @@ def _vigilar_sistema() -> dict:
         texto += ("\n\n¿Los arreglo? Responde con los botones del aviso, o dime «arregla "
                   "lo del vigilante» — si esto te ha llegado por correo, no hay botones.")
 
-    if not _apuntar_aviso(regla, texto, prioridad=PRIO_NORMAL, id=rid, huella=huella):
+    # Y nunca de noche: aquí no hay nada que no pueda esperar a la mañana.
+    if not _apuntar_aviso(regla, texto, prioridad=PRIO_NORMAL, id=rid, huella=huella,
+                          cuando=_cuando_avisar(_ahora_local())):
         return {"vigilante_averias": len(averias)}
     return {"vigilante_averias": len(averias), "vigilante_reparadas": len(reparadas),
             "aviso_vigilante": True}
@@ -21010,16 +21835,16 @@ def _motivos_proactivos(ahora: datetime) -> list:
     "al modelo le parece relevante": eso no es un listón, es una excusa.
     """
     motivos = []
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=2) as pool:
         f_eventos = pool.submit(get_events, credentials=None)
         f_entren  = pool.submit(_brief_entrenamiento)
-        f_salud   = pool.submit(_brief_salud)
         eventos = _sin_error(f_eventos.result(), "events")
         entren  = f_entren.result()
-        salud   = f_salud.result()
 
     # 1. Una entrega que vence hoy o mañana. Es lo único de la lista que tiene fecha
-    #    límite de verdad: enterarse un día tarde no tiene arreglo.
+    #    límite de verdad: enterarse un día tarde no tiene arreglo. La de mañana, solo si
+    #    Moodle no la ha dicho ya: del 20/11 al 23/12 las cinco veces fue la segunda del día.
+    #    La de hoy sí se repite: es la última llamada.
     for ev in eventos:
         titulo = ev.get("title") or ""
         if ENTREGAS_MARKER not in titulo:
@@ -21028,9 +21853,13 @@ def _motivos_proactivos(ahora: datetime) -> list:
         # misma huella, y dos avisos por lo mismo es como dejan de leerse los dos.
         if _ya_dicho(REGLA_ENTREGA_UNI, _huella_entrega(ev)):
             continue
+        if _es_hueco_de_nota(titulo):
+            continue
         dias = _dias_hasta(ev.get("start", ""))
+        if dias == 1 and _moodle_vence_dicho(ev):
+            continue
         if dias is not None and 0 <= dias <= 1:
-            limpio = titulo.replace(ENTREGAS_MARKER, "").strip() or "(sin título)"
+            limpio = _sin_curso(titulo.replace(ENTREGAS_MARKER, "").strip()) or "(sin título)"
             motivos.append(f"Entrega '{limpio}' {'hoy' if dias == 0 else 'mañana'}.")
 
     # 2. Se ha pasado el punto de cobro del entrenamiento personal. Es dinero que se
@@ -21046,17 +21875,9 @@ def _motivos_proactivos(ahora: datetime) -> list:
                 f"{entren.get('importe_pendiente')} € pendientes."
             )
 
-    # 3. Días seguidos sin entrenar, contra el objetivo de 4 por semana. Solo se dice si
-    #    HAY histórico de entrenos: sin él no se sabe si es una racha o es que el Watch
-    #    nunca los ha registrado, y regañar por lo segundo sería inventarse el dato.
-    #    Y tampoco si hoy has estado en el gimnasio: el Watch no siempre registra el
-    #    entreno (o aún no lo ha sincronizado), y regañarte por no entrenar el día que
-    #    has ido es justo el aviso que enseña a no leer los demás.
-    ultimo = (salud or {}).get("ultimo_entreno")
-    if ultimo and (ultimo.get("dias") or 0) >= JARVIS_PROACTIVO_SIN_ENTRENO \
-            and _entrenos_al_dia() and not _estuvo_en_gimnasio_hoy():
-        motivos.append(f"{ultimo['dias']} días desde el último entreno (el objetivo son 4 por semana).")
-
+    # Los días sin entrenar no se dicen aquí: ya lo hace `hueco_entreno` a las 21:30, y con
+    # la hora libre de mañana. Aquí era un reproche a las 19:00: de ocho en un mes, cuatro
+    # se repetían esa misma noche y las otras cuatro dejaban de ser verdad antes de cenar.
     return motivos
 
 
@@ -21229,7 +22050,7 @@ def _eventos_con_fecha_o_none(dias: int = 2) -> Optional[list]:
     if not isinstance(datos, dict) or datos.get("error"):
         return None
     limite, salida = _ahora_local() + timedelta(days=dias), []
-    for ev in datos.get("events") or []:
+    for ev in _a_lo_que_va(datos.get("events")):
         if ev.get("isAllDay"):
             continue
         try:
@@ -21554,6 +22375,10 @@ def _regla_madrugon() -> int:
     primero = primeros[0]
     if (primero["ini"].hour, primero["ini"].minute) >= MADRUGON_HASTA:
         return 0
+    # «Mañana tiene X a las 07:15 y la alarma no le da» ya es este aviso, y con un botón.
+    # Salían los dos en el mismo minuto: cuatro noches de ocho.
+    if _alarma_tarde_avisada["dia"] == manana.isoformat():
+        return 0
 
     habitual = _hora_habitual_dormir()
     if not habitual:
@@ -21589,6 +22414,9 @@ def _regla_madrugon() -> int:
 
 
 REGLA_ALARMA_TARDE = "alarma_tarde"
+# Para qué mañana ha salido hoy. En memoria: solo la mira `_regla_madrugon`, que corre
+# detrás en la misma pasada.
+_alarma_tarde_avisada = {"dia": ""}
 
 
 def _regla_alarma_tarde() -> int:
@@ -21635,12 +22463,15 @@ def _regla_alarma_tarde() -> int:
                                      "fecha": manana.isoformat(), "etiqueta": titulo[:30]})
     _guardar_pregunta_con_accion(pid, texto, [PREGUNTA_SI, PREGUNTA_NO], "poner_alarma", args,
                                  caduca=propuesta)
-    return int(_apuntar_aviso(
+    if not _apuntar_aviso(
         REGLA_ALARMA_TARDE, texto, prioridad=PRIO_ALTA, id=pid, caduca=propuesta,
         huella=f"{REGLA_ALARMA_TARDE}:{manana.isoformat()}:{suena.strftime('%H%M')}",
         motivo={"primer_evento": primero["ini"].isoformat(), "alarma": suena.isoformat(),
                 "propuesta": propuesta.isoformat(), "prep_manana_min": PREP_MANANA_MIN},
-    ))
+    ):
+        return 0
+    _alarma_tarde_avisada["dia"] = manana.isoformat()
+    return 1
 
 
 HORA_CUMPLES = _hora_config(os.getenv("CUMPLES_HORA", "10:00"), (10, 0))
@@ -21763,8 +22594,8 @@ def _regla_hueco_entreno(obtener_salud) -> int:
     hueco = libres[0]
     return int(_apuntar_aviso(
         "hueco_entreno",
-        f"Llevas {dias} días sin entrenar. Mañana tienes libre de "
-        f"{hueco[0].strftime('%H:%M')} a {hueco[1].strftime('%H:%M')}.",
+        f"Mañana tienes libre de {hueco[0].strftime('%H:%M')} a "
+        f"{hueco[1].strftime('%H:%M')} para entrenar: llevas {dias} días sin hacerlo.",
         prioridad=PRIO_NORMAL, huella=f"hueco:{manana.isoformat()}",
         # Caduca a la medianoche que abre el día del hueco. Sin esto, si el presupuesto
         # lo pospone a las 08:30 dice «Mañana tienes libre…» cuando ese mañana ya es hoy:
@@ -21925,8 +22756,9 @@ _REGLAS = (
     ("sal_ya",        _regla_sal_ya),
     ("no_llegas",     _regla_no_llegas),
     ("vas_tarde",     _regla_vas_tarde),
-    ("madrugon",      _regla_madrugon),
+    # La alarma antes que el madrugón: si sale la primera, la segunda sobra.
     (REGLA_ALARMA_TARDE, _regla_alarma_tarde),
+    ("madrugon",      _regla_madrugon),
     ("malestar",      _regla_malestar),
     ("hueco_entreno", _regla_hueco_entreno),
     ("cumples",       _regla_cumples),
@@ -22087,7 +22919,10 @@ def _j_mis_reglas() -> dict:
                      "&order=creada.asc", headers=supabase_headers())
         if r.status_code >= 300:
             raise RuntimeError(f"Supabase devolvió {r.status_code}")
-        return {"reglas": r.json(), "plantillas_que_se_pueden_crear":
+        # `marca` es la memoria del vigía de la casa, no algo que contar.
+        return {"reglas": [{**x, "parametros": {k: v for k, v in (x.get("parametros") or {}).items()
+                                                if k != "marca"}} for x in (r.json() or [])],
+                "plantillas_que_se_pueden_crear":
                 {n: p["que_es"] for n, p in _PLANTILLAS_REGLA.items()}}
     except Exception as e:
         logger.warning("Reglas: no se pudieron listar (%s)", e)
@@ -22106,6 +22941,7 @@ def _j_quitar_regla(nombre: str) -> dict:
         return {"ok": False, "motivo": "No se pudo quitar"}
     # Si era de cámara, que el vigía de Frigate no la siga usando de su caché.
     _frigate_reglas_cache["hasta"] = 0.0
+    _casa_cuando_cache["hasta"] = 0.0
     return {"ok": True, "clave": clave}
 
 
@@ -22442,6 +23278,40 @@ def _cabeceras_recientes() -> list:
     return salida
 
 
+# Qué parecido hace que dos frases sean lo mismo (`friccion.parecido`). «Comida en A» y
+# «comida en B» se quedan en 0,67: son dos comidas.
+CORREO_PARECIDO = 0.7
+
+
+def _es_lo_mismo(texto: str, fecha: str, otro: str, otra_fecha: str) -> bool:
+    """Si las dos frases hablan de lo mismo y para fechas pegadas (±3 días: el modelo lee la
+    misma beca como «el 23» en un correo y «el 24» en el siguiente)."""
+    try:
+        cerca = abs((date.fromisoformat(fecha) - date.fromisoformat(otra_fecha)).days) <= 3
+    except ValueError:
+        return False
+    return cerca and friccion.parecido(texto, otro) >= CORREO_PARECIDO
+
+
+def _correo_ya_sabido() -> list:
+    """(texto, fecha) de lo que ya se dijo del buzón estos días y de lo que hay en la
+    agenda. Lo que no se pueda leer no calla nada."""
+    sabido = []
+    desde = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()
+    try:
+        r = http.get(f"{RECORDATORIOS_URL}?regla=eq.correo&creado=gte.{quote(desde, safe='')}"
+                     "&select=texto&limit=100", headers=supabase_headers())
+        for f in (r.json() or []) if r.status_code < 300 else []:
+            m = re.fullmatch(r"Del buzón: (.+) \((\d{4}-\d{2}-\d{2})\)\.", str(f.get("texto") or ""))
+            if m:
+                sabido.append((m.group(1), m.group(2)))
+        for ev in _sin_error(get_events(credentials=None), "events"):
+            sabido.append((str(ev.get("title") or ""), str(ev.get("start") or "")[:10]))
+    except Exception as e:   # noqa: BLE001 — sin memoria se avisa, como antes
+        logger.warning("Correo: no se pudo mirar lo que ya sabe (%s)", type(e).__name__)
+    return sabido
+
+
 def _revisar_correo() -> int:
     """Saca del buzón lo accionable con fecha y lo deja como aviso."""
     global _ultima_revision_correo
@@ -22484,11 +23354,14 @@ def _revisar_correo() -> int:
         logger.warning("Correo: no se pudo extraer lo accionable (%s)", e)
         return 0
 
-    puestos = 0
+    puestos, sabido = 0, _correo_ya_sabido()
     for a in acciones[:5]:
         texto = str((a or {}).get("texto") or "").strip()
         fecha  = str((a or {}).get("fecha") or "")
         if not texto or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", fecha):
+            continue
+        # Dos correos de lo mismo, o algo que ya tiene en la agenda: no es noticia.
+        if any(_es_lo_mismo(texto, fecha, t, f) for t, f in sabido):
             continue
         # El aviso se PROPONE para esa fecha, no se crea nada en el calendario: lo que
         # sale de un asunto de correo interpretado por un modelo no tiene la fiabilidad
@@ -22507,8 +23380,10 @@ def _revisar_correo() -> int:
         else:
             huella = f"correo:{texto[:60]}"
         if _apuntar_aviso("correo", f"Del buzón: {texto} ({fecha}).",
-                          prioridad=PRIO_NORMAL, huella=huella):
+                          prioridad=PRIO_NORMAL, huella=huella,
+                          cuando=_cuando_avisar(_ahora_local())):
             puestos += 1
+            sabido.append((texto, fecha))
     return puestos
 
 
@@ -24128,7 +25003,37 @@ def _como_acabo_con_parche_12(info: dict) -> Optional[str]:
     return None
 
 
-def _como_acabo(call_id: str, *, timbre: Optional[int] = None) -> str:
+# Cómo acabó cada llamada que hace Jarvis, para poder ver cuáles sirven. Solo quedaba en el
+# registro, que se borra con cada despliegue. Junto a los demás estados pequeños.
+LLAMADAS_FIN_FICHERO = os.getenv("LLAMADAS_FIN_FICHERO", "/datos-wa/llamadas_fin.json").strip()
+LLAMADAS_FIN_DIAS    = 60
+# Lo que dice la voz en un segundo, por lo bajo: con cuánto se da el mensaje por oído.
+_VOZ_LETRAS_SEG      = 15
+
+
+def _apuntar_fin_llamada(quien: str, resultado: str, visto: dict, mensaje: str) -> None:
+    """Colgar no es ignorar: si el mensaje se dijo entero, ya tiene lo que se le quería decir
+    (en un mes, 9 de las 19 que cogió). Lo que puede sobrar es lo que corta a medias."""
+    como = {"no_cogida": "sin_coger", "buzon": "sin_coger"}.get(resultado, "fallo")
+    if resultado == "cogida":
+        entero = visto.get("conversando") or \
+            (visto.get("segundos") or 0) * _VOZ_LETRAS_SEG >= len(mensaje)
+        como = "hablada" if visto.get("turnos") else "oida" if entero else "a_medias"
+    try:
+        limite = time.time() - LLAMADAS_FIN_DIAS * 86400
+        # Un aviso es `aviso:<regla>` y un servicio `servicios:<cuál>`; un permiso de
+        # despliegue llega con su uuid.
+        motivo = "despliegue" if re.match(_UUID_PATTERN, quien) else quien.removeprefix("aviso:")
+        with _ficheros_lock:
+            filas = [f for f in _json_leer(LLAMADAS_FIN_FICHERO, []) if f.get("ts", 0) >= limite]
+            filas.append({"ts": round(time.time()), "motivo": motivo[:60], "como": como})
+            _json_guardar(LLAMADAS_FIN_FICHERO, filas)
+    except Exception as e:   # noqa: BLE001 — es una estadística
+        logger.warning("Llamada (%s): no se pudo apuntar cómo acabó (%s)", quien, type(e).__name__)
+
+
+def _como_acabo(call_id: str, *, timbre: Optional[int] = None,
+                visto: Optional[dict] = None) -> str:
     """'cogida', 'no_cogida', 'buzon', 'sin_voz' u 'otra'. Espera a que deje de sonar.
 
     claude-phone guarda la sesión un minuto después de terminar, así que con un sondeo
@@ -24158,6 +25063,10 @@ def _como_acabo(call_id: str, *, timbre: Optional[int] = None) -> str:
         except (ValueError, AttributeError):
             return "otra"
         estado = info.get("state")
+        if visto is not None:
+            # CONVERSING empieza cuando la voz ha terminado de decir el mensaje.
+            visto.update(turnos=info.get("userTurns") or 0, segundos=info.get("duration") or 0,
+                         conversando=visto.get("conversando") or estado == "CONVERSING")
         if "answeredBy" in info:
             resultado = _como_acabo_con_parche_12(info)
             if resultado:
@@ -24233,9 +25142,11 @@ def _insistir(call_id: str, cuerpo: dict, rid: str) -> None:
     """
     quien = rid or "sin decisión asociada"
     for intento in range(2, TELEFONO_INTENTOS + 1):
-        resultado = _como_acabo(call_id)
+        visto: dict = {}
+        resultado = _como_acabo(call_id, visto=visto)
         if resultado != "no_cogida":
             _fin_de_la_serie(resultado, quien, intento - 1)
+            _apuntar_fin_llamada(quien, resultado, visto, cuerpo["message"])
             return
         logger.info("Llamada: no cogida (%s), vuelvo a llamar en %ds (intento %d de %d)",
                     quien, TELEFONO_REINTENTO_SEG, intento, TELEFONO_INTENTOS)
@@ -24249,7 +25160,9 @@ def _insistir(call_id: str, cuerpo: dict, rid: str) -> None:
             logger.warning("Llamada (%s): el intento %d sonó, pero la centralita no dio "
                            "su callId y no se puede saber cómo acaba", quien, intento)
             return
-    resultado = _como_acabo(call_id)
+    visto = {}
+    resultado = _como_acabo(call_id, visto=visto)
+    _apuntar_fin_llamada(quien, resultado, visto, cuerpo["message"])
     if resultado != "no_cogida":
         _fin_de_la_serie(resultado, quien, TELEFONO_INTENTOS)
         return
@@ -24676,7 +25589,9 @@ def _buscar_contacto(nombre: str) -> list:
         filas = [c for c in _contactos(fresco=fresco)
                  if _sin_tildes(c["nombre"]).strip() not in TERCEROS_NUNCA]
         encontrados = ([c for c in filas if buscado in c["nombres"]]
-                       or [c for c in filas if any(patron.search(n) for n in c["nombres"])])
+                       or [c for c in filas if any(patron.search(n) for n in c["nombres"])]
+                       # En otro orden, o escrito de otra forma que suena igual («Eric»).
+                       or [c for c in filas if any(nombres_voz.encaja(buscado, n) for n in c["nombres"])])
         if encontrados:
             vistos, unicos = set(), []
             for c in encontrados:
@@ -24685,6 +25600,25 @@ def _buscar_contacto(nombre: str) -> list:
                     unicos.append(c)
             return unicos
     return []
+
+
+def _contactos_parecidos(nombre: str) -> tuple:
+    """`(contactos con teléfono, certeza)` de los que más suenan a `nombre`, para cuando
+    `_buscar_contacto` no da con nadie. Sin red: usa la agenda que él acaba de leer. Con media
+    agenda sin leer, o si lo dicho es de un vetado, nadie se parece: sería ofrecerle a otro."""
+    if _contactos_cache.get("incompleto") or any(
+            nombres_voz.encaja(nombre, v, True) for v in TERCEROS_NUNCA):
+        return [], 0.0
+    filas, vistos = [], set()
+    for c in _contactos_cache["filas"]:
+        if c["telefono"] and c["telefono"] not in vistos:
+            vistos.add(c["telefono"])
+            filas.append(c)
+    # El vetado compite y se quita después: si es quien más suena, no se ofrece al segundo.
+    parecidos, certeza = nombres_voz.elegir(nombre, filas, lambda c: c["nombres"])
+    if parecidos and _sin_tildes(parecidos[0]["nombre"]).strip() in TERCEROS_NUNCA:
+        return [], 0.0
+    return [c for c in parecidos if _sin_tildes(c["nombre"]).strip() not in TERCEROS_NUNCA], certeza
 
 
 def _terceros_hoy() -> int:
@@ -24747,10 +25681,13 @@ def _apertura_tercero(nombre: str, mensaje: str, propio: bool = False) -> str:
     return f"Hola, {saludo}. {mensaje.strip()}"
 
 
-def _tercero_destino(nombre: str) -> dict:
+def _tercero_destino(nombre: str, adivinar: bool = False) -> dict:
     """A quién se llamaría: `{"contacto", "propio"}` o `{"error"}`. Lo usan la llamada y la
     frase de su confirmación («¿Llamo a Erik Pérez?»), para que lo que se pregunta sea a
-    quien de verdad se marca, con el nombre de la agenda y no el que dijo el modelo."""
+    quien de verdad se marca, con el nombre de la agenda y no el que dijo el modelo.
+
+    Con `adivinar`, un nombre que no está pero suena claramente a uno solo es ese: solo para
+    lo que pregunta «¿Llamo a X?» antes de marcar. Sin él, va en `parecidos`."""
     propio = _sin_tildes(str(nombre or "")).strip() in _YO
     if propio:
         # «Llámame»: la prueba de la línea, a su propio móvil.
@@ -24764,11 +25701,18 @@ def _tercero_destino(nombre: str) -> dict:
         except ContactosNoLeidos as e:
             return {"error": f"No he podido mirar sus contactos: {e}"}
     if not encontrados:
+        parecidos, certeza = _contactos_parecidos(nombre)
+        if adivinar and len(parecidos) == 1 and certeza >= nombres_voz.PARECIDO_CLARO:
+            return {"contacto": parecidos[0], "propio": False}
         incompleto = _contactos_cache.get("incompleto")
+        suenan = [c["nombre"] for c in parecidos[:3]]
         return {"error": f"No encuentro a «{nombre}» en sus contactos"
                          + (f" (y ojo: {incompleto})" if incompleto else "")
-                         + ". Pregúntale cómo lo tiene guardado; si no lo tiene, "
-                         "que lo guarde en el móvil y vuelvas a llamar."}
+                         + (". Lo que más se parece: " + ", ".join(suenan) + ". Pregúntale si es "
+                            "ese y, si lo es, usa ese nombre." if suenan else
+                            ". Pregúntale cómo lo tiene guardado; si no lo tiene, "
+                            "que lo guarde en el móvil y vuelvas a llamar."),
+                "parecidos": suenan}
     llamables = [c for c in encontrados if c["telefono"]]
     if not llamables:
         return {"error": f"{encontrados[0]['nombre']} está en sus contactos, pero "
@@ -24791,7 +25735,7 @@ def _describir_llamada(args: dict) -> dict:
     mensaje = " ".join(str(args.get("mensaje") or "").split())
     if not mensaje or not str(args.get("objetivo") or "").strip():
         return {"error": "Faltan el mensaje o el objetivo de la llamada."}
-    destino = _tercero_destino(str(args.get("nombre") or ""))
+    destino = _tercero_destino(str(args.get("nombre") or ""), adivinar=True)
     if "error" in destino:
         return destino
     quien = "usted, para probar la línea" if destino["propio"] else destino["contacto"]["nombre"]
@@ -24822,7 +25766,7 @@ def _j_llamar_a_alguien(nombre: str, mensaje: str, objetivo: str, contexto: str 
     if en_curso:
         return {"ok": False, "error": f"Ya estoy en una llamada con {en_curso['nombre']}: "
                                       "la línea fija es una."}
-    destino = _tercero_destino(nombre)
+    destino = _tercero_destino(nombre, adivinar=True)
     if "error" in destino:
         return {"ok": False, "error": destino["error"]}
     c, propio = destino["contacto"], destino["propio"]
@@ -25260,13 +26204,26 @@ def _nombrado_en(nombre: str, dicho: str) -> bool:
     return bool(palabras) and any(p in en_dicho for p in palabras)
 
 
-def _frase_contacto(nombre: str, error: str) -> str:
+# «No encuentro a X, señor. ¿Será Y?» y él contesta «sí»: la marca siguiente trae un nombre que
+# no está en lo que acaba de decir. Vale porque lo ofreció el backend, de su agenda, hace nada.
+_a_tres_ofrecidos: dict = {}      # call_id → (nombre, cuándo)
+_A_TRES_OFRECIDO_SEG = 90
+
+
+def _a_tres_ofrecido(call_id: str, nombre: str) -> bool:
+    ofrecido, cuando = _a_tres_ofrecidos.pop(call_id, ("", 0.0)) if call_id else ("", 0.0)
+    return (bool(ofrecido) and time.time() - cuando < _A_TRES_OFRECIDO_SEG
+            and _sin_tildes(ofrecido).strip() == _sin_tildes(nombre).strip())
+
+
+def _frase_contacto(nombre: str, error: str, parecidos: list = ()) -> str:
     """El «no» de `_tercero_destino`, dicho a Mikel por teléfono."""
     if error.startswith("Hay varios"):
         return (error.split(". Pregúntale")[0].replace("Hay varios:", "Tengo varios:")
                 + ". ¿Con cuál, señor?")
     if error.startswith("No encuentro"):
-        return f"No encuentro a {nombre} en sus contactos, señor."
+        return (f"No encuentro a {nombre} en sus contactos, señor."
+                + (f" ¿Será {' o '.join(parecidos[:2])}?" if parecidos else ""))
     if "sin un móvil" in error:
         return f"{nombre} no tiene un teléfono al que pueda llamar, señor."
     return "No he podido mirar sus contactos, señor."
@@ -25287,7 +26244,7 @@ def telefono_a_tres(request: Request, body: ATresIn):
     if not (_terceros_configurado() and TERCEROS_A_TRES):
         return {"ok": False, "frase": "Las llamadas a otras personas están apagadas, señor."}
     nombre = " ".join(body.nombre.split())
-    if not _nombrado_en(nombre, body.dicho):
+    if not (_nombrado_en(nombre, body.dicho) or _a_tres_ofrecido(body.call_id, nombre)):
         logger.warning("A tres: el nombre de la marca no sale en lo que dijo Mikel; no se marca")
         return {"ok": False, "frase": f"No le he oído pedirme que llame a {nombre}, señor."}
     en_curso = _tercero_en_curso()
@@ -25295,7 +26252,10 @@ def telefono_a_tres(request: Request, body: ATresIn):
         return {"ok": False, "frase": f"La línea fija está ocupada con {en_curso['nombre']}, señor."}
     destino = _tercero_destino(nombre)
     if "error" in destino:
-        return {"ok": False, "frase": _frase_contacto(nombre, destino["error"])}
+        parecidos = destino.get("parecidos") or []
+        if len(parecidos) == 1 and body.call_id:
+            _a_tres_ofrecidos[body.call_id] = (parecidos[0], time.time())
+        return {"ok": False, "frase": _frase_contacto(nombre, destino["error"], parecidos)}
     if destino["propio"]:
         return {"ok": False, "frase": "Ya está usted al teléfono, señor."}
     c = destino["contacto"]
@@ -25873,6 +26833,10 @@ def _j_recado_encargar(nombre: str, asunto: str, mensaje: str, objetivo: str, co
                                       "Cierre alguno con recado_dejar."}
     llamables = [c for c in encontrados if c["telefono"]]
     if not llamables:
+        suenan = [c["nombre"] for c in _contactos_parecidos(nombre)[0][:3]]
+        if suenan:
+            return {"ok": False, "error": f"No encuentro a «{nombre}» en sus contactos. Lo que más "
+                                          f"se parece: {', '.join(suenan)}. Pregúntale si es ese."}
         return {"ok": False, "error": f"No encuentro a «{nombre}» en sus contactos con un teléfono "
                                       "al que pueda llamar. Si no lo tiene guardado, que lo guarde "
                                       "en el móvil."}
@@ -26319,8 +27283,8 @@ _MISION_LEER = frozenset({
 # Lo que puede HACER sin preguntar: nada de esto sale de tu móvil, tus notas o tu cola de
 # trabajo. Quedan fuera a propósito `recordar` (la memoria de Jarvis la escribe una
 # conversación contigo, no un paso que acaba de leer una web), `recado_encargar` (llama a
-# una persona ya), `camaras_cuando` y `proponer_regla` (dejan algo funcionando para
-# siempre) y todo lo que lanza código.
+# una persona ya), `camaras_cuando`, `casa_cuando` y `proponer_regla` (dejan algo
+# funcionando para siempre) y todo lo que lanza código.
 _MISION_HACER = frozenset({
     "recordarme", "guardar_idea", "investigar", "vigilar_pagina", "indexadores_probar",
 })
@@ -27771,10 +28735,14 @@ def _parking_deusto_cifra(html: str, panel: str):
         return None
     digitos = "".join(n for n in re.findall(r"images/number(\d+)\.png", m.group(1))
                       if len(n) == 1)
-    return int(digitos) if digitos else 0
+    # Sin un solo dígito no hay cifra que leer (otras imágenes, el marcador en blanco): es
+    # «no lo sé», no «lleno». Un cero de verdad viene escrito, `number0.png`.
+    return int(digitos) if digitos else None
 
 
 def _j_parking_deusto() -> dict:
+    """Las plazas de ahora mismo, tal como las dice el marcador. Lo que se le contesta a él,
+    con el pronóstico detrás, es `_j_parking_llegada`."""
     ahora = time.time()
     if _parking_deusto_cache.get("hasta", 0) > ahora:
         return _parking_deusto_cache["dato"]
@@ -27802,6 +28770,334 @@ def _j_parking_deusto() -> dict:
                     "Business School. Es en directo: dentro de 20 minutos puede ser otro."}
     _parking_deusto_cache.update(hasta=ahora + PARKING_DEUSTO_CACHE_S, dato=dato)
     return dato
+
+
+# ── EL PARKING, ADIVINADO (2026-12-23) ─────────────────────────────────────────────────
+# «¿Puedo aparcar en Deusto?» lo preguntó tres veces en dos días, y las tres antes de salir:
+# lo que quería saber es cuántas plazas quedarán CUANDO LLEGUE. La cuenta es de `parking.py`
+# (sin red ni modelo); aquí está de dónde sale cada cosa:
+#
+#   - **La memoria**: una muestra cada diez minutos en horario lectivo, en un fichero de
+#     `/datos-wa` como los saludos o los reflejos, sin migración. La toma el tick, en su
+#     hilo: la web de la universidad puede tardar ocho segundos en no contestar.
+#   - **Solo se guarda lo leído.** Con la web caída o cambiada no hay muestra; un cero
+#     inventado llenaría el parking en la media de dos meses.
+#   - **Cuándo llega**: la próxima clase o examen en el campus (diez minutos antes, el margen
+#     de «Sal ya») o, si va de camino, lo que diga el tráfico.
+#   - **Dónde se dice**: en lo que ya se decía. La respuesta de `parking_deusto`, el saludo
+#     de la llamada, el «Sal ya» y la agenda del resumen. Ningún aviso nuevo.
+# Del calendario solo sale la hora: el título lo puede haber escrito otro.
+PARKING_MUESTREO    = _flag("PARKING_MUESTREO", "1")
+PARKING_FICHERO     = os.getenv("PARKING_FICHERO", "/datos-wa/parking_deusto.json").strip()
+# Los días sin clase del curso que no son festivo («2027-02-15..2027-02-17,2027-03-19»).
+# Sin ponerlos también se descartan, pero al día siguiente, al ver que no se movió nadie.
+PARKING_SIN_CLASE   = parking.tramos_sin_clase(os.getenv("PARKING_SIN_CLASE", ""))
+PARKING_GUARDAR_DIAS = 120
+PARKING_CITAS_CACHE_S = 600
+PARKING_MARGEN_MIN  = 10          # se llega diez minutos antes, como cuenta «Sal ya»
+PARKING_FALLOS_AVISA = 6          # una hora sin web ya no es un parpadeo
+_parking_lock       = threading.Lock()
+_parking_en_curso   = threading.Lock()
+_parking_estado: dict = {"dias": None, "intento": 0.0, "fallos": 0}
+_parking_citas_cache: dict = {"ts": 0.0, "dia": None, "citas": None}
+
+
+def _parking_cargar() -> Optional[dict]:
+    """La serie, leída del fichero una vez. None si existe y no se deja leer: entonces no se
+    escribe encima, que serían dos meses de muestras perdidas. Con `_parking_lock` cogido."""
+    if _parking_estado["dias"] is None:
+        dias: dict = {}
+        if PARKING_FICHERO:
+            try:
+                with open(PARKING_FICHERO, encoding="utf-8") as f:
+                    dias = json.load(f)
+                if not isinstance(dias, dict):
+                    raise ValueError("no es un objeto")
+            except FileNotFoundError:
+                dias = {}
+            except OSError as e:
+                logger.warning("Parking: no se pudo leer la serie (%s)", type(e).__name__)
+                return None
+            except ValueError:
+                # Roto no se arregla solo: se aparta, por si se puede salvar, y se empieza.
+                logger.error("Parking: la serie estaba rota; se aparta y se empieza de cero")
+                try:
+                    os.replace(PARKING_FICHERO, PARKING_FICHERO + ".roto")
+                except OSError:
+                    return None
+                dias = {}
+        _parking_estado["dias"] = {d: v for d, v in dias.items() if isinstance(v, dict)}
+    return _parking_estado["dias"]
+
+
+def _parking_dias() -> dict:
+    with _parking_lock:
+        return {d: dict(v) for d, v in (_parking_cargar() or {}).items()}
+
+
+def _parking_apuntar(ahora: datetime, dato: dict) -> bool:
+    """Guarda una muestra. Solo una lectura buena: sin cifra no hay nada que apuntar."""
+    general, dbs = dato.get("general"), dato.get("dbs")
+    if not dato.get("ok") or not isinstance(general, int):
+        return False
+    with _parking_lock:
+        dias = _parking_cargar()
+        if dias is None:
+            return False
+        dias.setdefault(ahora.date().isoformat(), {})[ahora.strftime("%H:%M")] = [general, dbs]
+        limite = (ahora.date() - timedelta(days=PARKING_GUARDAR_DIAS)).isoformat()
+        for viejo in [d for d in dias if d < limite]:
+            del dias[viejo]
+        return _json_guardar(PARKING_FICHERO, dias)
+
+
+def _parking_muestrear(ahora: datetime) -> bool:
+    dato = _j_parking_deusto()
+    guardada = _parking_apuntar(ahora, dato)
+    if dato.get("ok"):
+        _parking_estado["fallos"] = 0
+    else:
+        _parking_estado["fallos"] += 1
+        # Una vez por avería, no una cada diez minutos.
+        if _parking_estado["fallos"] == PARKING_FALLOS_AVISA:
+            logger.warning("Parking: %d lecturas seguidas sin dato (%s)",
+                           PARKING_FALLOS_AVISA, dato.get("error"))
+    return guardada
+
+
+def _parking_tick_seguro() -> dict:
+    """La muestra de estos diez minutos, en su hilo. No devuelve ni espera nada."""
+    try:
+        ahora = _ahora_local()
+        # Medio minuto de manga: el tick no es puntual al segundo y se saltaría uno de cada dos.
+        if (not PARKING_MUESTREO or not parking.toca_muestra(ahora, PARKING_SIN_CLASE)
+                or time.time() - _parking_estado["intento"] < parking.CADA_MIN * 60 - 30
+                or not _parking_en_curso.acquire(blocking=False)):
+            return {}
+        _parking_estado["intento"] = time.time()
+
+        def _hilo():
+            try:
+                _parking_muestrear(ahora)
+                # Y de paso a qué va hoy, para que el saludo de la llamada, que tiene 700 ms,
+                # lo encuentre ya mirado.
+                _parking_citas(ahora)
+            except Exception:
+                logger.exception("Parking: fallo inesperado tomando la muestra")
+            finally:
+                _parking_en_curso.release()
+        try:
+            threading.Thread(target=_hilo, daemon=True, name="parking").start()
+        except Exception:
+            _parking_en_curso.release()
+            raise
+    except Exception:
+        logger.exception("Parking: fallo inesperado en el tick")
+    return {}
+
+
+def _parking_horas(eventos: list, clases: list, dia: date) -> list:
+    """A qué horas tiene ese día algo en el campus, en orden."""
+    horas = []
+    for lista, de_clases in ((eventos, False), (clases, True)):
+        for ev in lista or []:
+            titulo, sitio = str(ev.get("title") or ""), str(ev.get("location") or "")
+            if ev.get("isAllDay") or ENTREGAS_MARKER in titulo or _SITIO_EN_LINEA.match(sitio):
+                continue
+            try:
+                ini = _j_local(ev.get("start") or "")
+            except (ValueError, TypeError, AttributeError):
+                continue
+            if ini.date() == dia and parking.es_en_deusto(_sin_tildes(titulo), _sin_tildes(sitio), de_clases):
+                horas.append(ini)
+    return sorted(horas)
+
+
+def _parking_citas(ahora: datetime, leer: bool = True) -> Optional[list]:
+    """Las horas de hoy en el campus, con diez minutos de copia; None si no se saben.
+    Sin `leer`, solo lo que ya esté en la copia."""
+    c, hoy = _parking_citas_cache, ahora.date()
+    if c["dia"] == hoy and time.time() - c["ts"] < PARKING_CITAS_CACHE_S * (1 if leer else 3):
+        return c["citas"]
+    if not leer:
+        return None
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        partes = []
+        for f in [pool.submit(fn, credentials=None) for fn in (get_events, get_class_events)]:
+            try:
+                d = f.result()
+                partes.append(d.get("events") or [] if isinstance(d, dict) and not d.get("error") else None)
+            except Exception as e:   # noqa: BLE001 — sin calendario no se sabe cuándo llega
+                logger.info("Parking: un calendario no respondió (%s)", type(e).__name__)
+                partes.append(None)
+    citas = None if None in partes else _parking_horas(
+        _a_lo_que_va(partes[0]), _a_lo_que_va(partes[1], True), hoy)
+    # Un calendario caído no se recuerda: la próxima vez se vuelve a mirar.
+    if citas is not None:
+        c.update(ts=time.time(), dia=hoy, citas=citas)
+    return citas
+
+
+def _parking_trayecto() -> Optional[int]:
+    """Minutos en coche al campus desde donde está, con el tráfico de ahora. None si no se sabe."""
+    if not GOOGLE_MAPS_API_KEY:
+        return None
+    try:
+        actual = _origen_actual(esperar=False)
+        origen = actual[0] if actual else HOME_ADDRESS
+        rutas = _trafico_rutas(origen, "{},{}".format(*PARKING_DEUSTO_COORDS), espera=COPILOTO_SEG) \
+            if origen else []
+        return rutas[0]["minutos"] if rutas else None
+    except Exception as e:   # noqa: BLE001 — sin tráfico se dice a qué hora llegar, no cuándo salir
+        logger.info("Parking: sin trayecto (%s)", type(e).__name__)
+        return None
+
+
+def _parking_llegada(ahora: datetime, lugar: str, trayecto: Optional[int],
+                     citas: Optional[list]) -> Optional[datetime]:
+    """Cuándo llegaría: de camino, lo que diga el tráfico; si no, a la próxima clase."""
+    if lugar == LUGAR_UNI:
+        return None
+    en_coche = ahora + timedelta(minutes=trayecto) if trayecto is not None else None
+    if lugar == LUGAR_FUERA and en_coche:
+        return en_coche
+    proxima = next((c for c in citas or [] if c > ahora), None)
+    if proxima is None:
+        return en_coche
+    a_clase = proxima - timedelta(minutes=PARKING_MARGEN_MIN)
+    return max(a_clase, en_coche) if en_coche else max(a_clase, ahora)
+
+
+def _j_parking_llegada(hora: str = "") -> dict:
+    """La herramienta: las plazas de ahora y las que habrá cuando llegue (o a `hora`)."""
+    hora = str(hora or "").strip()
+    if hora and not re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d", hora):
+        return {"ok": False, "error": "La hora tiene que ser HH:MM."}
+    ahora_dato = _j_parking_deusto()
+    salida = dict(ahora_dato)
+    try:
+        extra = _parking_luego(_ahora_local(), ahora_dato.get("general"), hora)
+    except Exception as e:   # noqa: BLE001 — sin pronóstico queda el dato de ahora
+        logger.warning("Parking: sin pronóstico (%s)", type(e).__name__)
+        extra = {}
+    if not extra:
+        return salida
+    # La web caída no se tapa con el pronóstico: se dice, y detrás lo que suele haber.
+    salida["frase"] = " ".join(x for x in (
+        salida.get("frase") or f"{salida['error']} No sé cuántas quedan ahora.", extra["frase"]) if x)
+    if extra.get("sabe"):
+        salida["ok"] = True
+    salida["pronostico"] = {k: v for k, v in extra.items() if k != "frase"}
+    return salida
+
+
+def _parking_luego(ahora: datetime, general: Optional[int], hora: str = "") -> dict:
+    """El pronóstico para cuando llegue, con su frase; {} si no hay nada que añadir."""
+    dias = _parking_dias()
+    llegada, trayecto = None, None
+    if hora:
+        h, m = map(int, hora.split(":"))
+        llegada = ahora.replace(hour=h, minute=m, second=0, microsecond=0)
+        if llegada <= ahora:
+            llegada += timedelta(days=1)
+    sabe = parking.sabe(dias, llegada.date() if llegada else ahora.date(), ahora.date(), PARKING_SIN_CLASE)
+    lugar = (_lugar_actual_seguro() or {}).get("lugar") or ""
+    if not sabe["sabe"]:
+        # Ni calendario ni Maps: no hay para qué. En la uni, o un sábado sin haber preguntado
+        # por una hora, tampoco viene a cuento decir lo que no se sabe.
+        if not hora and (lugar == LUGAR_UNI or parking.sin_clase(ahora.date(), PARKING_SIN_CLASE)):
+            return {}
+        return {**sabe, "frase": parking.frase_no_se(sabe)}
+    if not hora:
+        if lugar == LUGAR_UNI:
+            return {}
+        trayecto = _parking_trayecto()
+        llegada = _parking_llegada(ahora, lugar, trayecto, _parking_citas(ahora))
+        if llegada is None or llegada.date() != ahora.date():
+            return {}
+    p = parking.pronostico(dias, ahora, llegada, general, PARKING_SIN_CLASE)
+    if not p["sabe"]:
+        return {**p, "frase": parking.frase_no_se(p)}
+    partes = []
+    # Llegando ya, el dato de ahora es el bueno; solo queda decir si está a punto de llenarse.
+    if hora or llegada - ahora >= timedelta(minutes=parking.CADA_MIN):
+        if hora and p["plazas"] <= parking.JUSTO and llegada.date() == ahora.date() and lugar != LUGAR_FUERA:
+            trayecto = _parking_trayecto()
+        partes = [parking.frase_llegada(p, llegada, ahora),
+                  parking.frase_consejo(p, llegada, ahora, trayecto)]
+    elif p["se_llena"]:
+        partes = [f"Se suele llenar hacia las {p['se_llena']}."]
+    return {**p, "llegada": llegada.strftime("%H:%M"), "frase": " ".join(x for x in partes if x)}
+
+
+def _parking_del_saludo(ahora: datetime, general: Optional[int], km: Optional[float]) -> str:
+    """Lo que se añade al saludo de la llamada, sin salir a la red: tiene 700 ms. Si no se
+    sabe, nada: descolgar no es el momento de contar lo que falta por medir."""
+    try:
+        lugar = (_lugar_actual_seguro() or {}).get("lugar") or ""
+        # Por ciudad, unos 30 km/h y un 40 % más de camino que la línea recta.
+        trayecto = round(km * 1.4 * 2) if km is not None and lugar != LUGAR_CASA else None
+        llegada = _parking_llegada(ahora, lugar, trayecto, _parking_citas(ahora, leer=False))
+        if llegada is None or llegada.date() != ahora.date():
+            return ""
+        p = parking.pronostico(_parking_dias(), ahora, llegada, general, PARKING_SIN_CLASE)
+        if not p["sabe"]:
+            return ""
+        if llegada - ahora < timedelta(minutes=parking.CADA_MIN):
+            return f"Se suele llenar hacia las {p['se_llena']}." if p["se_llena"] else ""
+        return " ".join(x for x in (parking.frase_llegada(p, llegada, ahora),
+                                    parking.frase_consejo(p, llegada, ahora, None)) if x)
+    except Exception as e:   # noqa: BLE001 — el saludo sale igual
+        logger.warning("Parking: saludo sin pronóstico (%s)", type(e).__name__)
+        return ""
+
+
+def _parking_de_paso(ahora: datetime, cita: datetime) -> tuple:
+    """(lo que se dice del parking para llegar a esa cita, el pronóstico), con lo ya medido
+    y sin tocar la web. Para lo que se manda solo: el «Sal ya» y el resumen."""
+    llegada = max(cita - timedelta(minutes=PARKING_MARGEN_MIN), ahora)
+    dias = _parking_dias()
+    p = parking.pronostico(dias, ahora, llegada, None, PARKING_SIN_CLASE)
+    if p["sabe"]:
+        return parking.frase_llegada(p, llegada, ahora), p
+    vista = parking.ultima(dias, ahora)
+    if not vista:
+        return "", p
+    return f"A las {vista[1]} {'quedaba 1 plaza' if vista[0] == 1 else f'quedaban {vista[0]} plazas'}.", p
+
+
+def _parking_para_salir(fila: dict, cache: dict) -> str:
+    """La coletilla del «Sal ya» de una clase o un examen en el campus, o "". Se añade al
+    soltarlo y no al apuntarlo, hasta tres horas antes: así cuenta con cómo va la mañana."""
+    try:
+        cita = next((ev for ev in cache.get("eventos") or []
+                     if _huella_salir(ev) == str(fila.get("huella") or "")), None)
+        if not cita or not _parking_horas([cita], [], cita["ini"].date()):
+            return ""
+        frase, _ = _parking_de_paso(_ahora_local(), cita["ini"])
+        return f" Parking de Deusto: {frase[0].lower()}{frase[1:]}" if frase else ""
+    except Exception as e:   # noqa: BLE001 — el aviso sale igual, sin el parking
+        logger.warning("Parking: «Sal ya» sin pronóstico (%s)", type(e).__name__)
+        return ""
+
+
+def _brief_parking(eventos: list, clases: list) -> dict:
+    """La línea del parking en el resumen, los días que tiene algo en el campus: {} si no."""
+    ahora = _ahora_local()
+    proxima = next((h for h in _parking_horas(eventos, clases, ahora.date()) if h > ahora), None)
+    if proxima is None:
+        return {}
+    frase, p = _parking_de_paso(ahora, proxima)
+    if not frase:
+        return {}
+    if p["sabe"]:
+        llegada = proxima - timedelta(minutes=PARKING_MARGEN_MIN)
+        # Maps se paga: solo si hay una hora de salir que decir.
+        trayecto = _parking_trayecto() if p["llegar_antes"] else None
+        frase = " ".join(x for x in (frase, parking.frase_consejo(p, llegada, ahora, trayecto)) if x)
+    else:
+        frase += " " + parking.frase_no_se(p)
+    return {"para": proxima.strftime("%H:%M"), "frase": frase}
 
 
 def _j_trafico(destino: str = "", origen: str = "", preguntar: bool = True) -> dict:
@@ -28218,7 +29514,7 @@ def _agenda_rara_eventos(eventos: list, ahora: datetime, hasta: date) -> list:
     en orden y sin repetidos (la misma cita en dos calendarios)."""
     vistos, salida = set(), []
     for ev in eventos or []:
-        if _agenda_rutinaria(ev):
+        if _agenda_rutinaria(ev) or _es_hueco_de_nota(ev.get("title")):
             continue
         try:
             ini = _j_local(str(ev.get("start") or ""))
@@ -28256,7 +29552,11 @@ def _agenda_rara_texto(sel: list, hoy: date, hasta: date) -> tuple:
     for ev in sel[:AGENDA_RARA_MAX]:
         titulo, _ = _titulo_de_evento(ev)
         lugar = str(ev.get("location") or "").strip()
-        lineas.append(f"{_agenda_rara_cuando(ev, hoy)}, {titulo.strip()}"
+        # «📚 Práctica 3 (2026-27 Redes (es)(31))» → «entrega: Práctica 3, de Redes».
+        limpio = _sin_curso(titulo.replace(ENTREGAS_MARKER, "").strip())
+        es_entrega = ENTREGAS_MARKER in titulo and not _sin_tildes(limpio).startswith("entrega")
+        titulo = f"entrega: {limpio}" if es_entrega else limpio
+        lineas.append(f"{_agenda_rara_cuando(ev, hoy)}, {titulo}"
                       + (f" ({lugar})" if lugar else ""))
     resto = len(sel) - len(lineas)
     fin = f"el {DIAS_SEMANA[hasta.weekday()]}"
@@ -28296,7 +29596,7 @@ def _agenda_rara_si_toca() -> dict:
         logger.warning("Agenda rara: no se pudo leer el calendario; se reintenta")
         return {}
     hasta = _agenda_rara_hasta(hoy)
-    sel = _agenda_rara_eventos(datos.get("events") or [], ahora, hasta)
+    sel = _agenda_rara_eventos(_a_lo_que_va(datos.get("events")), ahora, hasta)
     if not sel:
         _agenda_rara_estado["hecho"] = hoy.isoformat()
         logger.info("Agenda rara: nada fuera de lo común hasta el %s; no se llama", hasta)
@@ -28647,6 +29947,309 @@ def _j_podcast() -> dict:
         return {"ok": False, "error": "Ya lo estoy preparando; llega en un par de minutos."}
     return {"ok": True, "nota": "Lo estoy preparando: en dos o tres minutos le llega a su "
                                 "Telegram. Díselo así, sin más."}
+
+
+# ── VÉNDAMELO: DE UNAS FOTOS A UN ANUNCIO ──────────────────────────────────────────────
+#
+# Del 2026-12-23: manda fotos de algo por Telegram con «véndeme esto» y le
+# vuelve el anuncio hecho, con un precio que sale de referencias reales. Todo lo que se
+# decide está en `backend/ventas.py`; aquí, lo que sale a la red. Ver `docs/VENDER.md`.
+#
+#   - **Nada se publica ni se le habla a nadie.** El destino es siempre su chat.
+#   - **Los mismos proveedores de siempre**: la visión de las fotos de Telegram (una llamada
+#     con todas, en vez de una por foto), el buscador de `buscar_en_internet` y, para
+#     redactar, jacobo con OpenAI de reserva.
+#   - **Un solo empujón por venta**: se reserva en la fila antes de avisar.
+VENTAS          = _flag("VENTAS", "0")
+VENTAS_DIAS     = int(os.getenv("VENTAS_DIAS", "10"))
+VENTAS_CADA_MIN = 60
+VENTAS_URL      = f"{SUPABASE_URL}/rest/v1/jarvis_ventas"
+REGLA_VENTA     = "venta_parada"
+_VENTAS_SIN_TABLA = "falta aplicar la migración 20261223_jarvis_ventas en Supabase"
+_VENTAS_COLUMNAS  = ("id,titulo,articulo,descripcion,categoria,precio,precios,estado,precio_final,"
+                     "tarea_id,tarea_titulo,empujon_at,creada,cerrada")
+_ventas_ultima  = 0.0
+# Telegram manda un álbum como un mensaje por foto, con el pie solo en una: se juntan.
+VENTAS_ALBUM_ESPERA_S = 1.5
+_ventas_albumes: dict = {}
+
+
+def _ventas_ver(imagenes: list, instruccion: str, texto: str) -> str:
+    """Todas las fotos en una sola llamada, con el modelo de visión de `_describir_imagen`."""
+    modelo = PC_VISION_MODELO or JARVIS_MODEL
+    respuesta = get_openai_client().chat.completions.create(
+        model=modelo, response_format={"type": "json_object"},
+        messages=[
+            {"role": "system", "content": f"{instruccion}\n{_AVISO_PANTALLA}"},
+            {"role": "user", "content": [{"type": "text", "text": texto}] + [
+                {"type": "image_url", "image_url": {
+                    "url": f"data:{mime};base64,{base64.b64encode(datos).decode()}", "detail": "high"}}
+                for datos, mime in imagenes]}],
+        **_parametros_modelo(modelo, 900))
+    _apuntar_gasto("ventas", modelo, getattr(respuesta, "usage", None))
+    return respuesta.choices[0].message.content or ""
+
+
+def _ventas_pensar(sistema: str, texto: str, techo: int) -> str:
+    cliente = jacobo.ClienteFondo(get_openai_client)  # de fondo: jacobo, y si no, OpenAI
+    completa = cliente.chat.completions.create(
+        model=JARVIS_MODEL, response_format={"type": "json_object"},
+        messages=[{"role": "system", "content": sistema}, {"role": "user", "content": texto}],
+        **_parametros_modelo(JARVIS_MODEL, techo))
+    _apuntar_gasto("ventas", JARVIS_MODEL, getattr(completa, "usage", None))
+    return completa.choices[0].message.content or ""
+
+
+def _ventas_escribir(metodo, url: str, fila: dict) -> dict:
+    """Una escritura en `jarvis_ventas`: `{"id"}` o `{"motivo"}`. Nunca lanza: el anuncio ya
+    está hecho y tiene que llegarle igual."""
+    try:
+        r = metodo(url, headers={**supabase_headers(), "Prefer": "return=representation"}, json=fila)
+        if r.status_code == 404:
+            return {"motivo": _VENTAS_SIN_TABLA}
+        if r.status_code >= 300:
+            logger.error("Ventas: Supabase devolvió %s", r.status_code)
+            return {"motivo": "Supabase no lo ha aceptado"}
+        filas = r.json() or []
+    except Exception as e:   # noqa: BLE001
+        logger.error("Ventas: no se pudo guardar (%s)", type(e).__name__)
+        return {"motivo": "Supabase no contesta"}
+    return {"id": filas[0].get("id"), "fila": filas[0]} if filas else {"motivo": "ya no estaba así"}
+
+
+def _ventas_cambiar(vid: str, fila: dict, condicion: str = "") -> dict:
+    return _ventas_escribir(http.patch, f"{VENTAS_URL}?id=eq.{quote(str(vid), safe='')}{condicion}", fila)
+
+
+_ventas = ventas.Vendedor(SimpleNamespace(
+    bajar=lambda f: _telegram_recoger(f["file_id"], f["tamano"]),
+    ver=lambda *a: _ventas_ver(*a),
+    pensar=lambda *a: _ventas_pensar(*a),
+    buscar=lambda consulta: _j_buscar_en_internet(consulta, 10),
+    mandar=lambda md: _telegram_mandar(md),
+    conversacion=lambda rol, texto: _telegram_apuntar(rol, texto),
+    tareas=lambda: _todo_pendientes() if TAREAS_TODO else [],
+    guardar=lambda fila: _ventas_escribir(http.post, VENTAS_URL, fila),
+    cambiar=lambda vid, fila: _ventas_cambiar(vid, fila)))
+
+
+def _ventas_atiende(m: dict) -> bool:
+    """Un mensaje de su chat de Telegram. True si iba de vender algo y ya está contestado."""
+    if not VENTAS:
+        return False
+    _ventas.apuntar_foto(m)
+    with _telegram_lock:
+        propuesta_ts = max((p["ts"] for p in _telegram_pendientes.values()), default=0.0)
+    plan = _ventas.que_hacer(m, propuesta_ts)
+    if not plan:
+        return False
+    try:
+        _check_rate("telegram_adjunto", "telegram", AUDIO_MAX_REQUESTS, AUDIO_WINDOW_SECONDS)
+    except HTTPException as e:
+        _telegram_mandar(f"Demasiadas cosas seguidas, señor. {_detalle_http(e)}.")
+        return True
+    with _TelegramOcupado("typing"):
+        _ventas.hacer(plan)
+    return True
+
+
+def _ventas_album(update: dict) -> bool:
+    """Aparta las fotos de un álbum hasta que hayan llegado todas. True si se ha apartado.
+    Lo que llegue detrás suelta antes los álbumes: el orden del chat no cambia."""
+    grupo = str((update.get("message") or {}).get("media_group_id") or "") if VENTAS else ""
+    with _telegram_lock:
+        sueltos = [g for g in _ventas_albumes if g != grupo]
+    for g in sueltos:
+        _ventas_album_soltar(g)
+    if not grupo:
+        return False
+    with _telegram_lock:
+        album = _ventas_albumes.setdefault(grupo, {"updates": [], "reloj": None})
+        album["updates"].append(update)
+        if album["reloj"]:
+            album["reloj"].cancel()
+        album["reloj"] = threading.Timer(VENTAS_ALBUM_ESPERA_S, _ventas_album_soltar, args=(grupo,))
+        album["reloj"].daemon = True
+        album["reloj"].start()
+    return True
+
+
+def _ventas_album_soltar(grupo: str) -> None:
+    with _telegram_lock:
+        album = _ventas_albumes.pop(grupo, None)
+        if album and album["reloj"]:
+            album["reloj"].cancel()
+    if album:
+        _telegram_pool.submit(_ventas_album_atender, album["updates"])
+
+
+def _ventas_album_atender(updates: list) -> None:
+    """Un álbum entero: si alguna de sus fotos pide venderlo, un solo encargo con todas; si
+    no, cada una por su cuenta, como siempre."""
+    for u in updates:
+        _ventas.apuntar_foto(u.get("message") or {})
+    piden = [u for u in updates if _ventas.que_hacer(u.get("message") or {})]
+    for u in piden[:1] or updates:
+        _telegram_atender(u)
+
+
+def _ventas_hilo(plan: tuple) -> None:
+    marca = _boca_actual.set("telegram")
+    try:
+        _ventas.hacer(plan)
+    except Exception as e:   # noqa: BLE001 — se quedaría esperando un anuncio que no llega
+        logger.error("Ventas: el anuncio reventó (%s)", type(e).__name__)
+        _telegram_mandar("No me ha salido el anuncio, señor. Queda en el registro.")
+    finally:
+        _boca_actual.reset(marca)
+
+
+def _j_preparar_anuncio(detalles: str = "", corregir=False) -> dict:
+    if not VENTAS:
+        return {"ok": False, "motivo": "Los anuncios están apagados (VENTAS=0)."}
+    if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
+        return {"ok": False, "motivo": "Telegram no está configurado, y las fotos llegan por ahí."}
+    if _ventas.ocupado():
+        return {"ok": False, "motivo": "Ya hay un anuncio en marcha; le llega en un minuto."}
+    plan = _ventas.plan(str(detalles or "").strip()[:600], corregir is True or
+                        str(corregir).strip().lower() in ("true", "1", "si", "sí"))
+    if not plan:
+        return {"ok": False, "motivo": "No hay fotos recientes: pídele que las mande por Telegram "
+                                       "diciendo «véndeme esto». Para cambiar el último anuncio, "
+                                       "corregir=true con lo que hay que cambiar en `detalles`."}
+    threading.Thread(target=_ventas_hilo, args=(plan,), daemon=True, name="ventas").start()
+    return {"ok": True, "nota": "Lo estoy preparando: le llega a su Telegram en un minuto. Díselo "
+                                "así, sin escribir tú el anuncio ni adelantar un precio."}
+
+
+def _ventas_leer(filtro: str) -> list:
+    r = http.get(f"{VENTAS_URL}?{filtro}&select={_VENTAS_COLUMNAS}", headers=supabase_headers())
+    if r.status_code == 404:
+        raise HTTPException(status_code=503, detail=f"No puedo mirar las ventas: {_VENTAS_SIN_TABLA}.")
+    if r.status_code >= 300:
+        raise _supabase_error(r)
+    return [f for f in r.json() or [] if isinstance(f, dict)]
+
+
+def _j_mis_ventas(cual: str = "") -> dict:
+    if not VENTAS:
+        return {"ok": False, "motivo": "Las ventas están apagadas (VENTAS=0)."}
+    abiertas = _ventas_leer("estado=eq.en_venta&order=creada.asc&limit=50")
+    if str(cual or "").strip():
+        r = ventas.elegir_venta(cual, abiertas)
+        if r.get("error"):
+            return {"ok": False, **r}
+        v = r["venta"]
+        return {"ok": True, **{k: v.get(k) for k in ("titulo", "descripcion", "categoria", "precio", "precios")}}
+    ahora = datetime.now(timezone.utc)
+    vendidas = _ventas_leer("estado=eq.vendido&order=cerrada.desc&limit=10")
+    return {"ok": True,
+            "en_venta": [{"titulo": v.get("titulo"), "precio": v.get("precio"),
+                          "dias": ventas.dias_en_venta(v, ahora),
+                          **({"tarea": v["tarea_titulo"]} if v.get("tarea_titulo") else {}),
+                          **({"rebaja_propuesta": ventas.rebaja(v.get("precio"), v.get("precios"))}
+                             if v.get("empujon_at") else {})} for v in abiertas],
+            "vendidas": [{"titulo": v.get("titulo"), "precio_final": v.get("precio_final"),
+                          "cuando": str(v.get("cerrada") or "")[:10]} for v in vendidas]}
+
+
+def _j_actualizar_venta(que: str, cual: str = "", precio=None) -> dict:
+    """Vendido, otro precio o ya no se vende. Solo toca su lista y su tarea."""
+    if not VENTAS:
+        return {"ok": False, "motivo": "Las ventas están apagadas (VENTAS=0)."}
+    try:
+        euros = None if precio in (None, "") else round(float(str(precio).replace("€", "").replace(",", ".")), 2)
+    except ValueError:
+        return {"ok": False, "motivo": "Ese precio no es un número."}
+    if euros is not None and not 0 <= euros <= 1000000:
+        return {"ok": False, "motivo": "Ese precio no puede ser."}
+    if que not in ("vendido", "precio", "retirado"):
+        return {"ok": False, "motivo": "`que` es vendido, precio o retirado."}
+    if que == "precio" and not euros:
+        return {"ok": False, "motivo": "¿A qué precio lo pone?"}
+    r = ventas.elegir_venta(cual, _ventas_leer("estado=eq.en_venta&order=creada.asc&limit=50"))
+    if r.get("error") and que == "vendido" and euros is not None:
+        # «Por 80», dicho después de darlo por vendido sin precio.
+        sin_precio = ventas.elegir_venta(cual, _ventas_leer(
+            "estado=eq.vendido&precio_final=is.null&order=cerrada.desc&limit=1"))
+        r = sin_precio if sin_precio.get("venta") else r
+    if r.get("error"):
+        return {"ok": False, **r}
+    v = r["venta"]
+    if que == "precio":
+        hecho = _ventas_cambiar(v["id"], {"precio": euros}, "&estado=eq.en_venta")
+        return {"ok": False, "motivo": hecho["motivo"]} if hecho.get("motivo") else {
+            "ok": True, "titulo": v["titulo"], "precio": euros,
+            "nota": "Apuntado. El anuncio lo cambia él en la app: recuérdaselo."}
+    ya_vendida = v.get("estado") == "vendido"
+    cambio = {"estado": que}
+    if not ya_vendida:
+        cambio["cerrada"] = datetime.now(timezone.utc).isoformat()
+    if que == "vendido" and euros is not None:
+        cambio["precio_final"] = euros
+    hecho = _ventas_cambiar(v["id"], cambio, "" if ya_vendida else "&estado=eq.en_venta")
+    if hecho.get("motivo"):
+        return {"ok": False, "motivo": hecho["motivo"]}
+    salida = {"ok": True, "titulo": v["titulo"], "estado": que,
+              **({"precio_final": euros} if que == "vendido" and euros is not None else {})}
+    if que == "retirado":
+        return {**salida, **({"nota": f"Su tarea «{v['tarea_titulo']}» sigue abierta."}
+                             if v.get("tarea_titulo") else {})}
+    if euros is None:
+        salida["nota"] = "Pregúntale por cuánto y vuelve a llamarla con el precio."
+    if not ya_vendida:
+        salida.update(_ventas_cerrar_tarea(v))
+    return salida
+
+
+def _ventas_cerrar_tarea(v: dict) -> dict:
+    """La tarea de vender esto, hecha: la que se enlazó o la única que case ahora."""
+    if not TAREAS_TODO:
+        return {}
+    tid, titulo = v.get("tarea_id"), v.get("tarea_titulo")
+    if not tid:
+        try:
+            t = ventas.tarea_de_venta(f"{v.get('titulo')} {v.get('articulo')}", _todo_pendientes())
+        except (TareasApagadas, requests.RequestException):
+            t = None
+        if not t:
+            return {}
+        tid, titulo = t["id"], t["titulo"]
+    motivo = _todo_completar(tid)
+    return {"tarea_sin_cerrar": f"«{titulo}»: {motivo}"} if motivo else {"tarea_cerrada": titulo}
+
+
+def _ventas_empujon_si_toca() -> dict:
+    """Lo que lleva VENTAS_DIAS sin venderse: proponer bajarlo, una vez en su vida.
+
+    Se reserva ANTES de avisar, con un PATCH condicional: si el aviso se pierde o la regla
+    está silenciada, no se repite. Callar una vez es mejor que pasarse de pesado."""
+    global _ventas_ultima
+    if not VENTAS or not 10 <= _ahora_local().hour < 21 or time.time() - _ventas_ultima < VENTAS_CADA_MIN * 60:
+        return {}
+    _ventas_ultima = time.time()
+    ahora = datetime.now(timezone.utc)
+    limite = quote((ahora - timedelta(days=VENTAS_DIAS)).isoformat(), safe="")
+    filas = _ventas_leer(f"estado=eq.en_venta&empujon_at=is.null&creada=lte.{limite}&order=creada.asc&limit=1")
+    if not filas:
+        return {}
+    v = filas[0]
+    if _ventas_cambiar(v["id"], {"empujon_at": ahora.isoformat()},
+                       "&estado=eq.en_venta&empujon_at=is.null").get("motivo"):
+        return {}
+    apuntado = _apuntar_aviso(REGLA_VENTA, ventas.texto_empujon(v, ahora), prioridad=PRIO_BAJA,
+                              id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"life-assistant:venta:{v['id']}")),
+                              huella=str(v["id"]))
+    return {"venta_parada": 1} if apuntado else {}
+
+
+def _ventas_empujon_seguro() -> dict:
+    """Nada de esto puede tumbar el despacho del tick."""
+    try:
+        return _ventas_empujon_si_toca()
+    except Exception as e:   # noqa: BLE001
+        logger.warning("Ventas: no se pudo mirar lo que lleva días en venta (%s)", _causa(e))
+        return {}
 
 
 def _rescatar_avisos() -> dict:
@@ -29858,7 +31461,8 @@ def _proponer_en_movil(herramienta: str, argumentos: dict, *, caduca_min: int = 
             "linea_para_la_llamada": f"✅ CONFIRMAR: {pid}",
             "nota": "NO está hecho. Pon linea_para_la_llamada tal cual en tu respuesta: la "
                     "llamada se lo pregunta en una frase y él contesta sí o no hablando. "
-                    "En VOICE_RESPONSE di SOLO «De acuerdo.»: no repitas lo que se hará "
+                    "En VOICE_RESPONSE di SOLO «De acuerdo.» (si en la misma frase "
+                    "preguntaba otra cosa, la respuesta a eso antes): no repitas lo que se hará "
                     "ni le pidas que confirme, que eso ya lo dice la llamada. Un sí "
                     "hablado vale, no le mandes al móvil. Tú no confirmas nada."}
 
@@ -29899,6 +31503,8 @@ def _lo_hecho(herramienta: str, args: dict, resultado: Optional[dict] = None) ->
     if herramienta == "whatsapp_enviar":
         return "Enviado."
     if herramienta == "whatsapp_programar":
+        if str(r.get("id") or "").startswith(_WA_LLEGAR_ID):
+            return f"Hecho. Saldrá {r.get('cuando')}. {r.get('ojo') or ''}".strip()
         return f"Programado para {r.get('cuando') or 'su hora'}."
     if herramienta in ("garaje", "recado_seguir", "reflejo_activar"):
         return str(r.get("frase") or "Hecho.")
@@ -31136,6 +32742,9 @@ def averia(request: Request, body: AveriaIn, token: str = ""):
     return {"ok": True, "lanzado": True, "sesion": resultado["sesion"]}
 
 
+PROGRAMADO_REPETIR_DIAS = int(os.getenv("PROGRAMADO_REPETIR_DIAS", "30"))
+
+
 class ProgramadoRotoIn(BaseModel):
     workflow: str = ""
     url:      str = ""
@@ -31175,6 +32784,14 @@ def programado_roto(request: Request, body: ProgramadoRotoIn, token: str = ""):
     if body.aviso and "jacobo" in f"{workflow} {detalle}".lower() and _jacobo_durmiendo():
         logger.info("Workflow programado: aviso sobre jacobo callado (duerme a propósito)")
         return {"ok": True, "avisado": False, "callado": "jacobo duerme a propósito"}
+    # Jacobo apagado eran tres avisos y una llamada: los dos medidores de Prometheus y, cinco
+    # minutos después, el vigilante de servicios, que es el que lo dice claro. Si jacobo
+    # contesta, lo que falla es el medidor, y eso sí se dice.
+    if (body.aviso and "prometheus no llega" in workflow.lower() and "jacobo" in detalle.lower()
+            and VIGIA_SERVICIOS and "jacobo" in _servicios_caidos()):
+        logger.info("Workflow programado: «%s» callado, jacobo está caído y lo dice su vigilante",
+                    workflow)
+        return {"ok": True, "avisado": False, "callado": "lo dice el vigilante de servicios"}
     # Solo https y solo por si acaso: este texto acaba en una notificación con enlace.
     url      = str(body.url or "").strip()[:300]
     if not url.startswith("https://"):
@@ -31194,9 +32811,18 @@ def programado_roto(request: Request, body: ProgramadoRotoIn, token: str = ""):
     # La huella es el workflow, no el run: un cron roto que falla cada semana por lo mismo
     # es UN problema, no uno nuevo cada lunes. `_ya_dicho` lo deja pasar otra vez cuando
     # la memoria de la regla caduca, que es lo que hace que no se olvide del todo.
+    #
+    # Los informes semanales (dependencias, puertos, dominio) son otra cosa: salen cada
+    # siete días digan lo que digan, y los cinco días de memoria no los callaban nunca. En
+    # un mes, 12 de 21 eran letra por letra uno ya mandado. Esos llevan en la huella lo que
+    # dicen, entero: lo mismo no se repite en PROGRAMADO_REPETIR_DIAS, y un puerto nuevo sí
+    # avisa. Las alertas de Grafana se quedan como estaban: cada una es un suceso.
+    informe = body.aviso and not workflow.startswith("Grafana")
+    huella  = workflow if not informe else (
+        f"{workflow}#{hashlib.sha256(str(body.detalle or '').encode()).hexdigest()[:16]}")
     apuntado = _apuntar_aviso(REGLA_PROGRAMADO, texto, prioridad=PRIO_ALTA,
-                              cuando=_cuando_avisar(_ahora_local()),
-                              huella=workflow)
+                              cuando=_cuando_avisar(_ahora_local()), huella=huella,
+                              repetir_dias=PROGRAMADO_REPETIR_DIAS if informe else 0)
     logger.warning("Workflow programado roto: %s (%s)", workflow, detalle or "sin detalle")
     return {"ok": True, "avisado": apuntado}
 
@@ -32685,6 +34311,67 @@ def _voz_al_despachar(fila: dict, regla: str) -> bool:
         return bool(fila.get("voz"))
 
 
+# Lo que se lee y ya: sin botón propio, sin prisa y sin llamada detrás. Cuando salen varios
+# en la misma pasada van en UNA notificación (`_mandar_juntos`). Las averías (`servicios`,
+# `vigilancia`) y lo que lleva botón, no: cada una en la suya.
+_REGLAS_JUNTABLES = {"proactivo", "correo", "reloj_sync", REGLA_PROGRAMADO, REGLA_MOODLE_VENCE,
+                     REGLA_MOODLE_NUEVA, REGLA_VIGILANTE_SOLO, "madrugon", "hueco_entreno",
+                     "cumples"}
+JUNTOS_TEXTO_MAX  = 560     # lo que cabe en una notificación (`_notificar` corta a 600)
+
+
+# Las que preguntan algo con un botón. Solo en estas se puede decir que las ignora: lo que
+# solo informa no pide respuesta, y no tenerla no dice nada. (Medido en diciembre de 2026:
+# `reloj_sync` no tuvo ni un voto y, aun así, 9 de 14 veces la noche llegó en media hora.)
+_REGLAS_PREGUNTA = {REGLA_REVISION, REGLA_VIGILANTE, REGLA_DESPLIEGUE, REGLA_AL_SALIR,
+                    REGLA_PC_ENCENDIDO, REGLA_WA_CITA, REGLA_WA_ENTRENO, REGLA_SESION_GIMNASIO,
+                    REGLA_VUELTA_CASA, REGLA_VAS_TARDE, REGLA_ALARMA_TARDE, REGLA_TERCERO_CITA}
+
+
+def _mandar_juntos(filas: list) -> int:
+    """Manda en una notificación lo que ha coincidido en esta pasada. Cuántos avisos salieron.
+
+    El 2026-12-23 a las 19:00 llegaron cinco en dos segundos: el primero que se mira tapa a
+    los otros cuatro. Uno solo sale exactamente como siempre, con sus botones; varios van sin
+    «útil / no útil», que solo podría votar a uno. Si el envío falla se liberan, como siempre.
+    """
+    salidos, tandas = 0, []
+    for fila in filas:
+        largo = len(str(fila.get("texto") or "")) + 3
+        if tandas and sum(len(str(f.get("texto") or "")) + 3 for f in tandas[-1]) + largo <= JUNTOS_TEXTO_MAX:
+            tandas[-1].append(fila)
+        else:
+            tandas.append([fila])
+    for tanda in tandas:
+        ids    = [str(f["id"]) for f in tanda]
+        textos = [str(f.get("texto") or "") for f in tanda]
+        regla  = str(tanda[0].get("regla") or "")
+        try:
+            if len(tanda) == 1:
+                titulo, cuerpo, acciones = textos[0][:60], textos[0], _acciones_aviso(ids[0], regla)
+            else:
+                titulo   = f"{textos[0][:60]} (y {len(tanda) - 1} más)"
+                cuerpo   = "\n".join(f"· {t}" for t in textos)
+                acciones = []
+            canal = _notificar(f"⏰ {titulo}", f"{cuerpo}\n\n— Jarvis", aviso_id=ids[0],
+                               voz=any(f.get("voz") for f in tanda), acciones=acciones)
+        except Exception as e:
+            logger.error("Recordatorios %s: fallo al enviar (%s); se liberan", ", ".join(ids), e)
+            for rid in ids:
+                http.patch(f"{RECORDATORIOS_URL}?id=eq.{rid}",
+                           headers={**supabase_headers(), "Prefer": "return=minimal"},
+                           json={"enviado": False, "enviado_at": None})
+            continue
+        for fila, rid, texto in zip(tanda, ids, textos):
+            salidos += 1
+            suya = str(fila.get("regla") or "")
+            _apuntar_envio_regla(suya)
+            logger.info("Recordatorio enviado por %s%s: %s", canal,
+                        "" if len(tanda) == 1 else " (juntos)", texto[:80])
+            _registrar_retraso(fila["_retraso"], suya, texto)
+    return salidos
+
+
 def _despachar_recordatorios(solo_pedidos: bool = False) -> dict:
     """Manda los que ya han vencido. Lo llama el tick de HA.
 
@@ -32718,6 +34405,7 @@ def _despachar_recordatorios(solo_pedidos: bool = False) -> dict:
     enviados = pospuestos = caducados = retirados = llamadas = retenidos = 0
     # Lo que `_sigue_en_pie` lee una vez por pasada (los eventos del calendario).
     vigencia: dict = {}
+    juntos: list = []
     for fila in vencidos:
         rid = str(fila.get("id") or "")
         if not re.match(_UUID_PATTERN, rid):
@@ -32791,9 +34479,17 @@ def _despachar_recordatorios(solo_pedidos: bool = False) -> dict:
         if reserva.status_code >= 300 or not reserva.json():
             continue
         texto   = str(fila.get("texto") or "")
+        titulo  = texto[:60]
+        if regla == "salir":
+            texto += _parking_para_salir(fila, vigencia)
         retraso = _retraso_min(fila.get("cuando"), ahora_dt)
+        # Con llamada detrás (la reserva de la llamada va por el id del aviso) sale solo.
+        if regla in _REGLAS_JUNTABLES and not (regla in REGLAS_LLAMABLES and _regla_llama(regla)):
+            juntos.append({**fila, "_retraso": retraso})
+            presupuesto -= 1
+            continue
         try:
-            canal = _notificar(f"⏰ {texto[:60]}", f"{texto}\n\n— Jarvis",
+            canal = _notificar(f"⏰ {titulo}", f"{texto}\n\n— Jarvis",
                                voz=_voz_al_despachar(fila, regla), aviso_id=rid,
                                acciones=_acciones_aviso(rid, regla),
                                # Los únicos que suenan con el móvil en silencio, y por
@@ -32825,6 +34521,7 @@ def _despachar_recordatorios(solo_pedidos: bool = False) -> dict:
             http.patch(f"{RECORDATORIOS_URL}?id=eq.{rid}",
                        headers={**supabase_headers(), "Prefer": "return=minimal"},
                        json={"enviado": False, "enviado_at": None})
+    enviados += _mandar_juntos(juntos)
     salida = {"recordatorios": enviados}
     if pospuestos:
         salida["avisos_pospuestos"] = pospuestos
@@ -32875,8 +34572,8 @@ def _j_agenda(dias: int = 1) -> dict:
         eventos = _sin_error(f_ev.result(), "events")
         clases  = _sin_error(f_cl.result(), "events")
 
-    agenda, sospechoso = [], False
-    for ev in [*eventos, *clases]:
+    agenda, sospechoso, no_va, filas = [], False, [], _ausencias_vivas()
+    for ev, de_clases in [*((e, False) for e in eventos), *((c, True) for c in clases)]:
         try:
             inicio = _j_local(ev.get("start") or "")
         except ValueError:
@@ -32885,6 +34582,9 @@ def _j_agenda(dias: int = 1) -> dict:
             continue
         titulo, oculto = _titulo_de_evento(ev)
         sospechoso = sospechoso or oculto
+        if _no_va(ev, de_clases, filas):
+            no_va.append(f"{inicio.strftime('%Y-%m-%d %H:%M')} {titulo[:60]}")
+            continue
         agenda.append({
             "id":          ev.get("id"),
             "titulo":      titulo,
@@ -32893,10 +34593,15 @@ def _j_agenda(dias: int = 1) -> dict:
             "lugar":       None if oculto else (ev.get("location") or None),
             "todo_el_dia": bool(ev.get("isAllDay")),
             **({"de_otro": True} if ev.get("organizo") is False else {}),
+            # Para «¿qué tengo aparte de las clases?».
+            **({"clase": True} if de_clases and ev.get("tipo") == "clase" and not ev.get("isAllDay") else {}),
         })
     agenda.sort(key=lambda e: (e["dia"], e["hora"]))
     # Tope: esto viaja dentro del prompt y cada elemento se paga por token.
     salida = {"desde": hoy.isoformat(), "hasta": limite.isoformat(), "eventos": agenda[:40]}
+    if no_va:
+        # Ha dicho que no va (`no_voy`): no se le cuenta como plan salvo que lo pregunte.
+        salida["no_va"] = sorted(no_va)[:15]
     if sospechoso:
         # Ver `_AJENO_ORDEN`: el turno pasa a contar como ajeno (`_ajeno_en_resultado`).
         salida["ajeno_sospechoso"] = True
@@ -33812,7 +35517,7 @@ def _j_ocupados(dias: set) -> dict:
                  datetime(d.year, d.month, d.day, tzinfo=LOCAL_TZ) + timedelta(days=1))
                 for d in dias]
     ocupados, todo_el_dia = [], []
-    for ev in [*(eventos.get("events") or []), *(clases.get("events") or [])]:
+    for ev in [*_a_lo_que_va(eventos.get("events")), *_a_lo_que_va(clases.get("events"), True)]:
         try:
             ini = _j_local(ev.get("start") or "")
             fin = _j_local(ev.get("end") or "")
@@ -34130,8 +35835,9 @@ def _j_resumen_del_dia() -> dict:
     salud = {k: v for k, v in (datos.get("salud") or {}).items()
              if k not in _RESUMEN_HABLADO_FUERA_SALUD}
     salida = {k: datos.get(k) for k in ("fecha", "dia_semana", "agenda", "clases",
-                                        "entregas", "clima", "entrenamiento", "presencia",
-                                        "cambios", "calendario_caido", "secciones_caidas")
+                                        "parking", "entregas", "clima", "entrenamiento",
+                                        "presencia", "cambios", "calendario_caido",
+                                        "secciones_caidas")
               if datos.get(k)}
     if salud:
         salida["salud"] = salud
@@ -34305,7 +36011,7 @@ def _premortem_eventos(fecha: date, eventos=None, clases=None) -> tuple:
     trabajo = (WA_PREP_TITULO or "").lower()
     dias = {fecha: [], fecha + timedelta(days=1): []}
     for fuente, lista in (("outlook", eventos), ("clases", clases)):
-        for ev in lista or []:
+        for ev in _a_lo_que_va(lista, fuente == "clases"):
             try:
                 ini = _j_local(ev.get("start") or "")
                 fin = _j_local(ev.get("end") or "")
@@ -34733,7 +36439,7 @@ CONTEXTO_VOZ_SEG      = int(os.getenv("CONTEXTO_VOZ_SEG", "300"))
 CONTEXTO_VOZ_EVENTOS  = 8      # por día: es prompt, y se paga en cada turno de voz
 CONTEXTO_VOZ_TAREAS   = 5
 JARVIS_VOZ_CONTEXTO   = os.getenv("JARVIS_VOZ_CONTEXTO", "1") == "1"
-_contexto_voz_cache: dict = {}   # incluir_lugar -> (instante, texto)
+_contexto_voz_cache: dict = {}   # incluir_lugar -> (instante, texto, `_agenda_gen`)
 
 
 def _eventos_y_clases() -> tuple:
@@ -34758,9 +36464,9 @@ def _eventos_y_clases() -> tuple:
             clases = None
     if not isinstance(eventos, dict) or "error" in eventos:
         return None, []
-    notas, todos = [], list(eventos.get("events") or [])
+    notas, todos = [], _a_lo_que_va(eventos.get("events"))
     if isinstance(clases, dict) and "error" not in clases:
-        todos += clases.get("events") or []
+        todos += _a_lo_que_va(clases.get("events"), True)
     elif not (isinstance(clases, dict) and "available" in clases):
         notas.append("Las clases no las he podido mirar.")
     return todos, notas
@@ -34804,6 +36510,9 @@ def _contexto_agenda(ahora: datetime) -> list:
         sobra = len(items) - CONTEXTO_VOZ_EVENTOS
         texto = "; ".join(items[:CONTEXTO_VOZ_EVENTOS])
         lineas.append(f"{nombre}: {texto}" + (f"; y {sobra} más." if sobra > 0 else "."))
+    dichas = _ausencias_dichas()
+    if dichas:
+        lineas.append(f"Lo que ha dicho (no_voy), ya descontado de la agenda: {'; '.join(dichas[:6])}.")
     return lineas
 
 
@@ -34840,8 +36549,10 @@ def _contexto_de_voz(incluir_lugar: bool = False) -> str:
     Cada parte va por separado y un fallo en una no se lleva a las demás: es un extra de
     latencia, y un turno de voz no puede caerse por él. Si no sale nada, vacío.
     """
-    vez = _contexto_voz_cache.get(incluir_lugar)
-    if vez and time.time() - vez[0] < CONTEXTO_VOZ_SEG:
+    # Y solo si la agenda no la ha tocado nadie desde entonces: creabas una cita, llamabas
+    # a los dos minutos y Jarvis te decía que no tenías nada.
+    vez, gen = _contexto_voz_cache.get(incluir_lugar), _agenda_gen
+    if vez and vez[2] == gen and time.time() - vez[0] < CONTEXTO_VOZ_SEG:
         return vez[1]
     ahora  = datetime.now(LOCAL_TZ)
     partes = [("agenda", lambda: _contexto_agenda(ahora)),
@@ -34868,7 +36579,7 @@ def _contexto_de_voz(incluir_lugar: bool = False) -> str:
                  f"a las {ahora.strftime('%H:%M')}). Úsalo para "
                  "contestar sin llamar a herramientas; si te piden más detalle, otro día, "
                  "o algo que no esté aquí, usa la herramienta.\n- " + "\n- ".join(lineas))
-    _contexto_voz_cache[incluir_lugar] = (time.time(), texto)
+    _contexto_voz_cache[incluir_lugar] = (time.time(), texto, gen)
     return texto
 
 
@@ -35726,7 +37437,7 @@ def _saludo_agenda(ahora: datetime) -> str:
     return f"Lo siguiente hoy, señor: {titulo}, a las {ini.strftime('%H:%M')}."
 
 
-def _saludo_decir(motivo: str, ahora: datetime) -> dict:
+def _saludo_decir(motivo: str, ahora: datetime, km_deusto: Optional[float] = None) -> dict:
     """{frase, confirmar?} de un motivo, o {} si al final no hay nada que decir."""
     if motivo == "perdida":
         frase = llamada_plus.frase_perdida(_llamada_ultima["texto"])
@@ -35744,7 +37455,10 @@ def _saludo_decir(motivo: str, ahora: datetime) -> dict:
                               "pregunta": _pregunta_hablada("garaje", r["lo_que_se_hara"])}}
     if motivo in ("parking", "habito:parking_deusto"):
         r = _j_parking_deusto()
-        return {"frase": f"Señor, {r['frase'][0].lower()}{r['frase'][1:]}"} if r.get("ok") else {}
+        if not r.get("ok"):
+            return {}
+        luego = _parking_del_saludo(ahora, r.get("general"), km_deusto)
+        return {"frase": f"Señor, {r['frase'][0].lower()}{r['frase'][1:]}{' ' + luego if luego else ''}"}
     if motivo == "habito:agenda":
         frase = _saludo_agenda(ahora)
         return {"frase": frase} if frase else {}
@@ -35765,7 +37479,7 @@ def _saludo(llamada: str) -> dict:
         for motivo in llamada_plus.candidatos(ahora=ahora, llamada_perdida_min=perdida,
                                               historial=_saludos_historial(), **senales):
             try:
-                dicho = _saludo_decir(motivo, ahora)
+                dicho = _saludo_decir(motivo, ahora, senales.get("km_deusto"))
             except Exception as e:   # noqa: BLE001
                 logger.warning("Saludo: %s falló (%s)", motivo, type(e).__name__)
                 dicho = {}
@@ -38132,15 +39846,39 @@ _camaras_vigiladas: dict = {}
 _camaras_lock = threading.Lock()
 
 
+def _camaras_dichas() -> dict:
+    """{nombre: [como se la puede llamar]} de `CAMARAS`. Los otros nombres van detrás con
+    barras (`xiaomi/sala/salon=camera.x`): él pregunta por la habitación, no por la marca, y
+    cada nombre que no estaba costaba una vuelta más («¿hay alguien en la sala?», 7 s, el
+    2026-12-22)."""
+    lista = {}
+    for trozo in CAMARAS.split(","):
+        nombres, _, entidad = trozo.partition("=")
+        nombres = [n.strip() for n in _sin_acentos(nombres).lower().split("/") if n.strip()]
+        if nombres and _CAMARA_ENTIDAD_RE.match(entidad.strip().lower()):
+            lista[nombres[0]] = nombres
+    return lista
+
+
 def _camaras() -> dict:
     """{nombre: entidad} de `CAMARAS`, solo con ids válidos."""
     lista = {}
     for trozo in CAMARAS.split(","):
-        nombre, _, entidad = trozo.partition("=")
-        nombre, entidad = _sin_acentos(nombre).strip().lower(), entidad.strip().lower()
+        nombres, _, entidad = trozo.partition("=")
+        nombre = _sin_acentos(nombres).lower().strip("/ ").split("/")[0].strip()
+        entidad = entidad.strip().lower()
         if nombre and _CAMARA_ENTIDAD_RE.match(entidad):
             lista[nombre] = entidad
     return lista
+
+
+def _camaras_cuales() -> str:
+    """«garaje, jardin, xiaomi (sala, salon)», para la descripción de las herramientas."""
+    return ", ".join(n[0] + (f" ({', '.join(n[1:])})" if n[1:] else "") for n in _camaras_dichas().values())
+
+
+_CAMARA_PARAMETRO = (f"Una de estas: {_camaras_cuales() or 'garaje, jardin'}. Vacío = todas. Si pregunta "
+                     "por un sitio que no está, no llames: dile cuáles hay.")
 
 
 def _camaras_elegir(camara: str) -> tuple:
@@ -38151,9 +39889,10 @@ def _camaras_elegir(camara: str) -> tuple:
     pedida = _sin_acentos(str(camara or "")).strip().lower()
     if not pedida or pedida in ("todas", "todo"):
         return list(todas.items()), ""
-    elegidas = [(n, e) for n, e in todas.items() if pedida in n or n in pedida]
+    dichas = _camaras_dichas()
+    elegidas = [(n, e) for n, e in todas.items() if any(pedida in x or x in pedida for x in dichas[n])]
     if not elegidas:
-        return [], f"No tengo la cámara «{camara}». Tengo: {', '.join(todas)}."
+        return [], f"No tengo la cámara «{camara}». Tengo: {_camaras_cuales()}."
     return elegidas, ""
 
 
@@ -38603,9 +40342,9 @@ def _frigate_casa_rechazo(servicio: str, entidad: str) -> str:
     if _CASA_PRIVADO.search(entidad):
         return "Eso es de otra persona de la casa."
     if _casa_pide_confirmar({"servicio": servicio, "entidad": entidad}):
-        return ("Eso se confirma siempre (alarma, garaje, cerraduras, cámaras…), y cuando la "
-                "cámara lo vea no habrá nadie delante para decir que sí. Puedo avisarle o "
-                "llamarle en su lugar.")
+        return ("Eso se confirma siempre (alarma, garaje, cerraduras, cámaras…), y cuando "
+                "salte no habrá nadie delante para decir que sí. Puedo avisarle o llamarle "
+                "en su lugar.")
     return ""
 
 
@@ -38911,6 +40650,358 @@ def _frigate_vig_lanzar() -> None:
         logger.warning("Frigate: no se pudo lanzar el vigía (%s)", type(e).__name__)
         with _frigate_vig_lock:
             _frigate_vig_corriendo = False
+
+
+# ── CUANDO PASE ALGO EN CASA (2026-12-23) ─────────────────────────────────────
+# «Según se abra la puerta de garaje, quiero que me recuerdes que tome la pastilla»
+# (Mikel, por teléfono, el 2026-12-12; Jarvis no podía). Lo mismo que `camaras_cuando`, con
+# el estado de un aparato de Home Assistant en vez de lo que ve una cámara. La lógica
+# —qué aparato es, cuándo salta y cuándo no— está en `backend/casa_cuando.py`; aquí solo
+# se le da HA, Supabase y con qué avisar. Lo que no es obvio:
+#
+#  - **Se pregunta y se escucha.** Un hilo mira las entidades de las órdenes vivas cada
+#    `CASA_CUANDO_CADA_SEG`, y un WebSocket a HA lo despierta en cuanto cambian (décimas de
+#    segundo). El WebSocket solo quita espera: si se cae, llega unos segundos después. Sin
+#    órdenes no hay ni hilo ni conexión; lo vuelve a levantar el tick de las alarmas.
+#  - **Lo que se puede hacer es lo de las cámaras** (`_FRIGATE_HACER`, `_frigate_casa_rechazo`):
+#    lo que en casa se confirma no se puede dejar esperando.
+#  - **Se guarda en `reglas_usuario`** (plantilla `casa`): sale en `mis_reglas`, se quita con
+#    `quitar_regla`, y `proponer_regla` no puede crearla. Al cumplirse se BORRA, no se apaga:
+#    las apagadas cuentan para el tope de reglas, y diez recordatorios lo llenarían.
+#  - **Un sensor mudo se dice al crearla.** El de la puerta del garaje estuvo semanas sin
+#    decir «abierta»: una orden sobre él es una promesa que no se va a cumplir.
+#  - Lo de la familia no se vigila (`_CASA_PRIVADO`), ni los Echo (`casa_cuando.se_mira`).
+PLANTILLA_CASA        = "casa"
+CASA_CUANDO_CADA_SEG  = max(2.0, float(os.getenv("CASA_CUANDO_CADA_SEG", "5")))
+CASA_CUANDO_HORAS     = 24 * 7       # lo que espera una de una vez si no dice hasta cuándo
+CASA_CUANDO_MAX_HORAS = 24 * 365
+CASA_CUANDO_DIAS_HIST = 14           # lo que se mira atrás para saber si un sensor informa
+_casa_cuando_cache: dict = {"hasta": 0.0, "reglas": None}
+_casa_cuando_lock = threading.Lock()
+_casa_cuando_corriendo = False
+
+
+def _casa_cuando_reglas() -> list:
+    """Las órdenes vivas, con caché: el vigía da una vuelta cada pocos segundos. Sin ninguna
+    dura más, porque crear una la vacía."""
+    c = _casa_cuando_cache
+    if c["reglas"] is not None and time.time() < c["hasta"]:
+        return c["reglas"]
+    try:
+        r = http.get(f"{REGLAS_USUARIO_URL}?activa=is.true&plantilla=eq.{PLANTILLA_CASA}"
+                     f"&select=clave,parametros&limit={REGLAS_USUARIO_MAX}",
+                     headers=supabase_headers())
+        if r.status_code >= 300:
+            raise RuntimeError(f"Supabase devolvió {r.status_code}")
+        reglas = [x for x in (r.json() or []) if isinstance(x.get("parametros"), dict)]
+    except Exception:
+        if c["reglas"] is None:
+            raise                # sin haberlas leído nunca, «no hay» sería mentira
+        c["hasta"] = time.time() + 30
+        return c["reglas"]
+    c.update(hasta=time.time() + (120 if reglas else 600), reglas=reglas)
+    return reglas
+
+
+def _casa_cuando_fila(clave: str, desde) -> str:
+    return (f"{REGLAS_USUARIO_URL}?clave=eq.{quote(clave, safe='')}"
+            f"&parametros->>desde=eq.{quote(str(desde), safe='')}")
+
+
+def _casa_cuando_guardar(clave: str, parametros: dict) -> None:
+    try:
+        r = http.patch(_casa_cuando_fila(clave, parametros.get("desde")),
+                       headers={**supabase_headers(), "Prefer": "return=minimal"},
+                       json={"parametros": parametros})
+        if r.status_code >= 300:
+            raise RuntimeError(f"Supabase devolvió {r.status_code}")
+    except Exception as e:   # noqa: BLE001 — se sigue con lo de memoria
+        logger.warning("Casa, cuando: no se pudo apuntar cómo va '%s' (%s)", clave, _causa(e))
+
+
+def _casa_cuando_borrar(clave: str, desde) -> None:
+    try:
+        r = http.delete(_casa_cuando_fila(clave, desde),
+                        headers={**supabase_headers(), "Prefer": "return=minimal"})
+        if r.status_code >= 300:
+            raise RuntimeError(f"Supabase devolvió {r.status_code}")
+        _casa_cuando_cache["hasta"] = 0.0
+    except Exception as e:   # noqa: BLE001 — el vigía la recuerda acabada y lo reintenta
+        logger.warning("Casa, cuando: no se pudo quitar '%s' (%s)", clave, _causa(e))
+
+
+def _casa_cuando_ha(ruta: str, params: Optional[dict] = None, espera: float = 5):
+    """GET a HA para el vigía, o None si esa entidad no existe. Lanza si HA no contesta."""
+    if not _ha_directo():
+        raise RuntimeError("sin HA en directo")
+    r = http.get(f"{HA_URL}{ruta}", headers=_ha_cabeceras(), timeout=espera,
+                 **({"params": params} if params else {}))
+    if r.status_code in _HA_CODIGOS_TOKEN:
+        _ha_vetar_token(r.status_code)
+    if r.status_code == 404:
+        return None
+    if r.status_code != 200:
+        raise RuntimeError(f"HA contestó {r.status_code}")
+    return r.json()
+
+
+def _casa_cuando_leer(entidades) -> dict:
+    salida = {}
+    for e in entidades:
+        x = _casa_cuando_ha(f"/api/states/{quote(e, safe='')}")
+        if isinstance(x, dict):
+            salida[e] = casa_cuando.lectura(x)
+    return salida
+
+
+def _casa_cuando_historia(entidad: str, desde: float) -> Optional[list]:
+    """[(cuándo, estado)…] del histórico de HA, o None si no lo da."""
+    ahora = time.time()
+    desde = max(desde, ahora - CASA_CUANDO_DIAS_HIST * 86400)
+    iso = lambda t: datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        # Sin `end_time`, HA da UN día desde el inicio, no hasta ahora.
+        datos = _casa_cuando_ha(f"/api/history/period/{iso(desde)}", espera=15, params={
+            "filter_entity_id": entidad, "end_time": iso(ahora + 60),
+            "minimal_response": "", "no_attributes": ""})
+        return [(casa_cuando.epoch(x.get("last_changed")), str(x.get("state") or ""))
+                for x in ((datos or [[]])[0] if datos else [])]
+    except Exception as e:   # noqa: BLE001
+        logger.warning("Casa, cuando: sin histórico de %s (%s)", entidad, type(e).__name__)
+        return None
+
+
+def _casa_cuando_actuar(clave: str, p: dict, cuando: float, lec: dict, tarde: bool) -> None:
+    suceso = casa_cuando.suceso_hablado(p["cond"], str(p.get("nombre") or lec["nombre"]),
+                                        _frigate_hora(cuando, _ahora_local()), lec["valor"])
+    texto = str(p.get("texto") or "").rstrip(". ")
+    mensaje = f"{texto}. {suceso}." if texto else f"{suceso}."
+    hacer = p.get("hacer")
+    if hacer == "casa":
+        servicio, entidad = str(p.get("servicio") or ""), str(p.get("entidad_orden") or "")
+        # Se vuelve a mirar al disparar: la lista de lo delicado puede haber crecido.
+        rechazo = _frigate_casa_rechazo(servicio, entidad)
+        if tarde:
+            mensaje += f" Me he enterado tarde, así que no he mandado {servicio} a {entidad}."
+        else:
+            r = ({"ok": False, "motivo": rechazo} if rechazo
+                 else _j_casa_ordenar(servicio, entidad, p.get("datos") or None))
+            mensaje += (f" He mandado {servicio} a {entidad}." if r.get("ok") else
+                        f" No he podido mandar {servicio} a {entidad} "
+                        f"({str(r.get('motivo') or 'falló')[:80]}).")
+    elif hacer == "llamar" and not tarde:
+        if _llamar(f"Señor, {mensaje}", rid=""):
+            return
+        mensaje += " (No he podido llamarle.)"
+    regla, pid = f"{REGLA_TUYA_PREFIJO}{clave}", str(uuid.uuid4())
+    if _apuntar_aviso(regla, f"🏠 {mensaje}", prioridad=PRIO_URGENTE, id=pid,
+                      huella=f"casa:{clave}:{int(cuando)}"[:120]):
+        _entregar_aviso_ya(pid)
+    elif not _regla_silenciada(regla):
+        # Con Supabase caído no hay dónde apuntarlo, y la orden ya se ha gastado: directo.
+        _acusar_recibo("🏠 Jarvis", mensaje)
+
+
+_casa_cuando_vigia = casa_cuando.Vigia(
+    reglas=lambda: _casa_cuando_reglas(),
+    leer=lambda entidades: _casa_cuando_leer(entidades),
+    historia=lambda entidad, desde: _casa_cuando_historia(entidad, desde),
+    guardar=lambda clave, p: _casa_cuando_guardar(clave, p),
+    borrar=lambda clave, desde: _casa_cuando_borrar(clave, desde),
+    actuar=lambda *a: _casa_cuando_actuar(*a))
+
+
+def _casa_cuando_hilo() -> None:
+    global _casa_cuando_corriendo
+    try:
+        casa_cuando.bucle(_casa_cuando_vigia, casa_cuando.Timbre(HA_URL, HA_TOKEN),
+                          CASA_CUANDO_CADA_SEG)
+    except Exception as e:   # noqa: BLE001 — el siguiente tick lo vuelve a levantar
+        logger.warning("Casa, cuando: el vigía se ha parado (%s)", type(e).__name__)
+    finally:
+        with _casa_cuando_lock:
+            _casa_cuando_corriendo = False
+
+
+def _casa_cuando_lanzar() -> None:
+    """Del tick de las alarmas (y al crear una orden). El hilo vive mientras haya órdenes."""
+    global _casa_cuando_corriendo
+    c = _casa_cuando_cache
+    if not _ha_directo() or (c["reglas"] == [] and time.time() < c["hasta"]):
+        return
+    with _casa_cuando_lock:
+        if _casa_cuando_corriendo:
+            return
+        _casa_cuando_corriendo = True
+    try:
+        threading.Thread(target=_casa_cuando_hilo, daemon=True, name="casa-cuando").start()
+    except Exception as e:   # noqa: BLE001
+        logger.warning("Casa, cuando: no se pudo lanzar el vigía (%s)", type(e).__name__)
+        with _casa_cuando_lock:
+            _casa_cuando_corriendo = False
+
+
+def _casa_cuando_mudo(lec: dict, cond: dict, pasa_a: str, lecturas: list) -> dict:
+    """La respuesta cuando el sensor pedido no informa: por qué no se arma y qué señal sí hay."""
+    desde, otras = time.time() - CASA_CUANDO_DIAS_HIST * 86400, []
+    suyas = set(casa_cuando.palabras(lec["nombre"])) | set(lec["entidad"].split(".")[-1].split("_"))
+    for l in lecturas:
+        # Cada aparato dice lo suyo a su manera: «abierta» es `on` en un sensor y `open` en
+        # una persiana.
+        estados = casa_cuando.estados_de(l, pasa_a) if casa_cuando.se_mira(l) else []
+        if len(otras) >= 3 or l["entidad"] == lec["entidad"] or not estados:
+            continue
+        if suyas & set(l["entidad"].split(".")[-1].split("_")) and casa_cuando.informa(
+                _casa_cuando_historia(l["entidad"], desde), {**cond, "estados": estados}) == "si":
+            otras.append({"id": l["entidad"], "nombre": l["nombre"]})
+    ideas = []
+    if cond.get("sentido") in ("abierto", "cerrado"):
+        ideas.append("recordarme_en_un_lugar: al llegar a casa o al salir, por la ubicación de su móvil")
+        if _frigate_configurado():
+            ideas.append("camaras_cuando: cuando una cámara vea un coche o a alguien ahí")
+    return {"ok": False, "no_informa": True, "entidad": lec["entidad"],
+            "motivo": f"Ese sensor ({lec['nombre'] or lec['entidad']}) no ha dado esa señal ni una vez en "
+                      f"{CASA_CUANDO_DIAS_HIST} días: no informa, y la orden no saltaría nunca. "
+                      "No la he dejado puesta.",
+            "sensores_que_si_informan": otras, "otras_senales": ideas,
+            "nota": "Díselo en una frase y ofrécele la alternativa. Si aun así la quiere, repite "
+                    "la llamada con aunque_no_informe."}
+
+
+def _j_casa_cuando(entidad: str, pasa_a: str = "", supera=None, baja_de=None, minutos: float = 0,
+                   hacer: str = "", texto: str = "", servicio: str = "", entidad_orden: str = "",
+                   datos: dict | None = None, veces: str = "una", horas: float | None = None,
+                   aunque_no_informe: bool = False) -> dict:
+    # ── Qué tiene que pasar ──
+    pasa_a = " ".join(str(pasa_a or "").split())[:40]
+    arriba, abajo = casa_cuando.numero(supera), casa_cuando.numero(baja_de)
+    if sum((bool(pasa_a), arriba is not None, abajo is not None)) != 1:
+        return {"ok": False, "motivo": "Necesito UNA condición: pasa_a (un estado), supera o "
+                                       "baja_de (un número)."}
+    minutos = min(max(casa_cuando.numero(minutos) or 0, 0), 24 * 60)
+    # ── Qué se hace ──
+    servicio = str(servicio or "").strip().lower()
+    entidad_orden = str(entidad_orden or "").strip().lower()
+    hacer = str(hacer or ("casa" if servicio else "avisar")).strip().lower()
+    if hacer not in _FRIGATE_HACER:
+        return {"ok": False, "motivo": f"Puedo {', '.join(_FRIGATE_HACER)}; no '{hacer}'."}
+    if hacer == "casa":
+        rechazo = _frigate_casa_rechazo(servicio, entidad_orden)
+        if not rechazo and servicio.split(".")[0] not in (entidad_orden.split(".")[0], "homeassistant"):
+            rechazo = f"'{servicio}' no es un servicio de '{entidad_orden}'."
+        if rechazo:
+            return {"ok": False, "motivo": rechazo}
+    else:
+        servicio = entidad_orden = ""
+    if hacer == "llamar" and not _telefono_configurado():
+        return {"ok": False, "motivo": "No tengo el teléfono configurado; puedo avisarle al móvil."}
+    # ── Qué aparato es ──
+    if not _ha_directo():
+        return {"ok": False, "motivo": "Sin conexión directa con Home Assistant."}
+    try:
+        crudos = [x for x in (_casa_cuando_ha("/api/states") or []) if isinstance(x, dict)]
+    except Exception as e:   # noqa: BLE001
+        return {"ok": False, "motivo": f"Home Assistant no contesta ({type(e).__name__})."}
+    if hacer == "casa" and entidad_orden not in {x.get("entity_id") for x in crudos}:
+        return {"ok": False, "motivo": f"No hay ningún '{entidad_orden}' en casa. Mira casa_dispositivos."}
+    lecturas = [l for l in map(casa_cuando.lectura, crudos)
+                if not _CASA_PRIVADO.search(f"{l['entidad']} {l['nombre']}")
+                and not _CASA_RUIDO.search(l["entidad"])]
+    if pasa_a:
+        sirve = lambda l: bool(casa_cuando.estados_de(l, pasa_a))
+    else:
+        sirve = lambda l: l["valor"] is not None or (l["dominio"] == "sensor" and bool(l["unidad"]))
+    buenas, cerca = casa_cuando.elegir(lecturas, entidad, sirve)
+    if len(buenas) != 1:
+        ficha = lambda l: {"id": l["entidad"], "nombre": l["nombre"], "estado": l["estado"][:40],
+                           **({"estados_posibles": l["opciones"][:25]} if l["opciones"] else {})}
+        if buenas:
+            return {"ok": False, "motivo": "Hay varios que encajan: repite la llamada con el id "
+                                           "del que toca, y pregúntale solo si no está claro.",
+                    "candidatos": [ficha(l) for l in buenas[:8]]}
+        if cerca:
+            return {"ok": False, "motivo": "Eso existe, pero no puede pasar a lo que pide. Mira "
+                                           "sus estados.", "candidatos": [ficha(l) for l in cerca[:8]]}
+        return {"ok": False, "motivo": "No encuentro ese aparato en casa. Búscalo con casa_leer o "
+                                       "casa_dispositivos y vuelve con su id exacto; no te lo inventes."}
+    lec = buenas[0]
+    if pasa_a:
+        cond = {"tipo": "estado", "estados": casa_cuando.estados_de(lec, pasa_a),
+                "sentido": casa_cuando.sentido(pasa_a) if pasa_a.lower() not in lec["opciones"] else ""}
+    else:
+        cond = {"tipo": "encima" if arriba is not None else "debajo",
+                "valor": arriba if arriba is not None else abajo, "unidad": lec["unidad"]}
+    cond["minutos"] = minutos
+    # ── ¿Ese sensor informa? ──
+    avisos, ahora_ts = [], time.time()
+    if cond["tipo"] == "estado" and lec["dominio"] in ("binary_sensor", "sensor", "cover", "lock"):
+        dice = casa_cuando.informa(
+            _casa_cuando_historia(lec["entidad"], ahora_ts - CASA_CUANDO_DIAS_HIST * 86400), cond)
+        if not casa_cuando.hay_dato(lec["estado"]) or not casa_cuando.cumple(cond, lec["estado"]):
+            if (dice == "mudo" or (dice == "nunca" and casa_cuando.de_diario(lec))) and not aunque_no_informe:
+                return _casa_cuando_mudo(lec, cond, pasa_a, lecturas)
+            if dice in ("mudo", "nunca"):
+                avisos.append(f"Ojo: en {CASA_CUANDO_DIAS_HIST} días no ha estado así ni una vez.")
+    if not casa_cuando.hay_dato(lec["estado"]):
+        avisos.append("Ahora mismo ese aparato no da señal; contará cuando vuelva.")
+    pila = casa_cuando.pila_baja(lecturas, lec["entidad"])
+    if pila is not None:
+        avisos.append(f"Ojo: a la pila de ese sensor le queda un {casa_cuando.cifra(pila)} %.")
+    # ── Guardarla ──
+    veces = "siempre" if str(veces or "").strip().lower() == "siempre" else "una"
+    plazo = casa_cuando.numero(horas)
+    if plazo is None or plazo <= 0:
+        plazo = 0 if veces == "siempre" else CASA_CUANDO_HORAS
+    else:
+        plazo = min(max(plazo, 0.25), CASA_CUANDO_MAX_HORAS)
+    texto  = " ".join(str(texto or "").split())[:150]
+    nombre = casa_cuando.como_se_llama(entidad, lec)
+    marca  = casa_cuando.marca_inicial(cond, lec, ahora_ts)
+    condicion = casa_cuando.condicion_hablada(cond, nombre)
+    accion = {"avisar": "le aviso al móvil", "llamar": "le llamo",
+              "casa": f"mando {servicio} a {entidad_orden}"}[hacer]
+    # La clave lleva un resumen de la orden entera: dos recordatorios en la misma puerta son
+    # dos, y repetir la misma frase no la duplica.
+    firma = hashlib.sha256(json.dumps([lec["entidad"], cond, hacer, texto, servicio, entidad_orden],
+                                      sort_keys=True).encode("utf-8")).hexdigest()[:4]
+    clave = f"{_clave_recuerdo(f'{nombre} {texto or hacer}')[:35].strip('_')}_{firma}"
+    try:
+        # Solo las vivas: las de cámara ya disparadas siguen en la tabla, apagadas.
+        r = http.get(f"{REGLAS_USUARIO_URL}?activa=is.true&select=clave", headers=supabase_headers())
+        existentes = {f.get("clave") for f in (r.json() if r.status_code < 300 else [])}
+    except Exception:   # noqa: BLE001
+        existentes = set()
+    if len(existentes) >= REGLAS_USUARIO_MAX and clave not in existentes:
+        return {"ok": False, "motivo": f"Ya tiene {len(existentes)} reglas (el máximo)."}
+    parametros = {"que_es": f"Cuando {condicion}, {accion}" + (f": «{texto}»" if texto else ""),
+                  "entidad": lec["entidad"], "nombre": nombre, "cond": cond, "hacer": hacer,
+                  "texto": texto, "servicio": servicio, "entidad_orden": entidad_orden,
+                  "datos": _casa_datos_limpios(datos) if hacer == "casa" else {},
+                  "veces": veces, "desde": int(ahora_ts * 1000),
+                  "hasta": int(ahora_ts + plazo * 3600) if plazo else 0, "marca": marca}
+    try:
+        r = http.post(f"{REGLAS_USUARIO_URL}?on_conflict=clave",
+                      headers={**supabase_headers(),
+                               "Prefer": "return=minimal,resolution=merge-duplicates"},
+                      json={"clave": clave, "plantilla": PLANTILLA_CASA,
+                            "parametros": parametros, "activa": True})
+        if r.status_code >= 300:
+            raise RuntimeError(f"Supabase devolvió {r.status_code}")
+    except Exception as e:   # noqa: BLE001
+        logger.error("Casa, cuando: no se pudo guardar '%s' (%s)", clave, _causa(e))
+        return {"ok": False, "motivo": "No se pudo guardar la orden."}
+    _casa_cuando_cache["hasta"] = 0.0
+    _casa_cuando_cache["reglas"] = None
+    _casa_cuando_lanzar()
+    logger.info("Casa, cuando: puesta '%s' (%s → %s)", clave, lec["entidad"], hacer)
+    if marca["hecho"]:
+        avisos.insert(0, "Ahora mismo ya está así: contará la próxima vez.")
+    hasta = (datetime.fromtimestamp(parametros["hasta"], LOCAL_TZ).strftime("%d/%m a las %H:%M")
+             if plazo else "")
+    vigencia = ("Cada vez" if veces == "siempre" else "Una sola vez") + (f", hasta el {hasta}" if hasta else "")
+    return {"ok": True, "clave": clave, "entidad": lec["entidad"], "estado_ahora": lec["estado"][:40],
+            "hacer": hacer, "veces": veces, "hasta": hasta or "sin fecha",
+            "frase": " ".join([f"Hecho. {parametros['que_es']}. {vigencia}.", *avisos])}
 
 
 # La cámara de la vista J.A.R.V.I.S.: con «Jarvis ve» encendido, cada mensaje lleva un
@@ -43861,14 +45952,47 @@ def _wa_destino_txt(c: dict) -> str:
     return "al" + nombre[2:] if nombre.startswith("el ") else f"a {nombre}"
 
 
+def _wa_buscar_chats(texto: str, limite: int) -> tuple:
+    """`(chats, seguros)`: los del puente que encajan con el nombre dicho y, si no hay ninguno,
+    los que más se le parecen con `seguros` a False.
+
+    El puente solo busca un trozo seguido de texto. «Futbito Remo» no encontraba el grupo
+    «Remo y Futbito», y lo que el oído escribe a su manera no encontraba nada: Claude probaba
+    palabra por palabra, a más de un segundo por búsqueda. Aquí se hace todo en una."""
+    def pedir(q: str, n: int = 50) -> list:
+        return _whatsapp("GET", "/chats", {"q": q, "limite": n}).get("chats") or []
+
+    if not re.search(r"[^\W\d_]", texto):   # nada, o un número
+        return pedir(texto, limite), True
+    juntos: dict = {}
+
+    def sumar(qs: list) -> tuple:
+        for q in qs:
+            for c in pedir(q):
+                juntos.setdefault(c.get("chat"), c)
+        return nombres_voz.elegir(texto, list(juntos.values()))
+
+    directos = pedir(texto)
+    juntos.update((c.get("chat"), c) for c in directos)
+    encajan = [c for c in directos if nombres_voz.encaja(texto, c.get("nombre"))]
+    if encajan:
+        return nombres_voz.elegir(texto, encajan)[0][:limite], True
+    encajan, certeza = sumar([p for p in nombres_voz.palabras(texto) if len(p) >= 3][:4])
+    if certeza < 1.0:
+        # Los recientes y los que comparten alguna sílaba: ahí está el nombre mal oído.
+        encajan, certeza = sumar([""] + nombres_voz.trozos(texto))
+    if certeza < 1.0 and directos:
+        return directos[:limite], True
+    return encajan[:limite if certeza == 1.0 else 3], certeza == 1.0
+
+
 def _j_whatsapp_chats(texto: str = "", limite: int = 8) -> dict:
     try:
         limite = max(1, min(int(limite or 8), 30))
     except (TypeError, ValueError):
         limite = 8
     try:
-        chats = _whatsapp("GET", "/chats", {"q": str(texto or "").strip()[:60],
-                                            "limite": limite}).get("chats") or []
+        chats, seguros = _wa_buscar_chats(str(texto or "").strip()[:60], limite)
     except WhatsappNoContesta as e:
         return {"ok": False, "error": str(e)}
     resultados = [{"chat": c.get("chat"), "nombre": _wa_recortar(c.get("nombre"), 60),
@@ -43879,7 +46003,10 @@ def _j_whatsapp_chats(texto: str = "", limite: int = 8) -> dict:
         return {"ok": True, "resultados": [],
                 "nota": f"No encuentro a nadie «{texto}» ni en tus chats ni en tu agenda."}
     # Los nombres que no son de tu agenda los pone cada uno en su perfil.
-    return {"ok": True, "aviso": _AVISO_WEB, "resultados": resultados}
+    return {"ok": True, "aviso": _AVISO_WEB, "resultados": resultados,
+            **({} if seguros else {
+                "nota": f"Nadie se llama «{texto}»: esto es lo que más se parece, por si se oyó mal. "
+                        "Dile el nombre y pregúntale si es ese. No busques otra vez lo mismo."})}
 
 
 def _wa_quien_leido(m: dict, chat_nombre: str) -> str:
@@ -44021,7 +46148,8 @@ def _wa_validar_programado(args: dict) -> tuple:
     fecha = str(args.get("fecha") or "").strip()
     hora  = str(args.get("hora") or "").strip()
     if not _DATE_RE.match(fecha) or not _HORA_RE.match(hora):
-        return "", "", None, "Necesito fecha (YYYY-MM-DD) y hora (HH:MM) para programarlo."
+        return "", "", None, ("Necesito fecha (YYYY-MM-DD) y hora (HH:MM) para programarlo, o "
+                              "`lugar` si es para cuando llegue a un sitio.")
     try:
         cuando = datetime.strptime(f"{fecha} {hora}", "%Y-%m-%d %H:%M").replace(tzinfo=LOCAL_TZ)
     except ValueError:
@@ -44034,6 +46162,12 @@ def _wa_validar_programado(args: dict) -> tuple:
     return chat, texto, cuando, ""
 
 
+def _wa_programado_motivo(args: dict) -> str:
+    """Por qué no se puede programar, sea para una hora o para un sitio. "" si se puede."""
+    return (_wa_validar_llegar(args)[4] if str((args or {}).get("lugar") or "").strip()
+            else _wa_validar_programado(args)[3])
+
+
 def _wa_cuando_txt(cuando: datetime) -> str:
     """«mañana a las 09:00», «el viernes 7/11 a las 20:30»."""
     local = cuando.astimezone(LOCAL_TZ)
@@ -44041,8 +46175,13 @@ def _wa_cuando_txt(cuando: datetime) -> str:
 
 
 def _describir_whatsapp_programar(args: dict) -> dict:
-    """Como la de enviar, con la hora delante: es lo otro que se decide al pulsar."""
-    chat, texto, cuando, motivo = _wa_validar_programado(args)
+    """Como la de enviar, con la hora (o el sitio) delante: es lo otro que se decide al pulsar."""
+    if str((args or {}).get("lugar") or "").strip():
+        chat, texto, lugar, momento, motivo = _wa_validar_llegar(args)
+        cuando_txt = al_llegar.en_el_sitio(lugar, momento)
+    else:
+        chat, texto, cuando, motivo = _wa_validar_programado(args)
+        cuando_txt = _wa_cuando_txt(cuando) if cuando else ""
     if motivo:
         return {"error": motivo}
     try:
@@ -44052,11 +46191,15 @@ def _describir_whatsapp_programar(args: dict) -> dict:
     if not c:
         return {"error": "Ese chat no está ni en tus chats ni en tu agenda: búscalo con "
                          "whatsapp_chats."}
-    return {"texto": f"Mandar por WhatsApp {_wa_cuando_txt(cuando)} {_wa_destino_txt(c)}: "
+    return {"texto": f"Mandar por WhatsApp {cuando_txt} {_wa_destino_txt(c)}: "
                      f"«{texto}»"}
 
 
-def _j_whatsapp_programar(chat: str, texto: str, fecha: str, hora: str) -> dict:
+def _j_whatsapp_programar(chat: str, texto: str, fecha: str = "", hora: str = "",
+                          lugar: str = "", momento: str = "") -> dict:
+    if str(lugar or "").strip():
+        return _wa_llegar_apuntar({"chat": chat, "texto": texto, "fecha": fecha, "hora": hora,
+                                   "lugar": lugar, "momento": momento})
     chat, texto, cuando, motivo = _wa_validar_programado(
         {"chat": chat, "texto": texto, "fecha": fecha, "hora": hora})
     if motivo:
@@ -44092,6 +46235,7 @@ def _j_whatsapp_programados() -> dict:
             "texto": _wa_recortar(f.get("texto"), 300),
             **({"motivo": _wa_recortar(f.get("error"), 160)}
                if f.get("estado") in ("fallido", "caducado") and f.get("error") else {})})
+    programados += _wa_llegar_lista()
     if not programados:
         return {"ok": True, "programados": [], "nota": "No hay ningún WhatsApp programado."}
     return {"ok": True, "programados": programados,
@@ -44099,6 +46243,8 @@ def _j_whatsapp_programados() -> dict:
 
 
 def _j_whatsapp_cancelar_programado(programado_id) -> dict:
+    if str(programado_id or "").strip().lower().startswith(_WA_LLEGAR_ID):
+        return _wa_llegar_cancelar(str(programado_id).strip().lower())
     try:
         pid = int(str(programado_id).strip().lstrip("#"))
     except (TypeError, ValueError):
@@ -44108,6 +46254,209 @@ def _j_whatsapp_cancelar_programado(programado_id) -> dict:
     except WhatsappNoContesta as e:
         return {"ok": False, "error": str(e)}
     return {"ok": True, "cancelado": pid}
+
+
+# ── Los de al llegar: «cuando llegue a casa, diles que ya he llegado» ─────────
+# Pedido el 2026-12-23. Se programan, se confirman, se listan y se cancelan como los de hora
+# (las mismas herramientas, con `lugar`): lo único distinto es quién da la salida, que es la
+# presencia. La lógica —cuándo sale, y cuándo no— está en `backend/al_llegar.py`. Aquí:
+#
+#   - **El texto no sale de caja.** Vive en `WA_LLEGAR_FICHERO`, en el volumen privado del
+#     backend, como los pendientes: `docs/WHATSAPP.md` promete que en Supabase no se queda.
+#   - **Rápido.** Lo mira cada aviso de presencia y, si acaba de llegar, un temporizador a los
+#     dos minutos; el tick queda de red.
+#   - **Una vez.** Se marca `saliendo` en el fichero ANTES de mandarlo. Si algo se corta a
+#     medias no se repite: se le dice que no consta, y él decide.
+#   - **Se le cuenta siempre**: que ha salido, que no, o que caducó sin que llegara.
+WA_LLEGAR_FICHERO = os.getenv("WA_LLEGAR_FICHERO", "/datos-wa/al_llegar.json").strip()
+WA_LLEGAR_MAX     = 10
+_WA_LLEGAR_ID     = "sitio-"
+_ZONA_SIN_DATO    = casa_cuando.SIN_DATO | {"desconocida"}
+_wa_llegar_lock   = threading.Lock()
+_wa_llegar_filas: Optional[list] = None
+_wa_llegar_reloj: Optional[threading.Timer] = None
+
+
+def _wa_validar_llegar(args: dict) -> tuple:
+    """(chat, texto, lugar, momento, motivo). Lo mismo al proponer, al describir y al apuntar."""
+    chat, texto, motivo = _wa_validar_envio(args)
+    lugar   = str(args.get("lugar") or "").strip().lower()
+    momento = str(args.get("momento") or "llegar").strip().lower()
+    if not motivo and lugar not in LUGARES_NOMBRADOS:
+        motivo = f"Solo sé cuándo llega a estos sitios: {', '.join(LUGARES_NOMBRADOS)}."
+    if not motivo and momento not in al_llegar.MOMENTOS:
+        motivo = "`momento` es llegar o salir."
+    if not motivo and (str(args.get("fecha") or "").strip() or str(args.get("hora") or "").strip()):
+        motivo = "O a una hora o en un sitio: las dos cosas a la vez no sé hacerlas."
+    return ("", "", "", "", motivo) if motivo else (chat, texto, lugar, momento, "")
+
+
+def _wa_llegar_cargar() -> list:
+    """Los que esperan. Con `_wa_llegar_lock` cogido."""
+    global _wa_llegar_filas
+    if _wa_llegar_filas is None:
+        filas = []
+        try:
+            if WA_LLEGAR_FICHERO and os.path.isfile(WA_LLEGAR_FICHERO):
+                with open(WA_LLEGAR_FICHERO, encoding="utf-8") as f:
+                    filas = [x for x in json.load(f) if isinstance(x, dict)]
+        except Exception as e:   # noqa: BLE001
+            logger.error("WhatsApp al llegar: no se pudo leer el fichero (%s)", type(e).__name__)
+        _wa_llegar_filas = filas
+    return _wa_llegar_filas
+
+
+def _wa_llegar_guardar(filas: list) -> bool:
+    """A memoria y al fichero, de una vez. Con el lock cogido. False = solo en memoria."""
+    global _wa_llegar_filas
+    _wa_llegar_filas = filas
+    carpeta = os.path.dirname(WA_LLEGAR_FICHERO) if WA_LLEGAR_FICHERO else ""
+    if not carpeta or not os.path.isdir(carpeta):
+        return False
+    try:
+        tmp = WA_LLEGAR_FICHERO + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(filas, f, ensure_ascii=False)
+        os.replace(tmp, WA_LLEGAR_FICHERO)
+        return True
+    except Exception as e:   # noqa: BLE001
+        logger.error("WhatsApp al llegar: no se pudo guardar (%s)", type(e).__name__)
+        return False
+
+
+def _wa_llegar_crudo() -> Optional[tuple]:
+    """(lugar, desde en epoch) de lo último que dijo el móvil, o None si no se sabe.
+
+    Sin señal del móvil HA manda `unavailable` o `unknown`, y `lugar_de_zona` lo da por
+    «fuera». Aquí eso sería un «ya he salido de casa» de quien no se ha movido del sofá."""
+    p = presencia_vigente()
+    if not p or (not p.get("en_casa")
+                 and str(p.get("zona") or "").strip().lower() in _ZONA_SIN_DATO):
+        return None
+    _lugar_iniciar(p)
+    with _lugar_lock:
+        crudo = _lugar_estado.get("crudo")
+    return (crudo[0], crudo[1].timestamp()) if crudo else None
+
+
+def _wa_llegar_apuntar(args: dict) -> dict:
+    chat, texto, lugar, momento, motivo = _wa_validar_llegar(args)
+    if motivo:
+        return {"ok": False, "error": motivo}
+    try:
+        c = _wa_chat_guardado(chat)
+    except WhatsappNoContesta as e:
+        return {"ok": False, "error": str(e)}
+    if not c:
+        return {"ok": False, "error": "Ese chat no está ni en tus chats ni en tu agenda: búscalo "
+                                      "con whatsapp_chats."}
+    crudo = _wa_llegar_crudo()
+    with _wa_llegar_lock:
+        filas = _wa_llegar_cargar()
+        suyos = [f for f in filas if not f.get("saliendo")
+                 and (f["chat"], f["lugar"], f["momento"]) == (chat, lugar, momento)]
+        igual = next((f for f in suyos if " ".join(f["texto"].split()) == " ".join(texto.split())), None)
+        if igual:
+            # Se cortó la llamada, o se lo ha pedido dos veces: al chat le llega uno.
+            return {"ok": True, "id": f"{_WA_LLEGAR_ID}{igual['id']}",
+                    "cuando": al_llegar.en_el_sitio(lugar, momento),
+                    "nota": "Ya estaba apuntado, igual: saldrá uno solo."}
+        if len(filas) >= WA_LLEGAR_MAX:
+            return {"ok": False, "error": f"Ya hay {WA_LLEGAR_MAX} esperando a que llegue a un sitio."}
+        fila = al_llegar.nuevo(max([int(f.get("id") or 0) for f in filas] or [0]) + 1, chat,
+                               _wa_destino_txt(c), texto, lugar, momento, crudo, time.time())
+        guardado = _wa_llegar_guardar(filas + [fila])
+    cuando = al_llegar.en_el_sitio(lugar, momento)
+    logger.info("WhatsApp: uno para %s (%d caracteres, armado=%s, en fichero=%s)",
+                cuando, len(texto), fila["armado"], guardado)
+    r = {"ok": True, "id": f"{_WA_LLEGAR_ID}{fila['id']}", "cuando": cuando,
+         "nota": "Sale solo, unos dos minutos después, y se le avisa al móvil. Espera 24 horas."}
+    if not fila["armado"]:
+        r["ojo"] = (f"Me consta que ya está {_texto_lugar(lugar)}" if crudo and momento == "llegar"
+                    else "Ahora mismo no me consta dónde está" if not crudo
+                    else f"Me consta que ya no está {_texto_lugar(lugar)}")
+        r["ojo"] += ": saldrá la próxima vez."
+    if suyos:
+        r["ojo"] = f"{r.get('ojo') or ''} Ya había otro para ese chat al mismo sitio: saldrán los dos.".strip()
+    return r
+
+
+def _wa_llegar_lista() -> list:
+    with _wa_llegar_lock:
+        filas = list(_wa_llegar_cargar())
+    return [{"id": f"{_WA_LLEGAR_ID}{f['id']}", "chat": f["chat"], "para": f["destino"],
+             "cuando": al_llegar.en_el_sitio(f["lugar"], f["momento"]),
+             "estado": "saliendo ahora" if f.get("saliendo") else "pendiente",
+             "texto": _wa_recortar(f["texto"], 300)} for f in filas]
+
+
+def _wa_llegar_cancelar(pid: str) -> dict:
+    with _wa_llegar_lock:
+        filas  = _wa_llegar_cargar()
+        quedan = [f for f in filas if f"{_WA_LLEGAR_ID}{f['id']}" != pid or f.get("saliendo")]
+        if len(quedan) == len(filas):
+            return {"ok": False, "error": "Ese no está esperando: mira whatsapp_programados."}
+        _wa_llegar_guardar(quedan)
+    return {"ok": True, "cancelado": pid}
+
+
+def _wa_llegar_contar(texto: str, id_: int, creado: float) -> None:
+    """Al móvil, ya. Dice a quién, nunca el texto: esto sí pasa por Supabase."""
+    pid = str(uuid.uuid4())
+    if _apuntar_aviso(f"{REGLA_TUYA_PREFIJO}whatsapp_al_llegar", f"💬 {texto}", prioridad=PRIO_URGENTE,
+                      id=pid, huella=f"wa-llegar:{id_}:{int(creado)}"):
+        _entregar_aviso_ya(pid)
+
+
+def _wa_llegar_mandar(filas: list) -> None:
+    for f in filas:
+        cuando = al_llegar.en_el_sitio(f["lugar"], f["momento"])
+        try:
+            r = _j_whatsapp_enviar(f["chat"], f["texto"])
+            motivo = "" if r.get("ok") else str(r.get("error") or "no sé por qué")
+        except Exception as e:   # noqa: BLE001 — los demás salen igual
+            logger.exception("WhatsApp al llegar: fallo mandándolo")
+            motivo = f"falló ({type(e).__name__})"
+        with _wa_llegar_lock:
+            _wa_llegar_guardar([x for x in _wa_llegar_cargar() if x["id"] != f["id"]])
+        # Un corte a mitad puede haberlo mandado: «no me consta», y no se repite solo.
+        _wa_llegar_contar(
+            f"Enviado {f['destino']}, {cuando}." if not motivo else
+            f"No me consta que haya salido el WhatsApp {f['destino']} de {cuando}: "
+            f"{_wa_recortar(motivo, 120)}", f["id"], f["creado"])
+
+
+def _wa_llegar_mirar() -> None:
+    """De cada aviso de presencia, del temporizador y del tick. Nunca lanza ni espera a la red."""
+    global _wa_llegar_reloj
+    try:
+        with _wa_llegar_lock:
+            if not _wa_llegar_cargar():
+                return
+        crudo = _wa_llegar_crudo()
+        with _wa_llegar_lock:
+            r = al_llegar.mirar([dict(f) for f in _wa_llegar_cargar()], crudo, time.time())
+            if r["cambia"]:
+                _wa_llegar_guardar(r["quedan"])
+            if _wa_llegar_reloj:
+                _wa_llegar_reloj.cancel()
+                _wa_llegar_reloj = None
+            if r["espera"] is not None:
+                _wa_llegar_reloj = threading.Timer(r["espera"] + 2, _wa_llegar_mirar)
+                _wa_llegar_reloj.daemon = True
+                _wa_llegar_reloj.start()
+        if r["salen"]:
+            threading.Thread(target=_wa_llegar_mandar, args=(r["salen"],), daemon=True,
+                             name="wa-llegar").start()
+        for f in r["caducan"] + r["perdidos"]:
+            cuando = al_llegar.en_el_sitio(f["lugar"], f["momento"])
+            _wa_llegar_contar(
+                f"No me consta que haya salido el WhatsApp {f['destino']} de {cuando}: me "
+                "reinicié a medias." if f.get("saliendo") else
+                f"No he mandado el WhatsApp {f['destino']}: en 24 horas no me ha constado que "
+                f"pasara lo de {cuando}.", f["id"], f["creado"])
+    except Exception:
+        logger.exception("WhatsApp al llegar: fallo inesperado")
 
 
 def _avisar_whatsapp_programados() -> dict:
@@ -46300,9 +48649,13 @@ _JARVIS_HERRAMIENTAS = {
     },
     "clima": {
         "confirmar":   False,
-        "fn":          _brief_clima,
-        "descripcion": "Tiempo actual y máximas/mínimas de hoy en la ubicación del usuario.",
-        "parametros":  {},
+        "fn":          _j_clima,
+        "descripcion": "El tiempo donde está él, de hoy o de los próximos días: grados, cielo y a "
+                       "qué horas se espera lluvia («¿va a llover luego?», «¿qué tiempo hace "
+                       "mañana?», «¿cojo paraguas?»). Para otra ciudad, no vale.",
+        "parametros":  {"dia": {"type": "string",
+                                "description": "hoy (por defecto), mañana, un día de la semana o YYYY-MM-DD "
+                                               f"({CLIMA_DIAS} días como mucho)."}},
     },
     "hud_panel": {
         "confirmar":   False,
@@ -46334,14 +48687,22 @@ _JARVIS_HERRAMIENTAS = {
     },
     "parking_deusto": {
         "confirmar":   False,
-        "fn":          _j_parking_deusto,
-        "descripcion": "Las plazas libres AHORA en el parking de la Universidad de Deusto "
-                       "(Bilbao), del marcador en directo del portal del alumnado. `general` es "
+        "fn":          _j_parking_llegada,
+        "descripcion": "Las plazas libres en el parking de la Universidad de Deusto (Bilbao): "
+                       "las de AHORA, del marcador en directo del portal del alumnado, y las que "
+                       "se esperan cuando él llegue (`pronostico`, de lo medido estas semanas; "
+                       "la hora de llegar la saca de su agenda y del tráfico). `general` es "
                        "el Parking General, el que abre su tarjeta universitaria: es el que "
                        "importa para «¿puedo aparcar en Deusto?», «¿hay sitio en la uni?», "
                        "«¿cuántas plazas quedan?». `dbs` es el de Deusto Business School. "
-                       "`frase` ya viene lista para decirla.",
-        "parametros":  {},
+                       "`frase` ya viene lista para decirla: si dice que aún no sabe cuántas "
+                       "habrá luego, no lo adivines tú.",
+        "parametros":  {
+            "hora": {"type": "string", "description": "HH:MM, solo si pregunta por una hora "
+                                                      "(«¿habrá sitio a las diez?»); si hoy ya "
+                                                      "ha pasado, es la de mañana."},
+        },
+        "obligatorios": [],
     },
     "trafico": {
         "confirmar":   False,
@@ -46440,6 +48801,47 @@ _JARVIS_HERRAMIENTAS = {
         "parametros":    {"id": {"type": "string", "description": "El id del archivo."}},
         "obligatorios":  ["id"],
         "requiere_onedrive": True,
+    },
+    "preparar_anuncio": {
+        "confirmar":     False,
+        "fn":            _j_preparar_anuncio,
+        "descripcion":   "Prepara el anuncio de segunda mano de lo que sale en las últimas fotos que "
+                         "ha mandado por Telegram («véndeme esto», «ponlo a la venta», «¿por cuánto "
+                         "lo vendo?») y se lo manda a su chat: título, descripción, categoría y tres "
+                         "precios con sus referencias. También para pasar su respuesta a la pregunta "
+                         "del anuncio, o para corregir el último. NO publica nada ni habla con "
+                         "compradores: lo cuelga él.",
+        "parametros":    {
+            "detalles": {"type": "string", "description": "Lo que él ha dicho del artículo, tal cual: «128 GB, "
+                                                          "funciona, sin caja». No añadas nada tuyo."},
+            "corregir": {"type": "boolean", "description": "true si es para cambiar el último anuncio, no uno nuevo."},
+        },
+        "obligatorios":  [],
+        "requiere_ventas": True,
+    },
+    "mis_ventas": {
+        "confirmar":     False,
+        "fn":            _j_mis_ventas,
+        "descripcion":   "Lo que tiene en venta (precio, cuántos días lleva y si le propusiste bajarlo) "
+                         "y lo último que vendió. Con `cual`, el anuncio entero de una cosa, para "
+                         "volver a pasárselo.",
+        "parametros":    {"cual": {"type": "string", "description": "Qué cosa («la bici»). Vacío = todas."}},
+        "obligatorios":  [],
+        "requiere_ventas": True,
+    },
+    "actualizar_venta": {
+        "confirmar":     False,
+        "fn":            _j_actualizar_venta,
+        "descripcion":   "Apunta qué ha pasado con algo que tenía en venta: vendido («vendí la bici por "
+                         "80»; cierra también su tarea), precio («bájala a 70») o retirado («ya no la "
+                         "vendo»). Solo cambia su lista: ni toca el anuncio ni cobra.",
+        "parametros":    {
+            "que":    {"type": "string", "enum": ["vendido", "precio", "retirado"], "description": "Qué ha pasado."},
+            "cual":   {"type": "string", "description": "Qué cosa («la bici»). Vacío si solo hay una."},
+            "precio": {"type": "number", "description": "En euros: por cuánto se vendió, o el precio nuevo."},
+        },
+        "obligatorios":  ["que"],
+        "requiere_ventas": True,
     },
     "cumpleanos": {
         "confirmar":     False,
@@ -47259,10 +49661,11 @@ _JARVIS_HERRAMIENTAS = {
         "fn":            _j_whatsapp_chats,
         "descripcion":   "Busca un chat de WhatsApp por nombre o número, entre tus chats y tu "
                          "agenda, y da su `chat` (lo que piden whatsapp_leer y whatsapp_enviar). "
-                         "Sin texto, los chats más recientes. Si salen varios que encajan, "
+                         "Sin texto, los chats más recientes. Una búsqueda basta: da igual el "
+                         "orden, las tildes o que se oyera mal. Si salen varios que encajan, "
                          "pregunta cuál antes de proponer un envío.",
         "parametros":    {"texto":  {"type": "string",
-                                     "description": "El nombre (o parte) o el número."},
+                                     "description": "El nombre entero, tal como lo ha dicho, o el número."},
                           "limite": {"type": "integer",
                                      "description": "Cuántos (por defecto 8)."}},
         "requiere_whatsapp": True,
@@ -47386,19 +49789,26 @@ _JARVIS_HERRAMIENTAS = {
         "confirmar":     True,
         "fn":            _j_whatsapp_programar,
         "describir":     _describir_whatsapp_programar,
-        "validar":       lambda a: _wa_validar_programado(a)[3],
+        "validar":       _wa_programado_motivo,
         "descripcion":   "Programa un WhatsApp para una fecha y hora («mañana a las 9 dile a "
-                         "Aimar que no llego», «el viernes a las 00:00 felicita a Ane»). El "
-                         "texto, como whatsapp_enviar: en primera persona y sin firmar. Lo "
-                         "manda el puente de caja a esa hora; si no puede, se le avisa. NO se "
+                         "Aimar que no llego», «el viernes a las 00:00 felicita a Ane») o para "
+                         "cuando LLEGUE a un sitio o SALGA de él («cuando llegue a casa, dile al "
+                         "grupo que ya he llegado», «al salir del gimnasio avisa a Ane»): con "
+                         "`fecha` y `hora`, o con `lugar`, nunca las dos cosas. El "
+                         "texto, como whatsapp_enviar: en primera persona y sin firmar. Sale "
+                         "solo; si no puede, se le avisa. NO se "
                          "programa al momento: lo aprueba el usuario. Para ahora mismo, "
                          "whatsapp_enviar.",
         "parametros":    {"chat":  {"type": "string", "description": "El chat de whatsapp_chats."},
                           "texto": {"type": "string", "description": "El mensaje, tal cual."},
                           "fecha": {"type": "string",
                                     "description": "YYYY-MM-DD. Resuelve tú 'mañana' o 'el jueves'."},
-                          "hora":  {"type": "string", "description": "HH:MM en 24h."}},
-        "obligatorios":  ["chat", "texto", "fecha", "hora"],
+                          "hora":  {"type": "string", "description": "HH:MM en 24h."},
+                          "lugar": {"type": "string", "enum": ["casa", "gimnasio", "uni"],
+                                    "description": "En vez de fecha y hora: el sitio."},
+                          "momento": {"type": "string", "enum": ["llegar", "salir"],
+                                      "description": "Con `lugar`: llegar (por defecto) o salir."}},
+        "obligatorios":  ["chat", "texto"],
         "requiere_whatsapp": True,
     },
     "whatsapp_programados": {
@@ -47414,7 +49824,7 @@ _JARVIS_HERRAMIENTAS = {
         "fn":            _j_whatsapp_cancelar_programado,
         "descripcion":   "Cancela un WhatsApp programado que aún no ha salido. El id sale de "
                          "whatsapp_programados.",
-        "parametros":    {"programado_id": {"type": "integer",
+        "parametros":    {"programado_id": {"type": "string",
                                             "description": "El id de whatsapp_programados."}},
         "obligatorios":  ["programado_id"],
         "requiere_whatsapp": True,
@@ -48197,7 +50607,7 @@ _JARVIS_HERRAMIENTAS = {
                        "se ve: gente, coches, animales, puertas abiertas. Sin `camara`, todas. "
                        "Úsalo cuando pregunte qué pasa en el garaje o en el jardín, o si hay "
                        "alguien.",
-        "parametros":  {"camara": {"type": "string", "description": "«garaje», «jardín»… vacío = todas."},
+        "parametros":  {"camara": {"type": "string", "description": _CAMARA_PARAMETRO},
                         "pregunta": {"type": "string", "description": "Qué quiere saber, en sus palabras."}},
         "requiere_camaras": True,
     },
@@ -48208,7 +50618,7 @@ _JARVIS_HERRAMIENTAS = {
                        "aparece lo que pida (por defecto, una persona); al acabar, si no hubo "
                        f"nada, le dice «sin novedad». Hasta {CAMARA_VIGILAR_MAX_MIN} minutos. "
                        "Solo cuando él lo pida. Con minutos=0 deja de vigilar.",
-        "parametros":  {"camara": {"type": "string", "description": "«garaje», «jardín»… vacío = todas."},
+        "parametros":  {"camara": {"type": "string", "description": _CAMARA_PARAMETRO},
                         "minutos": {"type": "integer", "description": "Cuánto rato. Por defecto, 30."},
                         "que": {"type": "string", "description": "Qué buscar: «una persona», «un coche que llegue», «un paquete»…"}},
         "obligatorios": ["camara"],
@@ -48253,6 +50663,52 @@ _JARVIS_HERRAMIENTAS = {
                         "horas": {"type": "number", "description": "Cuánto dura. Por defecto 24; máximo 720."}},
         "obligatorios": ["camara", "que"],
         "requiere_frigate": True,
+    },
+    "casa_cuando": {
+        # Ver «CUANDO PASE ALGO EN CASA»: como `camaras_cuando`, sin botón porque la orden es
+        # suya, y lo delicado de la casa se rechaza al crearla.
+        "confirmar":   False,
+        "fn":          _j_casa_cuando,
+        "descripcion": "Deja puesta una orden suya para CUANDO PASE ALGO EN CASA: se abra o se "
+                       "cierre una puerta o el garaje, se encienda o se apague una luz, un enchufe "
+                       "o la tele, termine la lavadora o la impresora, haya movimiento, o una "
+                       "temperatura o un consumo pase de un número. «Según se abra la puerta de "
+                       "garaje, recuérdame que tome la pastilla», «cuando acabe la lavadora, "
+                       "avísame», «si el salón baja de 19 grados, llámame», «cuando se apague la "
+                       "tele, apaga la luz del salón», «si la puerta lleva 10 minutos abierta…». "
+                       "Es la de los recordatorios que dependen de un aparato, no de una hora "
+                       "(recordarme), de llegar o irse (recordarme_en_un_lugar) ni de lo que vea "
+                       "una cámara (camaras_cuando). Llámala directamente con el nombre que ha "
+                       "dicho, sin buscar antes el id y sin pedirle confirmación. Lo que hace: "
+                       "'avisar' al móvil con `texto`, 'llamar', o 'casa' (una orden de las que "
+                       "haces sin botón; alarma, garaje y cerraduras NO: ofrécele avisar). Se ve "
+                       "en mis_reglas y se quita con quitar_regla.",
+        "parametros":  {
+            "entidad": {"type": "string", "description": "El aparato tal como lo dice («la puerta "
+                                                         "del garaje», «la lavadora») o su id exacto."},
+            "pasa_a":  {"type": "string", "description": "A qué estado: abierta, cerrada, encendida, "
+                                                         "apagada, terminada, en marcha, movimiento, sin "
+                                                         "movimiento, o el estado exacto de HA."},
+            "supera":  {"type": "number", "description": "En vez de pasa_a: cuando suba de este número."},
+            "baja_de": {"type": "number", "description": "En vez de pasa_a: cuando baje de este número."},
+            "minutos": {"type": "number", "description": "Si tiene que llevar un rato así: cuántos minutos."},
+            "hacer":   {"type": "string", "enum": list(_FRIGATE_HACER),
+                        "description": "avisar (por defecto), llamar o casa."},
+            "texto":   {"type": "string", "description": "Lo que hay que recordarle o decirle, dirigido a "
+                                                         "él y corto: «Tómese la pastilla»."},
+            "servicio": {"type": "string", "description": "Solo con hacer=casa, p. ej. 'light.turn_off'."},
+            "entidad_orden": {"type": "string", "description": "Solo con hacer=casa: el id sobre el que "
+                                                               "actúa, p. ej. 'light.salon'."},
+            "datos":   {"type": "object", "description": "Solo con hacer=casa, p. ej. {\"temperature\": 21}."},
+            "veces":   {"type": "string", "enum": ["una", "siempre"],
+                        "description": "una (por defecto) o siempre («cada vez que…»)."},
+            "horas":   {"type": "number", "description": "Hasta cuándo vale, en horas, solo si lo dice "
+                                                         "(«hoy», «esta semana»). Sin esto: una semana, y "
+                                                         "«siempre» no caduca."},
+            "aunque_no_informe": {"type": "boolean", "description": "Solo si ya le has dicho que ese "
+                                                                    "sensor no informa y la quiere igual."}},
+        "obligatorios": ["entidad"],
+        "requiere_ha_directo": True,
     },
 
     # ── Recordatorios ────────────────────────────────────────────────────────
@@ -48363,6 +50819,9 @@ _JARVIS_HERRAMIENTAS = {
                          "description": "Días de la semana en que se repite, 1 = lunes … 7 = "
                                         "domingo. Para 'todos los lunes' manda [1]; para "
                                         "'entre semana', [1,2,3,4,5]. Vacío = suena una sola vez."},
+            "solo_esta": {"type": "boolean",
+                          "description": "true si ese día quiere SOLO esta («mañana a las 6 y que no "
+                                         "suene la de las 8:30»): las demás se saltan ese día."},
         },
         "obligatorios": ["hora"],
     },
@@ -48386,8 +50845,8 @@ _JARVIS_HERRAMIENTAS = {
         "fn":          _j_cancelar_alarma,
         "descripcion": "Quita DEL TODO una alarma de respaldo que está PUESTA y aún no ha "
                        "sonado («quita la alarma de los lunes», «ya no la necesito»). El id "
-                       "sale de mis_alarmas. Si se repite, deja de repetirse. Para saltarse "
-                       "solo la de mañana NO es esta: es dejame_dormir. Para callar una que "
+                       "sale de mis_alarmas. Si se repite, deja de repetirse. Para que no suene "
+                       "solo un día NO es esta: es dejame_dormir. Para callar una que "
                        "está sonando tampoco: es estoy_despierto.",
         "parametros":  {"alarma_id": {"type": "string", "description": "UUID de la alarma."}},
         "obligatorios": ["alarma_id"],
@@ -48399,12 +50858,17 @@ _JARVIS_HERRAMIENTAS = {
                        "(«estoy reventado, mañana déjame dormir», «mañana no me "
                        "despiertes», «quita la alarma de mañana»). Las que se repiten "
                        "vuelven a sonar la vez siguiente; las de una sola vez no suenan. "
-                       "Sin id: se salta todo lo que iba a sonar en las próximas 24 horas, "
-                       "ese día. Con deshacer=true vuelve a dejarlas sonar. Prefiérela a "
-                       "cancelar_alarma cuando hable de UNA mañana: cancelar una semanal "
-                       "la quita para siempre.",
+                       "Sin nada más: se salta todo lo que iba a sonar en las próximas 24 "
+                       "horas, ese día. Si habla de UNA alarma o de otro día, con `hora` y "
+                       "`dia`: «la de las 8:30, solo mañana» no toca las demás; no la llames "
+                       "sin `hora` si ese día quiere que suene otra. Con deshacer=true vuelve a "
+                       "dejarlas sonar. Prefiérela a cancelar_alarma cuando hable de UN día: "
+                       "cancelar una semanal la quita para siempre.",
         "parametros":  {"deshacer": {"type": "boolean",
-                                     "description": "true para anular un «déjame dormir» ya puesto."}},
+                                     "description": "true para que vuelva a sonar lo que se había saltado."},
+                        "hora":     {"type": "string", "description": "HH:MM de la que no debe sonar. "
+                                                                      "Vacío = todas las de ese día."},
+                        "dia":      {"type": "string", "description": "YYYY-MM-DD. Vacío = la próxima vez."}},
     },
     "posponer_alarma": {
         "confirmar":   False,
@@ -48596,6 +51060,27 @@ _JARVIS_HERRAMIENTAS = {
         "parametros":  {"evento_id": {"type": "string", "description": "Id del evento, de `agenda`."}},
         "obligatorios": ["evento_id"],
     },
+    "no_voy": {
+        # Ver «NO VOY»: solo cambia qué tiene en cuenta el backend, y se deshace igual.
+        "confirmar":   False,
+        "fn":          _j_no_voy,
+        "descripcion": "Deja de contar con las clases o con una cita que se repite, SIN quitarlas del "
+                       "calendario: «esta semana no voy a clase», «hoy no voy a Física», «la piscina, "
+                       "de momento, en pausa», «hasta que te avise no cuentes con las clases». Mientras "
+                       "dure no salen en su agenda, ni ocupan huecos, ni le callan los avisos por estar "
+                       "en clase; los exámenes y las entregas sí cuentan. Úsala en vez de `recordar` o "
+                       "borrar_evento, sin pedirle confirmación. Con vuelvo=true, vuelve a contar con "
+                       "ello («al final mañana sí voy»). Sin `que`, dice lo que hay en pausa.",
+        "parametros":  {
+            "que":    {"type": "string", "description": "«clases» para todas, o el nombre de la asignatura "
+                                                        "o la cita como lo dice."},
+            "desde":  {"type": "string", "description": "YYYY-MM-DD. Un solo día: solo este."},
+            "hasta":  {"type": "string", "description": "YYYY-MM-DD, el último día incluido; 'avise' si no "
+                                                        "dice fin. Sin fechas: desde hoy y hasta que avise."},
+            "vuelvo": {"type": "boolean", "description": "true si al final SÍ va."},
+        },
+        "obligatorios": [],
+    },
     "borrar_idea": {
         # A diferencia de guardar una idea, esto no se deshace: no hay papelera. Por eso
         # sigue confirmándose, pero UNA vez para todas las que pida (2026-11-18).
@@ -48777,6 +51262,8 @@ _TRAS_AJENO_SE_PUEDE = frozenset({
     "buscar_documentos", "leer_documento", "ver_proyectos", "github_prs",
     # Solo a SU chat de Telegram, sin parámetro de destino: un fichero suyo, a él.
     "enviar_archivo",
+    # Su lista de lo que vende. Cambiarla, solo si lo dice él (`_AJENO_SI_LO_PIDES`).
+    "mis_ventas",
     # La visión describe, no copia texto de la imagen: ver `_CAMARA_OJOS`.
     "camaras_mirar",
     # Frigate solo da cámara, etiqueta de una lista, hora y confianza.
@@ -48847,6 +51334,9 @@ _AJENO_SI_LO_PIDES = {
     "borrar_evento":          re.compile(r"\b(borra|borrame|borrala|borralo|quita|quitame|"
                                          r"quitala|quitalo|anula|anulame|anulala|cancela|"
                                          r"cancelame|cancelala)\b[^.?!]{0,60}" + _AJENO_EVENTO),
+    "no_voy":                 re.compile(r"\b(no (voy|ire|vamos|cuentes)|falto|faltare|me (la |las )?"
+                                         r"salt(o|are)|(en|pon\w*) pausa|paus(a|ala|alo|alas)|"
+                                         r"(vuelvo|si voy|si que voy) a)\b"),
     "pelis_pedir":            _AJENO_PIDE_DESCARGA,
     "series_pedir":           _AJENO_PIDE_DESCARGA,
     "jellyfin_reproducir":    re.compile(r"\b(reproduce|reproducela|reproducelo)\b|"
@@ -48858,6 +51348,12 @@ _AJENO_SI_LO_PIDES = {
                                          r"avisame si)\b"),
     "camaras_cuando":         re.compile(r"\b(cuando|si) (veas|ves|vea|aparezca|entre|llegue|"
                                          r"pase|detectes|detecte)\b"),
+    # Una condición Y algo que le pase a un aparato: «cuando puedas» o «si te parece» no bastan.
+    "casa_cuando":            re.compile(r"\b(cuando|si|segun|en cuanto|cada vez que|nada mas)\b"
+                                         r"[^.?!]{0,60}\b(abr[aei]\w*|abrir\w*|cierr\w+|cerrar\w*|"
+                                         r"enciend\w+|encender\w*|apag\w+|acab\w+|termin\w+|"
+                                         r"detect\w+|movimiento|supere?|pasa de|pase de|baja de|"
+                                         r"baje de|sube de|suba de|lleva|lleve|llegue a|empiece)\b"),
     # 2026-11-21: las manos del PC. Tras leer los botones de una web, pulsar o escribir solo
     # si lo dice él: rellenar es por donde saldría lo leído a un formulario ajeno.
     "pc_pulsar":              re.compile(r"\b(pulsa|pulsalo|pulsala|pulsale|dale|clica|clicka|"
@@ -48866,6 +51362,11 @@ _AJENO_SI_LO_PIDES = {
     "pc_rellenar":            re.compile(r"\b(rellena|rellenalo|rellenala|rellename|escribe|"
                                          r"escribelo|escribeme|pon|ponle|ponme|teclea|mete|"
                                          r"metele)\b"),
+    # Tras buscar precios en la web: el anuncio va a su chat y la venta, a su lista.
+    "preparar_anuncio":       re.compile(r"\b(anuncio|vend(e|er|o|eme|elo|ela|emelo|emela|amelo)|"
+                                         r"(a la|en) venta)\b"),
+    "actualizar_venta":       re.compile(r"\b(vend(i|ido|ida|idos|idas|io)|ya no (lo|la|los|las) vendo|"
+                                         r"(baja|sube|pon|deja)(lo|la|los|las|melo|mela)? a \d+)\b"),
     # Tachar de su lista lo que él dice que ya hizo. Solo toca la lista, no ningún mensaje.
     "whatsapp_pendiente_hecho": re.compile(r"\b(hecho|hecha|hechos|hechas|ya (lo|la|los|las) "
                                            r"(hice|he hecho|tengo)|tacha\w*|quita\w*|borra\w*|"
@@ -48964,6 +51465,16 @@ _PRESCINDIBLES_OPENAI = (
     "pelis_versiones", "series_versiones", "errores", "github_prs", "desplegar", "hablar_con_el_programador",
     "ver_proyectos", "encargar_proyecto", "anular_noche", "whatsapp_cancelar_programado",
     "caja_reiniciar", "caja_estado",
+    # 2026-12-23: hace sitio a `casa_cuando`. Los reflejos se aprueban con el botón del móvil.
+    "reflejo_activar",
+    # Las fotos con «véndeme esto» no pasan por aquí: van directas (`_ventas_atiende`).
+    "mis_ventas", "actualizar_venta", "preparar_anuncio",
+    # 2026-12-24: no bastaban. Con lo que hay encendido en caja quedaban 138, y las diez de
+    # más se cortaban por el final del registro: `crear_evento`, `editar_evento`, `crear_tarea`…
+    "reenviar_permiso", "respuesta_notificacion", "olvidar_reflejo", "mis_patrones",
+    "como_me_notas", "resumenes_buscar", "pelis_limpieza", "pelis_limpiar",
+    "llamada_grabacion", "pc_linea_tiempo", "pc_tabla", "pc_traza", "pc_diagrama",
+    "pc_dibujar", "pc_tutorial", "pc_cerrar_pizarras",
 )
 
 
@@ -49071,7 +51582,8 @@ def _jarvis_esquema() -> list:
         and (_caja_listo() or not h.get("requiere_caja"))
         and (_investigar_configurado() or not h.get("requiere_investigar"))
         and (_misiones_configurado() or not h.get("requiere_misiones"))
-        and (RECORDAR_CUANDO or not h.get("requiere_recordar_cuando"))]
+        and (RECORDAR_CUANDO or not h.get("requiere_recordar_cuando"))
+        and (VENTAS or not h.get("requiere_ventas"))]
 
 
 def _jarvis_confirma(herramienta: dict, argumentos: dict) -> bool:
@@ -49229,6 +51741,9 @@ _MCP_SERVIDOR_SOLO_LECTURA = {
     "trafico",
     # 2026-12-21: las plazas del parking de Deusto. Dos números, nada escrito por nadie.
     "parking_deusto",
+    # 2026-12-23: lo que tiene en venta. Títulos sin enlaces, teléfonos ni órdenes
+    # (`ventas.limpio`).
+    "mis_ventas",
 }
 # `buscar_documentos` y `leer_documento` se quedan fuera a propósito: traen texto escrito
 # por terceros (un PDF que te mandaron), y al otro lado de esta llamada hay una sesión con
@@ -49242,6 +51757,8 @@ _MCP_SERVIDOR_ACCIONES = {
     "recordarme", "recordarme_en_un_lugar", "recordarme_con_alguien", "cancelar_recordatorio",
     "poner_alarma", "cancelar_alarma",
     "dejame_dormir", "estoy_despierto", "posponer_alarma", "guardar_idea",
+    # 2026-12-24: «estos días no voy a clase». Se pidió por teléfono y se deshace igual.
+    "no_voy",
     "anadir_sesion_entrenamiento", "encender_pc", "apagar_pc", "suspender_pc",
     "casa_ordenar",
     # Hablar con el móvil desde la llamada (2026-10-11). Ninguna de las dos decide nada:
@@ -49290,9 +51807,14 @@ _MCP_SERVIDOR_ACCIONES = {
     "whatsapp_cancelar_programado",
     # 2026-11-08: vigilar una cámara de fuera un rato. Solo avisa al móvil.
     "camaras_vigilar",
+    # 2026-12-23: «vendí la bici por 80». Cambia su lista y cierra su tarea de venderla.
+    "actualizar_venta",
     # 2026-11-18: «cuando veas un coche en el garaje, haz…». Lo que hace es de una lista
     # cerrada, y lo de la casa que se confirma no se puede dejar preparado.
     "camaras_cuando",
+    # 2026-12-23: «según se abra la puerta del garaje, recuérdame…». Lo mismo, con los
+    # aparatos de Home Assistant. Se pidió por teléfono.
+    "casa_cuando",
 }
 # Las que se confirman, que por teléfono no tienen botón delante: se mandan al móvil con
 # uno (`_proponer_en_movil`, «Lo que se confirma en el móvil») y no se hacen hasta que lo
@@ -49352,6 +51874,12 @@ _MCP_NOTAS_SIN_SHELL = {
 }
 
 
+# Parche 61: contestar en cuanto acaba la herramienta, sin otra vuelta del modelo (~1,2 s).
+# La lógica, en `llamada.py` («El atajo»); quien lo dice, el puente (`atajo.js`). Con 0 el
+# modelo no ve el argumento y todo va como antes.
+TELEFONO_ATAJO = _flag("TELEFONO_ATAJO", "1")
+
+
 def _mcp_telefono_nombres(sin_shell: bool) -> frozenset:
     nombres = frozenset(_MCP_SERVIDOR_HERRAMIENTAS)
     if sin_shell:
@@ -49363,15 +51891,22 @@ def _mcp_servidor_tools_list(sin_shell: bool = False) -> list:
     """El catálogo que ve Jarvis-Claude: solo lo que está en la lista blanca."""
     nombres = _mcp_telefono_nombres(sin_shell)
     notas = {**_MCP_NOTAS_TELEFONO, **_MCP_NOTAS_SIN_SHELL} if sin_shell else _MCP_NOTAS_TELEFONO
+
+    def _se_confirma(nombre: str, h: dict) -> bool:
+        return nombre in _MCP_SERVIDOR_CONFIRMA_EN_MOVIL and bool(callable(h["confirmar"])
+                                                                  or h["confirmar"])
+
+    def _atajo(nombre: str, h: dict) -> dict:
+        """Parche 61: el argumento con el que se contesta sin otra vuelta del modelo."""
+        return (llamada_plus.atajo_parametro(nombre, _se_confirma(nombre, h))
+                if sin_shell and TELEFONO_ATAJO else {})
+
     return [{
         "name": nombre,
         # El aviso, solo en las que pueden quedarse propuestas: las que se volvieron
         # directas el 2026-11-08 siguen en `PREGUNTAS_ACCIONES` (los avisos las guardan
         # para su botón) y aquí se hacen al momento.
-        "description": h["descripcion"] + (_MCP_AVISO_MOVIL if nombre in
-                                           _MCP_SERVIDOR_CONFIRMA_EN_MOVIL
-                                           and (callable(h["confirmar"]) or h["confirmar"])
-                                           else "")
+        "description": h["descripcion"] + (_MCP_AVISO_MOVIL if _se_confirma(nombre, h) else "")
                        + notas.get(nombre, ""),
         "inputSchema": {
             "type": "object",
@@ -49380,7 +51915,7 @@ def _mcp_servidor_tools_list(sin_shell: bool = False) -> list:
             "properties": {p: {"type": info.get("type", "string"),
                                 "description": info.get("description", ""),
                                 **({"items": info["items"]} if "items" in info else {})}
-                           for p, info in h["parametros"].items()},
+                           for p, info in {**h["parametros"], **_atajo(nombre, h)}.items()},
             "required": h.get("obligatorios", []),
         },
         "annotations": {"readOnlyHint": nombre in _MCP_SERVIDOR_SOLO_LECTURA},
@@ -49394,7 +51929,8 @@ def _mcp_servidor_auth(request: Request, esperado: str = "") -> None:
 
 async def _mcp_servidor(request: Request, *, token: str, nombre_servidor: str,
                         herramientas, catalogo, al_confirmar, boca: str, al_usar=None,
-                        sanear=None, al_pedir=None, al_resultado=None, hay_ajeno=None):
+                        sanear=None, al_pedir=None, al_resultado=None, hay_ajeno=None,
+                        con_atajo: bool = False):
     """Servidor MCP (Streamable HTTP, JSON-RPC 2.0) de una de las sesiones de Claude
     Code que hablan con Jarvis. Un único endpoint POST: no hace falta streaming
     servidor→cliente, así que se responde siempre JSON directo (nunca SSE).
@@ -49405,6 +51941,7 @@ async def _mcp_servidor(request: Request, *, token: str, nombre_servidor: str,
     (`al_confirmar`, que devuelve el `result` o el `error` de JSON-RPC). `al_usar`, si
     viene, se entera de cada herramienta que se ha ejecutado de verdad. `al_pedir`, si
     viene, decide antes que nadie: lo que devuelve va al modelo y la herramienta no se usa.
+    `con_atajo` (parche 61): el modelo puede dejar dicho qué contestar si sale bien.
     Dos copias de
     este protocolo serían dos sitios donde arreglar el mismo fallo, y ya pasó con
     `/mcp/telefono` (`docs/BUGS_HISTORICOS.md`).
@@ -49466,6 +52003,8 @@ async def _mcp_servidor(request: Request, *, token: str, nombre_servidor: str,
             return {"jsonrpc": "2.0", "id": rpc_id,
                     "error": {"code": -32601,
                               "message": "Herramienta no disponible por aquí"}}
+        # Antes que nada: ni la frontera, ni la propuesta, ni la herramienta lo conocen.
+        atajo = llamada_plus.atajo_sacar(argumentos) if con_atajo else {}
         herramienta = _JARVIS_HERRAMIENTAS[nombre]
         negado = al_pedir and al_pedir(nombre, _jarvis_confirma(herramienta, argumentos))
         if negado:
@@ -49478,6 +52017,10 @@ async def _mcp_servidor(request: Request, *, token: str, nombre_servidor: str,
             # En un hilo, por lo mismo que `_despachar` abajo: en el teléfono, confirmar
             # es mandar la acción al móvil (Supabase, Graph y la notificación).
             confirmado = await asyncio.to_thread(al_confirmar, nombre, argumentos)
+            if con_atajo and "result" in confirmado:
+                trozo = confirmado["result"]["content"][0]
+                trozo["text"] = json.dumps(llamada_plus.atajo_poner(
+                    nombre, atajo, json.loads(trozo["text"])), ensure_ascii=False)
             return {"jsonrpc": "2.0", "id": rpc_id, **confirmado}
 
         def _despachar():
@@ -49501,6 +52044,8 @@ async def _mcp_servidor(request: Request, *, token: str, nombre_servidor: str,
             al_resultado(nombre, resultado)
         if al_usar:
             al_usar(nombre)
+        if con_atajo:
+            resultado = llamada_plus.atajo_poner(nombre, atajo, resultado)
         return {"jsonrpc": "2.0", "id": rpc_id,
                 "result": {"content": [{"type": "text",
                                          "text": json.dumps(resultado, ensure_ascii=False,
@@ -49510,13 +52055,15 @@ async def _mcp_servidor(request: Request, *, token: str, nombre_servidor: str,
             "error": {"code": -32601, "message": f"Método desconocido: {metodo}"}}
 
 
-def _mcp_telefono_sanear(nombre: str, argumentos: dict, resultado):
-    """Lo que vuelve a la sesión con shell, sin nombres de chat que haya escrito otro.
+def _mcp_telefono_sanear(nombre: str, argumentos: dict, resultado, sin_shell: bool = False):
+    """Lo que vuelve a la sesión del teléfono, sin nombres de chat que haya escrito otro.
 
     `whatsapp_chats` y `whatsapp_programados` traen el nombre que da el puente (el de
     perfil, si no está en tu agenda). Por teléfono se cambia por `_wa_nombre_seguro`; en un
-    grupo, por lo que TÚ dijiste al buscarlo («el grupo que encaja con «pádel»»), y solo si
-    hay varios, su nombre limpio para distinguirlos."""
+    grupo, y solo para la sesión vieja CON shell, por lo que TÚ dijiste al buscarlo («el grupo
+    que encaja con «pádel»»). La de ahora no tiene terminal y lee los mensajes enteros: ahí el
+    grupo va con su nombre limpio, que sin él Mikel no sabía cuál había encontrado (la llamada
+    del 2026-12-23: «hay un grupo que encaja con «X»»)."""
     if not isinstance(resultado, dict):
         return resultado
     if nombre == "whatsapp_chats":
@@ -49525,7 +52072,7 @@ def _mcp_telefono_sanear(nombre: str, argumentos: dict, resultado):
         filas = resultado.get("resultados") or []
         grupos = sum(1 for c in filas if c.get("grupo"))
         for c in filas:
-            if c.get("grupo") and pedido and grupos == 1:
+            if c.get("grupo") and pedido and grupos == 1 and not sin_shell:
                 c["nombre"] = f"el grupo que encaja con «{pedido}»"
             else:
                 c["nombre"] = _wa_nombre_seguro(c)
@@ -49614,8 +52161,8 @@ async def mcp_telefono(request: Request, llamada: str = ""):
         herramientas=lambda: _mcp_telefono_nombres(True),
         catalogo=lambda: _mcp_servidor_tools_list(sin_shell=True),
         al_confirmar=_mcp_telefono_confirmar, boca="telefono",
-        sanear=_mcp_telefono_sanear, al_pedir=_al_pedir,
-        al_resultado=_al_resultado_sin_shell, hay_ajeno=_hay_ajeno)
+        sanear=lambda *a: _mcp_telefono_sanear(*a, sin_shell=True), al_pedir=_al_pedir,
+        al_resultado=_al_resultado_sin_shell, hay_ajeno=_hay_ajeno, con_atajo=True)
 
 
 # Los turnos de cada llamada sin terminal: qué ha pedido él en su última frase y qué texto
@@ -52015,6 +54562,9 @@ _JARVIS_RELLENOS = {
     "leer_documento":     "Abro el documento.",
     "enviar_archivo":     "Se lo mando.",
     "podcast":            "Lo preparo.",
+    "preparar_anuncio":   "Le preparo el anuncio.",
+    "mis_ventas":         "Miro lo que tiene en venta.",
+    "actualizar_venta":   "Lo apunto.",
     "cumpleanos":         "Miro los cumpleaños.",
     "leer_briefing":      "Abro el briefing.",
     "crear_tarea":        "Voy con las tareas.",
@@ -52070,6 +54620,8 @@ _JARVIS_RELLENOS = {
     "camaras_vigilar":    "Me pongo a vigilar.",
     "camaras_detecciones": "Miro lo que han visto las cámaras.",
     "camaras_cuando":     "Lo dejo preparado.",
+    "casa_cuando":        "Lo dejo preparado.",
+    "no_voy":             "Lo tengo en cuenta.",
     "pelis_limpieza":     "Miro qué se puede borrar.",
     "crear_evento":       "Lo apunto.",
     "crear_tarea":        "Lo apunto.",
@@ -53254,7 +55806,7 @@ def _telegram_bajar(ruta: str, tope: int = 0) -> Optional[bytes]:
     return b"".join(trozos)
 
 
-def _telegram_nota(voz: dict) -> None:
+def _telegram_nota(voz: dict, m: Optional[dict] = None) -> None:
     """Una nota de voz: se baja (con tope), la transcribe el oído de jacobo (sin reserva de
     pago) y se contesta con voz, que es como le han hablado."""
     demasiado = "La nota es demasiado larga para mí, señor. Pártala en dos, si es tan amable."
@@ -53288,6 +55840,8 @@ def _telegram_nota(voz: dict) -> None:
         return
     if not texto:
         _telegram_mandar("No le he entendido nada en la nota, señor.")
+        return
+    if _ventas_atiende({**(m or {}), "text": texto}):
         return
     _telegram_turno(texto, voz=True)
 
@@ -53376,7 +55930,9 @@ def _telegram_atender(update: dict) -> None:
             return
         m = update.get("message") or {}
         if m.get("voice"):
-            _telegram_nota(m["voice"])
+            _telegram_nota(m["voice"], m)
+            return
+        if _ventas_atiende(m):
             return
         if m.get("photo") or m.get("document"):
             _telegram_adjunto(m)
@@ -53390,6 +55946,7 @@ def _telegram_atender(update: dict) -> None:
             _telegram_mandar("A su servicio, señor. Escríbame o mándeme una nota de voz.")
         elif orden == "/nuevo":
             _telegram_olvidar()
+            _ventas.olvidar()
             _telegram_mandar("Empezamos de cero, señor.")
         else:
             _telegram_turno(texto, voz=False)
@@ -53407,6 +55964,8 @@ def _telegram_atender(update: dict) -> None:
 def _telegram_lanzar(update: dict) -> None:
     """En segundo plano y en orden (un solo hilo). Los tests lo sustituyen por la llamada
     directa a `_telegram_atender`."""
+    if _ventas_album(update):
+        return
     _telegram_pool.submit(_telegram_atender, update)
 
 

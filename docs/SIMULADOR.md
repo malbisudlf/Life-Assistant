@@ -21,6 +21,7 @@ caso que se puede volver a pasar.
 | `simular.js` | El runner del simulador. Monta una copia del puente, el mundo falso, y pasa los casos |
 | `mundo.js` | El backend de mentira: el MCP del teléfono, el contexto al descolgar y la confirmación |
 | `hora-falsa.js` | El reloj de la copia del puente (`--hora`): las llamadas de madrugada son «de día» |
+| `estado.js` | La memoria del mundo falso: lo que se apunta queda apuntado, qué día es y qué se pregunta |
 | `oido.js` | Estropea la frase como la estropea el oído en el coche, siempre igual para el mismo caso |
 | `juez.js` | Qué tenía que pasar y si pasó. Sin modelo |
 | `casos.json` | Los casos versionados. **Todos inventados** |
@@ -83,6 +84,38 @@ diciembre, la mitad los fabricaba el simulador, no Jarvis:
 
 Lo comparado con noches anteriores a esa fecha no vale: el listón es otro.
 
+### El mundo se acuerda (2026-12-24)
+
+De los 8 fallos de las tres noches siguientes, los 8 los seguía fabricando el simulador. El peor:
+Jarvis pidió bien, tres veces, un aviso para el viernes 25, y el mundo le contestó las tres que lo
+apuntaba el sábado 26, porque la respuesta venía escrita de antes por quien inventó la llamada, que
+no sabía ni qué día era.
+
+- **Lo que guarda y lo que lista lo contesta `estado.js`** (recordatorios, alarmas, citas, tareas):
+  con lo que se le ha pedido y con la misma forma que el backend. Lo que traiga el caso para una
+  lista es lo que había antes de descolgar. Un `ok: false` puesto a propósito se respeta, y en un
+  caso escrito a mano manda lo escrito.
+- **Todos saben qué día y qué hora es**: quien inventa, quien habla y quien juzga.
+- **La pregunta es la de verdad** («¿Mando por WhatsApp a Ane: «No llego»?»), no «¿Lo hago?».
+- **`📖 LEER` se lee**: Codex escribe lo que oiría Mikel. Antes solo oía que venía un resultado, y
+  lo volvía a pedir.
+- **Lo que el caso no previó se inventa sobre la marcha** (`contestar`), cuadrando con lo demás, y
+  ese rato no cuenta como tiempo de Jarvis. Si no se puede, la llamada fallida **no vale**: no
+  suma ni como buena ni como mala, y se dice.
+- **El juez ve qué se oyó y con qué argumentos** se usó cada herramienta.
+
+Para medir un cambio **antes** de instalarlo, con los mismos casos:
+
+```bash
+node telefono/simulador/simular.js --rejugar ~/telefono-simulador/casos-improvisados.json \
+  --filtro 2026-12-24 --hora 2026-12-24T10:30 --repeticiones 2 --juzgar \
+  --runbook telefono/RUNBOOK.md --catalogo catalogo.json --puente ~/copia/claude-api-server --salida ~/tmp
+```
+
+`--rejugar` vuelve a improvisar lo que ya se inventó; `--hora` con fecha pone el reloj en aquel día;
+`--catalogo` es un `tools/list` en un fichero, para probar descripciones sin desplegar. Los casos
+fijos también se miden: `--casos` con un filtro de varios trozos separados por comas.
+
 **Lo que cuesta de verdad es Claude, no Codex.** Las frases de Mikel son cortas; quien
 contesta cada una es el Jarvis real, con la suscripción de Claude. Seis llamadas de hasta
 seis turnos son lo de una mañana de llamadas. Por eso el tope (`--max`, 15) sigue mandando,
@@ -100,7 +133,7 @@ node telefono/simulador/simular.js --modelo claude-haiku-5-5   # ¿aguanta otro 
 
 - **El cerebro es el de verdad.** Se lanza una copia del `server.js` del puente
   (`~/.claude-phone-cli/claude-api-server`) en otro puerto, con el mismo RUNBOOK
-  (`~/telefono-jarvis/CLAUDE.md`), el mismo modelo, la misma identidad y el **catálogo de
+  (`~/telefono-jarvis/CLAUDE.md`, o el de `--runbook`), el mismo modelo, la misma identidad y el **catálogo de
   herramientas real**, que se le pide al backend solo para leerlo (con `?llamada=`, como el
   puente: sin él faltan `vida_buscar`, `whatsapp_leer` y el resto de `_MCP_TELEFONO_LEER`). No se copia ni una línea
   de cómo se lanza Claude: si mañana cambia el puente, el simulador cambia con él.

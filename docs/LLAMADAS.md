@@ -147,7 +147,13 @@ Y **en clase no suena** (desde el 2026-10-05), en cualquier franja: con una clas
 calendario de clases en curso, estés donde conste que estás, `_telefono_puede_sonar`
 contesta que no, con el motivo «estás en clase hasta las HH:MM». La llamada no se aplaza, y
 el aviso espera al final de la clase. El calendario va con diez minutos de caché. Ver
-«Lugares» en `docs/JARVIS.md`.
+«Lugares» en `docs/JARVIS.md`. Desde el 2026-12-24 un examen de Outlook («Examen …») cuenta
+como clase, y un «Día no lectivo» o «Día festivo» no: la universidad los publica de 08:00 a
+19:00, y esos días el teléfono estaba mudo y los avisos retenidos hasta la noche.
+
+**Cómo acaba cada llamada** queda en `LLAMADAS_FIN_FICHERO` (con conversación, oída entera y
+colgada, colgada a medias, sin coger) y se ve en la pestaña Avisos de la zona dev y en el
+informe semanal. Colgar después de oírlo todo no es ignorarla: ya tenías la información.
 
 **La señal es la misma que ya usa el resumen diario**, sin inventar otra: el Atajo del
 cargador (`POST /despertar`), la alarma de respaldo confirmada y decirle a Jarvis «estoy

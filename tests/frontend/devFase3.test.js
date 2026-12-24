@@ -7,7 +7,7 @@
 import { describe, test, expect, vi, afterEach } from "vitest";
 
 import { diaLocal, diaDesplazado, resumenLinea, estadoAgente, estadoJob,
-         estadoMetrica, estadoFuente, estadoRegla, CARRILES } from "../../src/lib/dev";
+         estadoMetrica, estadoFuente, estadoRegla, textoLlamadas, CARRILES } from "../../src/lib/dev";
 
 afterEach(() => { vi.useRealTimers(); });
 
@@ -237,5 +237,16 @@ describe("estadoRegla", () => {
   test("una regla que acierta es verde", () => {
     const e = estadoRegla({ enviados: 5, utiles: 4, no_utiles: 0, sin_votar: 1, silenciada: false });
     expect(e.tono).toBe("green");
+  });
+
+  test("la que pregunta dice cuántas veces la contestas", () => {
+    const r = { enviados: 7, utiles: 0, no_utiles: 0, sin_votar: 7, pregunta: true };
+    expect(estadoRegla({ ...r, contestados: 0 }).texto).toBe("7 sin contestar ninguno");
+    expect(estadoRegla({ ...r, contestados: 2 })).toEqual({ tono: "green", texto: "2 de 7 contestados" });
+  });
+
+  test("las llamadas distinguen oírla entera de cortarla", () => {
+    expect(textoLlamadas({ oida: 2, a_medias: 1 })).toBe("2 oída entera · 1 colgada a medias");
+    expect(textoLlamadas(undefined)).toBe("");
   });
 });

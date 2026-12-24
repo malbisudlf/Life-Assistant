@@ -184,7 +184,7 @@ describe("las escrituras dicen si entraron", () => {
     const user = userEvent.setup();
     render(<Dashboard />);
     await user.click(await screen.findByText("+ Evento"));
-    await user.type(screen.getByPlaceholderText("Título"), "Dentista");
+    await user.type(await screen.findByPlaceholderText("Título"), "Dentista");
     await user.click(screen.getByRole("button", { name: "Crear" }));
     expect(await screen.findByText("Datos no válidos: La hora de fin es anterior a la de inicio")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Crear" })).toBeInTheDocument();

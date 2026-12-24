@@ -178,6 +178,25 @@ no suena.
 - **Solo toca lo que está `armada`.** Si ya está sonando, la marca no la calla: para eso
   está «Estoy despierto».
 
+### Una alarma, un día (2026-12-24)
+
+«La de las 8:30, quítala, pero solo mañana»: pedido cinco veces por teléfono en noviembre y
+diciembre. Cancelar la mataba para siempre, y «Déjame dormir» se llevaba también la que sí
+quería (Jarvis acababa saltándolas todas y volviendo a crear una). `dejame_dormir` acepta ahora
+`hora` y `dia` (`_alarma_saltar_dia`); sin ninguno hace lo de siempre, igual que el botón.
+
+- **Es la misma marca, `saltar`**, sin migración. Vale para una semanal aunque su próxima vez
+  sea antes: dicho el martes para el jueves, el rearme del miércoles **no borra** una marca de
+  más adelante (`_alarma_reprogramar`).
+- **Si a esa hora no suena ninguna, no toca nada** y devuelve las que hay ese día.
+- **Un día por alarma**: `saltar` es una fecha. Con otra ya puesta por delante, no la pisa y lo
+  dice.
+- **Contesta con las que siguen sonando** ese día (`ese_dia_suenan`).
+- **`poner_alarma` dice qué más suena ese día** (`ese_dia_tambien_suenan`), y con `solo_esta`
+  («mañana a las 6, y que no suene la de las 8:30») las salta. Por teléfono, si hay otra ese
+  día no vale el atajo del parche 61: tiene que decírselo.
+- `mis_alarmas` enseña el día saltado en `no_suena_el`.
+
 ### La que se pone sola: el entreno temprano
 
 Si en el calendario hay un evento cuyo título contiene `ALARMA_ENTRENO_TITULO` («entrenamiento

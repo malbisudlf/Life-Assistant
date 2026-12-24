@@ -110,6 +110,28 @@ Pedido el 2026-11-02.
 - Como mucho 50 pendientes y a un año vista. Lo resuelto (enviado, fallido, cancelado) se
   borra con la misma retención que los mensajes.
 
+### Al llegar a un sitio (2026-12-23)
+
+«Cuando llegue a casa, manda un WhatsApp al grupo y diles que ya he llegado.» Mikel lo pidió por
+teléfono y Jarvis contestó que no podía. Es `whatsapp_programar` con `lugar` (casa, gimnasio,
+uni) y `momento` (llegar o salir) en vez de fecha y hora: mismo «sí», misma lista, mismo cancelar.
+La lógica está en `backend/al_llegar.py` y el enganche en «Los de al llegar» de `main.py`.
+
+- **Cuándo sale**: a los dos minutos de constar allí, con un temporizador que arranca el aviso de
+  presencia de HA. No espera al lugar firme: ese día HA avisó a las 06:52:15 y el lugar firme
+  llegó a las 07:00. Dos minutos, y no cero, porque pasar por delante de casa no es llegar.
+- **Lo que no puede pasar es un «ya he llegado» sin haber llegado.** Un mensaje solo sale si antes
+  se le ha visto fuera (`armado`). Pedido estando ya en casa, o con el iPhone sin haber dicho aún
+  que salió, espera a la próxima vez, y Jarvis se lo dice al confirmarlo. Con el móvil sin señal
+  (`unavailable`, `unknown`) no se sabe dónde está, y no se arma ni sale nada.
+- **Pedido dos veces, sale uno.** El mismo texto al mismo chat y sitio no se apunta otra vez; con
+  otro texto sí, y se le dice que hay dos.
+- **Sale una vez.** Se marca en el fichero antes de mandarlo; si falla o se corta a medias no se
+  repite, se le avisa de que no consta. A las 24 horas caduca, y también se le dice.
+- **El texto no sale de caja**: vive en `WA_LLEGAR_FICHERO` (`/datos-wa/al_llegar.json`), y los
+  avisos dicen a quién, no qué. Mientras espera el «sí» está en la fila de la pregunta, como en
+  cualquier otro envío.
+
 ## Las reglas
 
 1. **El texto se queda en `caja`.** El puente lo guarda 30 días

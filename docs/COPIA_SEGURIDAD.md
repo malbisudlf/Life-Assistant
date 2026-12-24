@@ -37,6 +37,7 @@ Lo que hay en `TABLAS` (`scripts/copia_supabase.py`), que es la lista canónica:
 - `alarmas` — las alarmas de respaldo. Una que se repite es una sola fila que se rearma
   sola, escrita a mano como un recordatorio. Estuvo fuera hasta septiembre de 2026 sin
   que nadie lo decidiera: una restauración las habría borrado sin avisar.
+- `jarvis_ventas` — lo que tienes en venta y por cuánto se vendió (`docs/VENDER.md`).
 
 **Lo que NO se copia, y por qué:**
 

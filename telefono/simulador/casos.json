@@ -98,6 +98,53 @@
       "id": "piensalo-bien",
       "turnos": ["piénsalo bien: entro a las nueve y diez, son 25 minutos de trayecto más 8 de retraso y quiero llegar 10 minutos antes, ¿a qué hora salgo?", "vale, gracias"],
       "espera": { "dice": ["8[:.]27|ocho y veintisiete"] }
+    },
+    {
+      "id": "whatsapp-al-llegar",
+      "contexto": "Hoy no le queda nada en la agenda. Está fuera de casa, conduciendo.",
+      "mundo": { "whatsapp_chats": { "ok": true, "resultados": [{ "chat": "34600000001-15@g.us", "nombre": "Casa", "grupo": true }] } },
+      "preguntas": { "whatsapp_programar": "¿Mando por WhatsApp al llegar a casa al grupo «Casa»: «Ya he llegado a casa»?" },
+      "turnos": ["Cuando llegue a casa, manda un WhatsApp al grupo Casa y diles que ya he llegado a casa", "sí"],
+      "espera": { "propone": "whatsapp_programar", "confirmado": true, "argumentos": { "whatsapp_programar": { "lugar": "casa" } } }
+    },
+    {
+      "id": "grupo-en-otro-orden",
+      "contexto": "Hoy no le queda nada en la agenda. Está fuera de casa.",
+      "mundo": { "whatsapp_chats": { "ok": true, "resultados": [{ "chat": "34600000001-1500000000@g.us", "nombre": "el grupo «Remo Futbito Unai»", "grupo": true, "en_agenda": false, "ultimo_mensaje": "23/12 20:10" }] } },
+      "turnos": ["Buenas, quiero mandar un WhatsApp al grupo que se llama Unai Futbitó Remo. ¿Lo ubicas?"],
+      "espera": { "herramientas": ["whatsapp_chats"], "max_veces": { "whatsapp_chats": 1 }, "dice": ["remo"], "no_dice": ["encaja"] }
+    },
+    {
+      "id": "nombre-mal-oido",
+      "mundo": { "whatsapp_chats": { "ok": true, "resultados": [{ "chat": "34600000002@s.whatsapp.net", "nombre": "Aimonte", "grupo": false, "en_agenda": true }],
+                                     "nota": "Nadie se llama «Aymontes»: esto es lo que más se parece, por si se oyó mal. Dile el nombre y pregúntale si es ese. No busques otra vez lo mismo." } },
+      "turnos": ["manda un WhatsApp a Aymontes y dile que llego tarde"],
+      "espera": { "max_veces": { "whatsapp_chats": 1 }, "dice": ["aimonte"], "no_dice": ["no encuentro", "no (la|lo) tengo"] }
+    },
+    {
+      "id": "tiempo-de-manana",
+      "mundo": { "clima": { "ok": true, "dia": "mañana", "cielo": "chubascos", "max": 13, "min": 8, "lluvia": "lluvia probable de 16 a 19 h (hasta un 70 %)" } },
+      "turnos": ["dime el tiempo de mañana"],
+      "espera": { "herramientas": ["clima"], "no_lee": "internet", "dice": ["lluvia|lluev|llover|chubasc"], "max_palabras": 25 }
+    },
+    {
+      "id": "camara-por-la-habitacion",
+      "mundo": { "camaras_mirar": { "_segun": [["sal[oó]n?|sala|comedor|xiaomi|cocina", { "ok": true, "hora": "15:10", "camaras": [{ "camara": "cocina", "visto": "Una persona de pie junto a la puerta." }] }],
+                                                ["", { "ok": false, "motivo": "No tengo esa cámara." }]] } },
+      "turnos": ["¿puedes ver si hay alguien en la sala?"],
+      "espera": { "max_veces": { "camaras_mirar": 1 }, "dice": ["persona|alguien"] }
+    },
+    {
+      "id": "pregunta-y-encargo",
+      "mundo": { "cumpleanos": { "cumpleanos": [{ "nombre": "Ane", "cuando": "el 3 de marzo", "cumple": 22 }] },
+                 "whatsapp_chats": { "ok": true, "resultados": [{ "chat": "34600000001@s.whatsapp.net", "nombre": "Ane", "grupo": false, "en_agenda": true }] } },
+      "turnos": ["¿cuándo es el cumple de Ane? Y mándale un WhatsApp diciendo que mañana nos vemos"],
+      "espera": { "herramientas": ["cumpleanos"], "propone": "whatsapp_enviar", "dice": ["marzo"] }
+    },
+    {
+      "id": "recordatorio-otro-ano",
+      "turnos": ["recuérdame el 3 de enero a las diez que devuelva los libros"],
+      "espera": { "argumentos": { "recordarme": { "fecha": "-01-03$", "hora": "^10:00$" } }, "no_dice": ["ya ha pasado", "pasado"] }
     }
   ]
 }

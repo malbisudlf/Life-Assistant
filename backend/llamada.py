@@ -6,9 +6,12 @@ herramientas y ficheros) está en `main.py`, sección «LA LLAMADA, A MÁS».
 - **El lote** («tome nota»): varios encargos dictados de un tirón, un resumen y UN sí.
 - **El saludo**: qué decir al descolgar cuando se adivina a qué llama. Adivinar mal cuesta
   una frase; por eso cada motivo que falla varias veces seguidas se calla solo.
+- **El atajo** (parche 61): lo que se puede decir en cuanto acaba una herramienta, sin
+  esperar a que el modelo dé otra vuelta para redactarlo.
 """
 from __future__ import annotations
 
+import re
 from collections import Counter
 from datetime import datetime, timedelta
 from typing import Optional
@@ -198,3 +201,95 @@ def acierto(motivo: str, dicho: str, herramienta: Optional[str]) -> Optional[boo
     if herramienta:
         return herramienta in propias if propias else None
     return None
+
+
+# ── El atajo ──────────────────────────────────────────────────────────────────
+#
+# Un turno con herramienta son dos vueltas del modelo: decidir y redactar. La segunda cuesta
+# ~1,2-1,5 s (medido en 45 días de llamadas) y muchas veces lo que redacta ya se sabía: «De
+# acuerdo.» al proponer algo, o el «Hecho, señor: alarma a las seis.» que el modelo podía
+# haber escrito al pedir la herramienta. Aquí se decide cuándo vale decirlo ya; quien lo dice
+# es el puente (`claude-api-server/atajo.js`). Ver «El parche 61» en `telefono/PARCHES.md`.
+#
+# Quien sabe si con ESA herramienta queda atendido todo lo pedido es el modelo, no una regla
+# sobre la frase («abre el garaje y dime si llueve»), así que lo dice él en un argumento.
+ATAJO_FRASE = "decir_al_acabar"
+ATAJO_TODO  = "es_todo"
+# Las que se hacen al momento y cuyo resultado es solo que ha salido bien: lo que se dirá ya
+# se sabe al pedirlas. Fuera las que cuentan algo al volver (`dejame_dormir` dice qué alarmas
+# ha saltado; la casa y la tele, si la orden ha llegado).
+ATAJO_ACUSE = frozenset({
+    "crear_evento", "editar_evento", "borrar_evento", "crear_tarea",
+    "recordarme", "recordarme_en_un_lugar", "recordarme_con_alguien", "cancelar_recordatorio",
+    "poner_alarma", "cancelar_alarma", "guardar_idea", "recordar",
+    "anadir_sesion_entrenamiento",
+})
+# Las de mirar cuya respuesta es siempre la misma frase, que ya trae el resultado.
+ATAJO_LECTURA = frozenset({"parking_deusto"})
+ATAJO_FRASE_MAX = 240
+# Con cualquiera de estas en el resultado hay algo más que contar: que lo cuente el modelo.
+_ATAJO_PEROS = ("error", "motivo", "aviso", "sin_confirmar", "ya_estaba", "texto_ajeno",
+                # Otra alarma ese mismo día: hay que decírselo, por si la quiere quitar.
+                "ese_dia_tambien_suenan")
+_ATAJO_UUID = re.compile(r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
+# Las marcas que la llamada obedece (📖 LEER, ✅ CONFIRMAR…): en una frase no pintan nada.
+_ATAJO_MARCAS = re.compile(r"[🗣✅📖🎙🔊⏳🎭📞🎯⟦⟧]")
+_ATAJO_CONDICION = ("Solo si con esta herramienta queda atendido TODO lo que ha pedido en esta "
+                    "frase; si falta algo más por hacer, mirar o contar, no lo pongas.")
+
+
+def atajo_parametro(nombre: str, se_confirma: bool) -> dict:
+    """El argumento de más que ve el modelo en esta herramienta por teléfono, o {}."""
+    # Primero la frase: `editar_evento` y `borrar_evento` solo se confirman a veces.
+    if nombre in ATAJO_ACUSE:
+        return {ATAJO_FRASE: {"type": "string", "description":
+                              "Lo que se le dice en voz alta en cuanto salga bien, sin esperarte: "
+                              "«Hecho, señor: …», en menos de 20 palabras. " + _ATAJO_CONDICION}}
+    if se_confirma or nombre in ATAJO_LECTURA:
+        return {ATAJO_TODO: {"type": "boolean", "description":
+                             "true para que se le conteste al momento. " + _ATAJO_CONDICION}}
+    return {}
+
+
+def atajo_sacar(argumentos: dict) -> dict:
+    """Quita de `argumentos` lo del atajo (la herramienta no lo conoce) y lo devuelve."""
+    return {k: argumentos.pop(k) for k in (ATAJO_FRASE, ATAJO_TODO) if k in argumentos}
+
+
+def _atajo_frase(texto) -> str:
+    """La frase lista para decir, o "" si no vale (vacía, con marcas o demasiado larga)."""
+    limpia = " ".join(str(texto or "").split()) if isinstance(texto, str) else ""
+    if len(limpia) < 4 or len(limpia) > ATAJO_FRASE_MAX or _ATAJO_MARCAS.search(limpia):
+        return ""
+    return limpia
+
+
+def atajo_poner(nombre: str, pedido: dict, resultado):
+    """`resultado` con su `atajo` ({decir, confirmar?}) si se puede contestar ya; si no, igual.
+
+    Solo cuando ha salido bien del todo: con un pero, un error o una duda, la segunda vuelta
+    del modelo es la que lo cuenta. No toca el diccionario que le dan (puede ser el de una
+    copia en memoria)."""
+    if not isinstance(resultado, dict):
+        return resultado
+    # Nadie más puede ponerlo: lo que dice la llamada sale de aquí.
+    limpio = {k: v for k, v in resultado.items() if k != "atajo"}
+    if (not pedido or limpio.get("ok") is not True or limpio.get("hecho") is False
+            or any(limpio.get(k) for k in _ATAJO_PEROS)
+            # `recordarme_en_un_lugar` avisa así de lo que no va a cumplir, y `crear_tarea`,
+            # de que lo que quiere vender puede tener su anuncio.
+            or any(x in str(limpio.get("nota") or "") for x in ("Ojo", "Dile "))):
+        return limpio
+    frase = _atajo_frase(pedido.get(ATAJO_FRASE))
+    todo = str(pedido.get(ATAJO_TODO, "")).strip().lower() == "true"
+    if limpio.get("linea_para_la_llamada"):
+        pid = str(limpio.get("id") or "")
+        if (todo or frase) and _ATAJO_UUID.match(pid):
+            limpio["atajo"] = {"decir": "De acuerdo.", "confirmar": pid}
+    elif nombre in ATAJO_LECTURA:
+        suya = _atajo_frase(limpio.get("frase"))
+        if todo and suya:
+            limpio["atajo"] = {"decir": f"Señor, {suya[0].lower()}{suya[1:]}"}
+    elif nombre in ATAJO_ACUSE and frase:
+        limpio["atajo"] = {"decir": frase}
+    return limpio

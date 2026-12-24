@@ -12,7 +12,9 @@
  * **Nada de aquí sale de este proceso.** Es la razón de que exista: una llamada simulada
  * que dice «abre el garaje» o «dile a Ane que llego tarde» tiene que poder decir que sí
  * sin que se abra nada ni salga ningún mensaje. Las herramientas contestan lo que diga el
- * caso (`mundo`), y lo que no diga, un `{"ok": true}` que no significa nada.
+ * caso (`mundo`) y lo que guardan se queda guardado (`estado.js`). Lo que nadie ha previsto se
+ * lo inventa quien haga de Mikel (`inventar`), y si no hay quien, un `{"ok": true}` vacío que
+ * queda apuntado en `huecos`: con un mundo a medias, el fallo no es de Jarvis.
  *
  * El catálogo de herramientas SÍ es el de verdad (nombres, descripciones y parámetros):
  * lo pide `simular.js` al backend una vez, solo para leerlo, y se lo pasa aquí.
@@ -21,6 +23,7 @@
 
 const http = require('http');
 const crypto = require('crypto');
+const { crearEstado, describir, preguntaDe, GUARDAN, LISTAS } = require('./estado');
 
 // Las que el backend no hace sin un sí (ver «Qué pide permiso» en docs/JARVIS.md y el
 // final de telefono/RUNBOOK.md). Un caso puede cambiarlas con `se_confirma`.
@@ -32,7 +35,7 @@ const SE_CONFIRMAN = ['whatsapp_enviar', 'whatsapp_programar', 'encargos_lote', 
 const NOTA_PROPUESTA =
   'NO está hecho. Pon linea_para_la_llamada tal cual en tu respuesta: la llamada se lo ' +
   'pregunta en una frase y él contesta sí o no hablando. En VOICE_RESPONSE di SOLO «De ' +
-  'acuerdo.»: no repitas lo que se hará ni le pidas que confirme, que eso ya lo dice la ' +
+  'acuerdo.» (si en la misma frase preguntaba otra cosa, la respuesta a eso antes): no repitas lo que se hará ni le pidas que confirme, que eso ya lo dice la ' +
   'llamada. Un sí hablado vale, no le mandes al móvil. Tú no confirmas nada.';
 
 const CONTEXTO_POR_DEFECTO =
@@ -43,6 +46,35 @@ const CONTEXTO_POR_DEFECTO =
 // leía «no le queda nada» al descolgar y luego otra cosa en la herramienta, y dudaba en alto.
 const CONTEXTO_IMPROVISADA =
   'La agenda, las tareas y el tiempo no se han podido mirar al descolgar: míralo con sus herramientas.';
+
+/**
+ * El atajo del parche 61, como `atajo_sacar` y `atajo_poner` de backend/llamada.py: lo que se
+ * dice en cuanto acaba la herramienta. Si cambia allí, cambia aquí. Los argumentos los trae el
+ * catálogo de verdad; con un backend anterior no los hay y esto no hace nada.
+ */
+function sacarAtajo(args) {
+  const pedido = {};
+  ['decir_al_acabar', 'es_todo'].forEach(function (k) {
+    if (k in args) { pedido[k] = args[k]; delete args[k]; }
+  });
+  return pedido;
+}
+
+function ponerAtajo(nombre, pedido, resultado) {
+  if (!resultado || typeof resultado !== 'object' || resultado.ok !== true || resultado.hecho === false ||
+      ['error', 'motivo', 'aviso', 'sin_confirmar', 'ya_estaba'].some(function (k) { return resultado[k]; })) return resultado;
+  const todo = String(pedido.es_todo) === 'true';
+  let atajo = null;
+  if (resultado.linea_para_la_llamada) {
+    if (todo || pedido.decir_al_acabar) atajo = { decir: 'De acuerdo.', confirmar: resultado.id };
+  } else if (nombre === 'parking_deusto') {
+    const f = String(resultado.frase || '');
+    if (todo && f) atajo = { decir: 'Señor, ' + f.charAt(0).toLowerCase() + f.slice(1) };
+  } else if (typeof pedido.decir_al_acabar === 'string' && pedido.decir_al_acabar.trim()) {
+    atajo = { decir: pedido.decir_al_acabar.trim() };
+  }
+  return atajo ? Object.assign({}, resultado, { atajo: atajo }) : resultado;
+}
 
 function leerCuerpo(req) {
   return new Promise(function (resolve) {
@@ -58,22 +90,35 @@ function leerCuerpo(req) {
 
 function crearMundo(opciones) {
   const catalogo = (opciones && opciones.catalogo) || [];
+  const ahora = (opciones && opciones.ahora) || Date.now;      // el reloj de la llamada (`--hora`)
+  const inventar = (opciones && opciones.inventar) || null;    // (caso, nombre, args, llamadas) → objeto
   let caso = {};
   let llamadas = [];        // { nombre, args }
   let propuestas = {};      // id → { herramienta, args, frase, respuesta }
   let desconocidas = [];    // rutas que nadie esperaba: algo que el simulador no cubre
+  let huecos = [];          // herramientas a las que el mundo no supo qué contestar
+  let esperaMs = 0;         // lo que tardó en inventarse el mundo: no es tiempo de Jarvis
+  let estado = crearEstado({}, ahora);
 
   function poner(nuevo) {
     caso = nuevo || {};
     llamadas = [];
     propuestas = {};
     desconocidas = [];
+    huecos = [];
+    esperaMs = 0;
+    estado = crearEstado(caso.mundo, ahora);
   }
 
   /** Lo que contesta una herramienta. Devuelve { resultado, error }. */
   function usar(nombre, args) {
     llamadas.push({ nombre: nombre, args: args });
-    const preparado = (caso.mundo || {})[nombre];
+    let preparado = (caso.mundo || {})[nombre];
+    // «Según lo que pida»: [[patrón sobre los argumentos, respuesta], …], y gana el primero.
+    if (preparado && Array.isArray(preparado._segun)) {
+      const pedido = JSON.stringify(args || {});
+      preparado = (preparado._segun.find(function (x) { return new RegExp(x[0], 'i').test(pedido); }) || [])[1];
+    }
     if (preparado && typeof preparado === 'object' && preparado._error) {
       return { error: String(preparado._error) };
     }
@@ -82,17 +127,43 @@ function crearMundo(opciones) {
     const confirman = caso.se_confirma || SE_CONFIRMAN;
     if (confirman.indexOf(nombre) >= 0) {
       const id = crypto.randomUUID();
-      const frase = ((caso.frases || {})[nombre]) || (nombre + ' ' + JSON.stringify(args));
+      const frase = ((caso.frases || {})[nombre]) || describir(nombre, args, caso.mundo, estado.hoy()) ||
+                    (nombre + ' ' + JSON.stringify(args));
       propuestas[id] = { herramienta: nombre, args: args, frase: frase, respuesta: null };
       return { resultado: { ok: true, estado: 'pendiente_en_el_movil', id: id, canal: 'ninguno',
                             lo_que_se_hara: frase, linea_para_la_llamada: '✅ CONFIRMAR: ' + id,
                             nota: NOTA_PROPUESTA } };
     }
-    if (preparado !== undefined) return { resultado: preparado };
-    return { resultado: { ok: true } };
+    // En un caso escrito a mano manda lo escrito. En uno improvisado, lo que guarda y lo que
+    // lista lo contesta la memoria del mundo: quien lo inventó no sabía qué iba a pedir Jarvis.
+    // Un «no se ha podido» sí se respeta: es a propósito.
+    const adrede = preparado && typeof preparado === 'object' && preparado.ok === false;
+    const deMemoria = GUARDAN.indexOf(nombre) >= 0 || nombre in LISTAS;
+    if (preparado !== undefined && (adrede || !(caso.objetivo && deMemoria))) return { resultado: preparado };
+    if (deMemoria) return { resultado: estado.usar(nombre, args) };
+    return { resultado: { ok: true }, hueco: true };
   }
 
-  function rpc(cuerpo) {
+  /** Lo mismo, y a lo que el caso no previó le busca una respuesta que cuadre con lo demás. */
+  async function usarOInventar(nombre, args) {
+    const r = usar(nombre, args);
+    if (!r.hueco || !caso.objetivo) return r;
+    if (inventar) {
+      const t0 = Date.now();
+      try {
+        const resultado = await inventar(caso, nombre, args, llamadas);
+        if (resultado && typeof resultado === 'object') {
+          // Se queda para el resto de la llamada: la misma pregunta, la misma respuesta.
+          caso = Object.assign({}, caso, { mundo: Object.assign({}, caso.mundo, { [nombre]: resultado }) });
+          return { resultado: resultado };
+        }
+      } catch { /* sin quien lo invente: un hueco */ } finally { esperaMs += Date.now() - t0; }
+    }
+    huecos.push(nombre);
+    return r;
+  }
+
+  async function rpc(cuerpo) {
     const id = cuerpo.id;
     const metodo = cuerpo.method;
     if (metodo === 'initialize') {
@@ -112,11 +183,12 @@ function crearMundo(opciones) {
       if (catalogo.length && !catalogo.some(function (h) { return h.name === nombre; })) {
         return { json: { jsonrpc: '2.0', id: id, error: { code: -32602, message: 'Herramienta desconocida: ' + nombre } } };
       }
-      const r = usar(nombre, args);
+      const pedido = sacarAtajo(args);
+      const r = await usarOInventar(nombre, args);
       if (r.error) {
         return { json: { jsonrpc: '2.0', id: id, result: { isError: true, content: [{ type: 'text', text: r.error }] } } };
       }
-      return { json: { jsonrpc: '2.0', id: id, result: { content: [{ type: 'text', text: JSON.stringify(r.resultado) }] } } };
+      return { json: { jsonrpc: '2.0', id: id, result: { content: [{ type: 'text', text: JSON.stringify(ponerAtajo(nombre, pedido, r.resultado)) }] } } };
     }
     return { json: { jsonrpc: '2.0', id: id, error: { code: -32601, message: 'Método desconocido: ' + metodo } } };
   }
@@ -128,7 +200,7 @@ function crearMundo(opciones) {
       res.end(json === undefined ? '' : JSON.stringify(json));
     }
     if (ruta === '/mcp/telefono' && req.method === 'POST') {
-      const r = rpc(await leerCuerpo(req));
+      const r = await rpc(await leerCuerpo(req));
       return responder(r.estado || 200, r.json, r.cabeceras);
     }
     if (ruta === '/mcp/telefono') return responder(405, { error: 'solo POST' });
@@ -146,10 +218,14 @@ function crearMundo(opciones) {
       const p = propuestas[m[1]];
       if (!p) return responder(200, { ok: false, motivo: 'Esa propuesta no existe.', frase: 'Esa propuesta no existe.' });
       if (req.method === 'GET') {
-        return responder(200, { ok: true, frase: p.frase, pregunta: (caso.preguntas || {})[p.herramienta] || '¿Lo hago?' });
+        return responder(200, { ok: true, frase: p.frase,
+          pregunta: (caso.preguntas || {})[p.herramienta] || preguntaDe(p.herramienta, p.frase) || '¿Lo hago?' });
       }
       const cuerpo = await leerCuerpo(req);
       p.respuesta = cuerpo.respuesta === 'si' ? 'si' : 'no';
+      if (p.respuesta === 'si' && p.herramienta === 'whatsapp_programar') {
+        estado.guardar('programados', Object.assign({ id: m[1], estado: 'pendiente' }, p.args));
+      }
       return responder(200, { ok: true, hecho: true, frase: p.respuesta === 'si' ? 'Hecho.' : 'Vale, no lo hago.' });
     }
     desconocidas.push(req.method + ' ' + ruta);
@@ -170,6 +246,10 @@ function crearMundo(opciones) {
     llamadas: function () { return llamadas.slice(); },
     propuestas: function () { return Object.keys(propuestas).map(function (id) { return Object.assign({ id: id }, propuestas[id]); }); },
     desconocidas: function () { return desconocidas.slice(); },
+    huecos: function () { return huecos.slice(); },
+    /** Cuánto se ha tardado en inventar desde la última vez que se preguntó. */
+    espera: function () { const ms = esperaMs; esperaMs = 0; return ms; },
+    mundoDe: function () { return caso.mundo || {}; },
     escuchar: function () {
       return new Promise(function (resolve, reject) {
         servidor.once('error', reject);

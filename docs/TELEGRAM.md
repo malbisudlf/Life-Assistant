@@ -265,6 +265,11 @@ turno destila igual que en el chat.
   `TELEGRAM_ARCHIVO_MAX_MB`, se queda en el enlace. Funciona desde cualquier boca (por
   teléfono: «mándame el DNI por Telegram»).
 
+- **«Véndeme esto»** (2026-12-23, con `VENTAS=1`): en el pie de las fotos, contestando a
+  ellas o detrás, y vuelve el anuncio hecho en vez de una descripción. Ver `docs/VENDER.md`.
+  Con `VENTAS=1` las fotos de un álbum, que Telegram manda en mensajes sueltos, esperan
+  1,5 s a estar todas; si no va de vender, cada una sigue como siempre.
+
 ### El pódcast de la mañana (2026-12-09)
 
 Cada mañana le llegan a su chat unos cinco minutos de audio con la voz de Jarvis (la de

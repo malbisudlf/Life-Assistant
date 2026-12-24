@@ -380,6 +380,21 @@
   que el uso del reloj) y la última escritura de cada cliente.
 
 
+- **Cuánto tarda y qué se repite: `GET /dev/rendimiento`** (JWT). Cuentas en memoria desde el
+  arranque (`backend/medidor.py`): cada ruta por su plantilla, cada llamada de salida (por
+  tabla de Supabase, recurso de Graph o host; nunca la URL, que en Telegram lleva el token) y
+  cada paso del tick. Una vez al día deja tres líneas «Rendimiento, …» en el registro del
+  contenedor. Míralo antes de optimizar nada: hasta el 24/12/2026 el registro solo decía lo
+  que pasaba de 8 s y las latencias había que deducirlas.
+- **Graph, como mucho cuatro a la vez** (`_graph_turnos`, en la sesión): es el límite por
+  buzón de Microsoft. La agenda pide sus calendarios en paralelo con `_graph_a_la_vez`, que
+  entrega las respuestas en orden para que el error que sale sea el de siempre.
+- **Quien guarde una copia de la agenda guarda `_agenda_gen` con ella** (leído ANTES de
+  preguntar) y no la usa si ha cambiado. El número sube solo en la sesión `http` con cada
+  escritura en un calendario, también si falló. Lo usan `/ha/events/soon` (copia de 3 min,
+  que se vuelve a comprobar antes de anunciar algo) y el contexto de la llamada. **La agenda
+  del dashboard no se copia**: lo que cambias desde el iPhone el backend no lo sabe.
+
 - **Peticiones a Supabase en paralelo**: cuando dos consultas no dependen entre sí
   (`/training/summary` pide el último pago y las sesiones a la vez con
   `ThreadPoolExecutor`), lánzalas en paralelo en vez de en serie — se ejecuta en cada

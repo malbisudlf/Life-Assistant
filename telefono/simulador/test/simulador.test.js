@@ -53,14 +53,14 @@ test('mundo: una herramienta que se confirma no hace nada, propone', function ()
   assert.deepStrictEqual(m.propuestas().map(function (p) { return [p.herramienta, p.respuesta]; }), [['garaje', null]]);
 });
 
-test('mundo: contesta lo que diga el caso, un error si lo pide, y ok si no dice nada', function () {
+test('mundo: contesta lo que diga el caso, un error si lo pide, y ok si no dice nada', async function () {
   const m = crearMundo({ catalogo: CATALOGO });
   m.poner({ mundo: { agenda: { _error: 'Outlook no responde.' } } });
   assert.deepStrictEqual(m.usar('agenda', {}), { error: 'Outlook no responde.' });
-  assert.deepStrictEqual(m.usar('recordarme', { texto: 'x' }), { resultado: { ok: true } });
-  const fuera = m.rpc({ id: 1, method: 'tools/call', params: { name: 'desplegar', arguments: {} } });
+  assert.deepStrictEqual(m.usar('garaje_de_mentira', {}), { resultado: { ok: true }, hueco: true });
+  const fuera = await m.rpc({ id: 1, method: 'tools/call', params: { name: 'desplegar', arguments: {} } });
   assert.strictEqual(fuera.json.error.code, -32602);
-  assert.deepStrictEqual(m.llamadas().map(function (l) { return l.nombre; }), ['agenda', 'recordarme']);
+  assert.deepStrictEqual(m.llamadas().map(function (l) { return l.nombre; }), ['agenda', 'garaje_de_mentira']);
 });
 
 test('mundo: por HTTP habla MCP y sirve el contexto y la confirmación', async function () {
@@ -214,6 +214,7 @@ test('la hora de la llamada: el reloj del puente se mueve, y solo el suyo', func
   assert.strictEqual(desfaseHasta('10:30', ahora), (6 * 60 + 50) * 60000);
   assert.strictEqual(desfaseHasta('01:00', ahora), -160 * 60000);
   assert.strictEqual(desfaseHasta('', ahora), 0);
+  assert.strictEqual(desfaseHasta('2026-12-19T03:40', ahora), -2 * 86400000);
   assert.throws(function () { desfaseHasta('25:00', ahora); }, /HH:MM/);
 
   const { execFileSync } = require('child_process');
@@ -231,4 +232,18 @@ test('lo que se confirma se propone aunque el caso traiga su respuesta', functio
   m.poner({ mundo: { whatsapp_enviar: { enviado: true }, clima: { lluvia: 'no' } } });
   assert.match(m.usar('whatsapp_enviar', {}).resultado.linea_para_la_llamada, /CONFIRMAR/);
   assert.deepStrictEqual(m.usar('clima', {}).resultado, { lluvia: 'no' });
+});
+
+test('mundo: el atajo del parche 61, como el backend: solo si ha salido bien y era lo único', async function () {
+  const mundo = crearMundo({ catalogo: [] });
+  mundo.poner({ mundo: { recordarme: { ok: false, motivo: 'Esa hora ya ha pasado' } } });
+  const usar = async function (name, args) {
+    return JSON.parse((await mundo.rpc({ id: 1, method: 'tools/call', params: { name: name, arguments: args } })).json.result.content[0].text);
+  };
+  assert.deepStrictEqual((await usar('poner_alarma', { fecha: '2099-01-02', hora: '06:00', decir_al_acabar: 'Hecho, señor.' })).atajo, { decir: 'Hecho, señor.' });
+  assert.deepStrictEqual(mundo.llamadas()[0].args, { fecha: '2099-01-02', hora: '06:00' });
+  const g = await usar('garaje', { accion: 'abrir', es_todo: true });
+  assert.deepStrictEqual(g.atajo, { decir: 'De acuerdo.', confirmar: g.id });
+  assert.strictEqual((await usar('garaje', { accion: 'abrir' })).atajo, undefined);
+  assert.strictEqual((await usar('recordarme', { decir_al_acabar: 'Hecho, señor.' })).atajo, undefined);
 });

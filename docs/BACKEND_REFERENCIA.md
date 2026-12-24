@@ -256,7 +256,7 @@ de intentarlo lo automático tras un rechazo de la credencial; ver `docs/BRIEF.m
 `JARVIS_MAX_REQUESTS`, `JARVIS_WINDOW_SECONDS`, `PC_AGENT_ID`, `JARVIS_REPO`, `JARVIS_WEB`,
 `JARVIS_WEB_RESULTADOS`, `JARVIS_WEB_MAX_BYTES`, `JARVIS_WEB_MAX_TEXTO`,
 `TAVILY_API_KEY`, `BRAVE_API_KEY`, `JARVIS_MAX_RECUERDOS`, `JARVIS_RECUERDO_MAX`,
-`JARVIS_MCP_SERVERS`, `JARVIS_MCP_MAX_TEXTO`, `CASA_ORDEN_TTL`,
+`JARVIS_MCP_SERVERS`, `JARVIS_MCP_MAX_TEXTO`, `CASA_ORDEN_TTL`, `CASA_CUANDO_CADA_SEG`,
 `JARVIS_DESTILAR`, `JARVIS_DESTILAR_DESDE`, `JARVIS_DESTILAR_MINUTOS`,
 `JARVIS_PROACTIVO`, `JARVIS_PROACTIVO_HORA`, `JARVIS_PROACTIVO_SIN_ENTRENO`,
 `VIGILANTE`, `VIGILANTE_CADA_MIN`, `VIGILANTE_MIN_ERRORES`, `VIGILANTE_VENTANA_DIAS`,
@@ -285,6 +285,7 @@ pedida al móvil — ver «La ubicación, al momento» en `docs/JARVIS.md`),
 `GIMNASIO_SESION_HORAS`, `SALIR_YA_ESTAS_MIN`, `VUELTA_CASA_ENTIDADES`, `VUELTA_CASA_PC`
 (los lugares — ver «Lugares» en `docs/JARVIS.md`), `RECORDAR_CUANDO`,
 `RECORDAR_CADA_VEZ_HORAS` (los recordatorios por sitio o por persona, ídem),
+`VENTAS`, `VENTAS_DIAS` (de unas fotos a un anuncio — ver `docs/VENDER.md`),
 `RELOJ_AVISO`, `RELOJ_AVISO_HORA`, `RELOJ_AVISO_NOCHES`,
 `AVISOS_MOVIL`, `AVISO_MOVIL_VIVO`, `AVISO_MOVIL_RESCATE`,
 `INGESTA_VIGILAR`, `INGESTA_AVISO_HORAS`, `INGESTA_CORREO_HORAS`, `INGESTA_VIGILA_CADA_MIN`,
@@ -299,6 +300,11 @@ economía y del Financial Times, el término del día y el clima del resumen —
 `BRIEF_PREMORTEM`, `PREMORTEM_TRAYECTOS_MAX`, `PREMORTEM_BATERIAS` (el pre-mortem del
 día: la sección del correo, apagada por defecto, los trayectos que se miden con Maps y
 las baterías que cuentan — ver `docs/PREMORTEM.md`),
+`PARKING_MUESTREO`, `PARKING_FICHERO`, `PARKING_SIN_CLASE` (el pronóstico del parking de
+Deusto: si se mira el marcador, dónde se guardan las muestras y los días sin clase del
+curso — ver «El parking de Deusto» en `docs/JARVIS.md`),
+`AUSENCIAS_FICHERO` (dónde se guarda a qué clases o citas ha dicho que no va — ver «No voy»
+en `docs/JARVIS.md`),
 `RUTINA_FIRE_URL`, `RUTINA_FIRE_TOKEN`, `BRIEF_RUTINA_DESDE`, `RUTINA_BETA`,
 `REVISION_TOKEN`, `ARREGLO_FIRE_URL`, `ARREGLO_FIRE_TOKEN` (la revisión nocturna
 accionable: sin ellas, el issue de la noche sigue saliendo pero no avisa ni se puede
@@ -353,6 +359,7 @@ compositor, en fracción de pantalla; `agent.py --posicion` los mide),
 | `GET /gasto?dias=` | JWT | Lo que ha costado el modelo, agregado por boca y por modelo, con el % cacheado y los modelos sin tarifa |
 | `GET /dev/ideas` · `POST` · `PATCH /dev/ideas/{id}` · `DELETE` | JWT | La checklist de la zona dev (`ideas_dev`). Ver `docs/ZONA_DEV.md` |
 | `GET /dev/despliegue?frontend=` | JWT | Qué código corre en cada sitio: el sha del backend (el fichero `VERSION` junto a `main.py`, que escribe `desplegar.sh`; la clave de la respuesta aún se llama `green`), el último commit de `main` y cuántos commits le faltan a cada uno. `frontend` es el sha que el bundle lleva horneado; se valida como sha antes de ir a la URL de GitHub. **No despliega nada** |
+| `GET /dev/rendimiento` | JWT | Qué tarda y qué se repite desde el arranque: `rutas`, `salidas` (por tabla, recurso o host, sin URLs) y `tick`, con veces, mediana, p95, máximo y tiempo total. En memoria (`backend/medidor.py`) |
 | `GET /dev/crons` | JWT | Todo lo que corre solo: el último run de cada workflow programado, los últimos envíos del resumen y del informe, las averías abiertas del vigilante y cuándo sondeó por última vez cada máquina |
 | `GET /dev/bd` | JWT | Filas por tabla (cuenta exacta, sin traerlas) y qué migraciones están aplicadas: cruza `supabase/migrations/` según GitHub con la tabla `migraciones_aplicadas` |
 | `GET /dev/config` | JWT | Qué funcionalidades tienen su configuración completa y cuáles no, con la misma lista que `check_config.py`, más la sesión de Microsoft. **Nunca devuelve el valor de una variable** |

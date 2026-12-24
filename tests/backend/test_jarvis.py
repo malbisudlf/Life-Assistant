@@ -457,6 +457,8 @@ class TestJarvisDespachador:
         # Y WhatsApp, sin el puente de caja.
         monkeypatch.setattr(main, "WHATSAPP_PUENTE_URL", "http://whatsapp:8090")
         monkeypatch.setattr(main, "WHATSAPP_PUENTE_TOKEN", "x" * 32)
+        # Y los anuncios de lo que vende, que nacen apagados.
+        monkeypatch.setattr(main, "VENTAS", True)
         # Y las llamadas a otras personas, que nacen apagadas.
         monkeypatch.setattr(main, "TERCEROS_LLAMADAS", True)
         monkeypatch.setattr(main, "TELEFONO_URL", "http://voz.test:3000")
@@ -1373,23 +1375,22 @@ class TestMotivosProactivos:
                                            "importe_pendiente": 32.0})
         assert main._motivos_proactivos(self._ahora()) == []
 
-    def test_los_dias_sin_entrenar(self, monkeypatch):
+    def test_los_dias_sin_entrenar_no_se_dicen_aqui(self, monkeypatch):
+        """Los dice `hueco_entreno` a las 21:30, con la hora libre de mañana. Aquí eran un
+        reproche a las 19:00 que se repetía esa misma noche o dejaba de ser verdad."""
         monkeypatch.setattr(main, "_ultimo_envio_entrenos", main.time.time())
         self._fuentes(monkeypatch, salud={"ultimo_entreno": {"fecha": "2026-08-07", "dias": 4}})
-        assert any("4 días desde el último entreno" in m for m in main._motivos_proactivos(self._ahora()))
-
-    def test_con_los_entrenos_atrasados_no_se_regaña(self, monkeypatch):
-        """El 2026-10-12: entrenaste por la tarde, el móvil no lo mandó hasta medianoche y
-        a las 19:00 te dijo que llevabas cuatro días sin entrenar."""
-        monkeypatch.setattr(main, "_ultimo_envio_entrenos",
-                            main.time.time() - (main.ENTRENOS_FRESCOS_HORAS + 1) * 3600)
-        self._fuentes(monkeypatch, salud={"ultimo_entreno": {"fecha": "2026-08-07", "dias": 4}})
         assert main._motivos_proactivos(self._ahora()) == []
 
-    def test_sin_historico_de_entrenos_no_se_regaña(self, monkeypatch):
-        """Sin histórico no se sabe si es una racha o es que el Watch nunca los registró."""
-        self._fuentes(monkeypatch, salud={})
-        assert main._motivos_proactivos(self._ahora()) == []
+    def test_la_entrega_de_manana_que_ya_dijo_moodle_no_se_repite(self, monkeypatch):
+        from datetime import datetime, timedelta
+        dia = lambda n: (datetime.now(main.LOCAL_TZ) + timedelta(days=n)).strftime("%Y-%m-%dT12:00:00Z")
+        monkeypatch.setattr(main, "_moodle_vence_dicho", lambda ev: True)
+        self._fuentes(monkeypatch, eventos=[
+            {"title": f"{main.ENTREGAS_MARKER} Mañana (2026-27 Redes (es)(31))", "start": dia(1)},
+            {"title": f"{main.ENTREGAS_MARKER} Hoy (2026-27 Redes (es)(31))", "start": dia(0)},
+            {"title": f"{main.ENTREGAS_MARKER} NOTA EXAMEN ORDINARIA", "start": dia(0)}])
+        assert main._motivos_proactivos(self._ahora()) == ["Entrega 'Hoy, de Redes' hoy."]
 
     def test_el_reloj_no_entra_aqui(self, monkeypatch):
         """Ya tiene su propio aviso: dos correos por lo mismo es la forma más rápida de

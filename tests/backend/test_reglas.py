@@ -379,6 +379,12 @@ class TestMadrugon(_Reglas):
         assert self._caso(monkeypatch, (7, 0), (0, 30)) == 1
         assert "a las 22:30" in self._apuntados(mock_requests)[0]["texto"]
 
+    def test_si_ya_salio_el_de_la_alarma_sobra(self, monkeypatch, mock_requests):
+        monkeypatch.setitem(main._alarma_tarde_avisada, "dia", "2026-08-18")
+        assert self._caso(monkeypatch, (7, 0), (0, 30)) == 0
+        assert [n for n, _ in main._REGLAS].index("alarma_tarde") < \
+            [n for n, _ in main._REGLAS].index("madrugon")
+
     def test_un_habito_temprano_no_avisa_con_recomendada_antes_de_medianoche(
             self, monkeypatch, mock_requests):
         assert self._caso(monkeypatch, (7, 0), (23, 0)) == 0

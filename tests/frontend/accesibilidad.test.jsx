@@ -62,7 +62,8 @@ describe("accesibilidad del dashboard", () => {
     const user = await montar();
     await user.click(screen.getByRole("button", { name: "Ajustes" }));
 
-    const jarvis = screen.getByRole("checkbox", { name: "Mostrar Jarvis" });
+    // La ventana llega en su propio trozo: puede no estar en el mismo toque.
+    const jarvis = await screen.findByRole("checkbox", { name: "Mostrar Jarvis" });
     expect(jarvis).toBeChecked();
     // Los de detalle de salud nacen ocultos: la casilla tiene que decirlo.
     expect(screen.getByRole("checkbox", { name: "Mostrar HRV" })).not.toBeChecked();

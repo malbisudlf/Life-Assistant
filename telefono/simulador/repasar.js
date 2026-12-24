@@ -212,7 +212,8 @@ function simulacionDeAnoche(dir, ahora) {
                       'Por qué: `journalctl --user -u simulador-noche -n 20`.\n' };
   }
   const mal = (r.mal || []).length;
-  let informe = '## El simulador de anoche (Mikel improvisado)\n\n' + r.bien + ' de ' + r.total + ' llamadas bien.\n';
+  let informe = '## El simulador de anoche (Mikel improvisado)\n\n' + r.bien + ' de ' + r.total + ' llamadas bien' +
+    (r.no_valen ? ' (' + r.no_valen + ' más no valen: el mundo falso se quedó corto)' : '') + '.\n';
   (r.mal || []).forEach(function (m) {
     informe += '\n- **' + m.id + '** — ' + m.objetivo + '\n' +
                (m.fallos || []).map(function (f) { return '  - ' + f; }).join('\n') + '\n';
