@@ -56,6 +56,7 @@ import wave
 import zipfile
 
 # La lógica pura de la anticipación (docs/JARVIS_ANTICIPA.md): sin red, sin reloj.
+import ausencias
 import anticipa
 import limpieza
 import jacobo
@@ -2503,6 +2504,22 @@ def _id_calendario_clases(headers: dict) -> tuple:
     return str(cal["id"]), None, False
 
 
+def _clase_todo_el_dia(ev: dict) -> dict:
+    """«Día no lectivo» y «Día festivo» vienen en el calendario de clases de 8:00 a 19:00, como
+    una clase más: el 23 y el 24 de diciembre de 2026 el backend le dio por sentado en el aula
+    once horas al día, con los avisos retenidos y el teléfono mudo. Pasan a ser lo que son, un
+    evento de todo el día, con la forma que les da Graph (medianoche a medianoche)."""
+    try:
+        ini, fin = _j_local(ev.get("start") or ""), _j_local(ev.get("end") or ev.get("start") or "")
+    except (ValueError, TypeError, AttributeError):
+        return {"isAllDay": True}
+    if ev.get("isAllDay"):
+        return {}
+    ultimo = max(ini.date(), (fin - timedelta(minutes=1)).date())
+    return {"isAllDay": True, "start": f"{ini.date().isoformat()}T00:00:00Z",
+            "end": f"{(ultimo + timedelta(days=1)).isoformat()}T00:00:00Z"}
+
+
 @app.get("/calendar/classes")
 def get_class_events(credentials: HTTPAuthorizationCredentials = Depends(verify_token)):
     # Inicio del día en hora local del usuario para no perder clases de hoy
@@ -2571,6 +2588,8 @@ def _clases_entre(desde: datetime, hasta: datetime) -> dict:
             # en este calendario antes de que hubiera uno de Uni).
             "tipo": tipo_evento(event.get("subject", ""), de_clases=True),
         })
+        if ausencias.dia_sin_clase(events[-1]["title"]):
+            events[-1].update(_clase_todo_el_dia(events[-1]))
     logger.debug("[CLASES] Total eventos devueltos: %d", len(events))
     return {"events": events}
 
