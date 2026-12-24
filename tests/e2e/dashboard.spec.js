@@ -125,7 +125,7 @@ test.describe('las ventanas que se bajan aparte', () => {
 
   test('si el trozo no llega se dice, y volver a abrirla lo reintenta', async ({ page }) => {
     let hayTrozo = false
-    await page.route('**/assets/ventanas-*.js', r => (hayTrozo ? r.continue() : r.abort()))
+    await page.route(/\/assets\/ventanas-/, r => (hayTrozo ? r.continue() : r.abort()))
     await entrar(page)
     await page.getByRole('button', { name: 'Ajustes', exact: true }).click()
     await expect(page.getByText('No se ha podido cargar esta ventana')).toBeVisible()

@@ -49,7 +49,7 @@ import { vigilarInterrupcion } from "../lib/vozMicro";
 import { textoErrorApi, detalleDeError, mensajeErrorLogin, leerCalendario, borradoConfirmado, leerEscritura, SIN_CONEXION } from "../lib/respuestas";
 import { API, authHeaders, jsonHeaders, apiFetch } from "../lib/api";
 import { comoBoton } from "../lib/teclado";
-import { perezoso, enReposo } from "../lib/perezoso";
+import { conReintento, enReposo, perezoso } from "../lib/perezoso";
 import { AvisoEscritura, DateInput, TimeInput } from "./comunes";
 import { INPUT_STYLE, COLOR_TRAMO, STAGE_TIPS, HEALTH_MIN_MUESTRA_PATRONES } from "../lib/estilos";
 // `src/lib/dev.js` NO se importa aquí de forma estática, aunque el panel ⚙ use su
@@ -120,8 +120,9 @@ const RouterChat = lazy(() =>
 // Las ventanas que se abren encima del dashboard (`src/components/ventanas/`): no se ven al
 // cargar, así que van en su propio trozo, que se baja en reposo cuando ya hay algo en
 // pantalla (ver el efecto de `arrancando`). Abrirlas antes de que llegue enseña su fondo.
+const traerVentanas = conReintento(() => import("./ventanas"));
 const ventana = nombre => perezoso(
-  () => import("./ventanas").then(m => m[nombre]),
+  () => traerVentanas().then(m => m[nombre]),
   { Espera: VentanaCargando, SinCargar: VentanaSinCargar },
 );
 const AnalisisSalud = ventana("AnalisisSalud");

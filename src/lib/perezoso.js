@@ -32,6 +32,21 @@ export function perezoso(importar, { Espera, SinCargar }) {
   return Perezoso;
 }
 
+// Un `import()` que se puede repetir. Chromium recuerda para siempre que un módulo no llegó: pedir
+// otra vez la misma dirección devuelve el mismo fallo sin salir a la red, así que el reintento va
+// con otra. La dirección solo la sabe el mensaje del error; si no la trae, se repite tal cual.
+export function conReintento(importar, traer = url => import(/* @vite-ignore */ url)) {
+  let enCurso = null;
+  let url     = "";
+  let veces   = 0;
+  return () => (enCurso ??= (url ? traer(`${url}?otra=${++veces}`) : importar()).catch(fallo => {
+    enCurso = null;
+    const dicha = String(fallo?.message || "").match(/https?:\/\/\S+?\.js/)?.[0] || "";
+    if (!url && dicha.startsWith(`${window.location.origin}/`)) url = dicha;
+    throw fallo;
+  }));
+}
+
 // Llama a `tarea` cuando el navegador no tenga nada que hacer. Safari no tiene
 // `requestIdleCallback`: allí, un rato después. Devuelve cómo cancelarlo.
 export function enReposo(tarea, { esperaSafariMs = 1500, limiteMs = 4000 } = {}) {

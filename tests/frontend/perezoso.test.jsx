@@ -4,7 +4,7 @@
 import { useState } from "react";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { enReposo, perezoso } from "../../src/lib/perezoso";
+import { conReintento, enReposo, perezoso } from "../../src/lib/perezoso";
 
 afterEach(() => { cleanup(); vi.useRealTimers(); });
 
@@ -58,6 +58,33 @@ describe("perezoso", () => {
     render(<V titulo="Ajustes" />);
     expect(await screen.findByText("Ajustes")).toBeInTheDocument();
   });
+});
+
+describe("conReintento", () => {
+  const url = `${window.location.origin}/assets/ventanas-abc.js`;
+
+  test("tras un fallo pide otra dirección, y lo que ya llegó no se vuelve a pedir", async () => {
+    const importar = vi.fn(async () => { throw new TypeError(`Failed to fetch dynamically imported module: ${url}`); });
+    const traer = vi.fn().mockRejectedValueOnce(new TypeError("sin red")).mockResolvedValue({ Ajustes: 1 });
+    const cargar = conReintento(importar, traer);
+    await expect(cargar()).rejects.toThrow();
+    await expect(cargar()).rejects.toThrow();
+    await expect(cargar()).resolves.toEqual({ Ajustes: 1 });
+    await cargar();
+    expect(importar).toHaveBeenCalledTimes(1);
+    expect(traer.mock.calls).toEqual([[`${url}?otra=1`], [`${url}?otra=2`]]);
+  });
+
+  test.each(["Importing a module script failed.", "fallo en https://otro.sitio/x.js"])(
+    "sin una dirección de la casa en el error, repite la de siempre: %s", async mensaje => {
+      const importar = vi.fn(async () => { throw new TypeError(mensaje); });
+      const traer = vi.fn();
+      const cargar = conReintento(importar, traer);
+      await expect(cargar()).rejects.toThrow();
+      await expect(cargar()).rejects.toThrow();
+      expect(importar).toHaveBeenCalledTimes(2);
+      expect(traer).not.toHaveBeenCalled();
+    });
 });
 
 describe("enReposo", () => {

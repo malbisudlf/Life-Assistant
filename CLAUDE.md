@@ -159,7 +159,7 @@ Ficheros clave:
 | `src/components/dev/` | La zona de desarrollo (`docs/ZONA_DEV.md`), una pestaña por fichero. **Excepción a la regla de "toda la UI en `Dashboard.jsx`"**: no es un widget, es otra aplicación dentro de la aplicación |
 | `src/components/jarvis/JarvisHUD.jsx` | La vista de Jarvis a pantalla completa (el HUD: reactor, conversación y telemetría). **La otra excepción**, por lo mismo que la zona dev: se carga en diferido y no es un widget. No tiene estado propio de la conversación: usa el de la tarjeta de Jarvis. Ver «La vista a pantalla completa» en `docs/JARVIS.md` |
 | `src/components/ventanas/` | Las ventanas que se abren encima del dashboard (ajustes, análisis de salud, evento, entrega, streaming). **Otra excepción**, y por peso, no por orden: no se ven al abrir, así que van en un trozo que se baja en reposo. El estado sigue en `Dashboard.jsx`. Ver «PWA y carga inicial» en `docs/FRONTEND.md` |
-| `src/lib/perezoso.js` | `perezoso()` (el `lazy` de las ventanas, con precarga y reintento) y `enReposo()` |
+| `src/lib/perezoso.js` | `perezoso()` (el `lazy` de las ventanas, con precarga y reintento), `conReintento()` (un `import()` que se puede repetir) y `enReposo()` |
 | `src/lib/api.js` | Cómo se habla con el backend (`API`, `authHeaders`, `jsonHeaders`, `apiFetch`). Único sitio que toca el esquema de autenticación del cliente |
 | `src/lib/dev.js` | La lógica de la zona dev: estilos, lectura del estado del sistema y el resumen de una línea que enseña el panel ⚙ |
 | `src/lib/helpers.js` | Helpers puros del frontend (fechas, `sleepHours`/`sleepBreakdown`/`sleepScore`, recovery). **La lógica pura nueva va aquí, no en Dashboard.jsx** |
