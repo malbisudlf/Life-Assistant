@@ -37,6 +37,12 @@
  * y las palabras de la propia pregunta como relleno: a «¿Llamo a Saioa?», «sí, llama a
  * Saioa» es un sí. Lo que matiza («pero», «mejor», «espera») sigue yendo a Claude.
  *
+ * Parche 62 (2026-12-23): el «sí» falla más que una escopeta de feria. El oído rápido
+ * (Parakeet, parche 55) no se puede fijar en español, y una sílaba suelta la escribe en el
+ * idioma que le parece: sus «sí» han salido «See», «Steve», «Sh», «T» y «tři» (tres, en
+ * checo). Ahora un sí dudoso lo VOTAN los dos Whisper de casa, que sí van en español (ver
+ * `votar`), y si aun así no está claro se le pregunta otra vez aquí, sin dar la vuelta por Claude.
+ *
  * Variables: LECTURA_URL (el backend, como la lectura), CONFIRMAR_TOKEN y
  * CONFIRMAR_ESPERA_MS.
  */
@@ -164,6 +170,41 @@ function pareceSi(texto, contexto) {
   return buenas / palabras.length >= 0.6;
 }
 
+// Parche 62: a lo que suena un «sí» suelto cuando el oído rápido lo escribe en otro idioma:
+// un arranque de sí y una i o una e («See», «tři», «Sheep», «Steve»), o solo el arranque («Sh»,
+// «T»). NO es un sí: es un voto, y hace falta otro oído que lo entienda.
+const SUENA_A_SI = /^(?:s|sh|c|ch|z|t|tr|st|th|ts)(?:i|ii|e|ee|ie|ea|ei|y|eve|eep|ip|iv|if|it)?$/;
+// «Okay» suelto es lo que Parakeet escribe con «¿Qué?», «Hola» o «A ver» y ruido (los 8 falsos
+// síes de 150 del banco): del oído rápido, solo no basta.
+const OKEY = new Set(['ok', 'okay', 'okey', 'oka', 'okis', 'yes']);
+
+function suenaASi(texto) {
+  const palabras = normalizar(texto).split(' ').filter(Boolean);
+  return palabras.length > 0 && palabras.length <= 2 && palabras.every(function (p) {
+    return SUENA_A_SI.test(p) || OKEY.has(p);
+  });
+}
+
+/** Lo que vale un oído: 'si', 'no', 'suena' (medio sí) o null. */
+function voto(texto, contexto) {
+  return siONo(texto, contexto) || (suenaASi(texto) ? 'suena' : null);
+}
+
+/**
+ * Los votos juntos. Un sí pide DOS oídos de acuerdo, uno de ellos claro, y ningún no: lo que
+ * se confirma abre una puerta o le llega a otra persona. Un no, en cambio, basta con uno si
+ * nadie ha oído un sí. Tampoco al repetir la pregunta vale un sí a solas: en el banco colaba 18
+ * de 150 cosas que no lo eran, y hasta un «¡No!».
+ */
+function recuento(votos) {
+  const si = votos.filter(function (v) { return v === 'si'; }).length;
+  const suena = votos.filter(function (v) { return v === 'suena'; }).length;
+  const no = votos.filter(function (v) { return v === 'no'; }).length;
+  if (no) return si + suena ? null : 'no';
+  if (si && si + suena >= 2) return 'si';
+  return null;
+}
+
 /**
  * El tiempo que espera el turno. Con una pregunta en el aire, el oído admite un «sí» suelto
  * y espera a que conteste, también en el modo coche.
@@ -256,6 +297,44 @@ async function segundaEscucha(c, log) {
   }
 }
 
+// Parche 62: lo que se espera a los oídos de casa. `small` tarda ~0,3-0,6 s y `turbo` ~1,1.
+const VOTAR_MS = 3000;
+
+/**
+ * Parche 62: el mismo audio, a los oídos de casa que van en español (`c.otrosOidos`, una
+ * lista de funciones, del rápido al lento). De uno en uno: el lento solo si con el rápido no
+ * está claro. Los dos a la vez atascaban la gráfica de jacobo, y uno que caduca aparta el oído
+ * un minuto. Devuelve { respuesta, votos }; `votos` vacío = no ha contestado ninguno (jacobo
+ * apagado), y entonces decide la segunda escucha de siempre.
+ */
+async function votar(primero, contexto, c, log) {
+  const oidos = Array.isArray(c.otrosOidos) ? c.otrosOidos : [];
+  const votos = [];
+  let respuesta = null;
+  // Un «Okay» del oído rápido vale medio: si contara como claro, con un «Te» del otro abría.
+  const delRapido = OKEY.has(normalizar(primero)) ? 'suena' : voto(primero, contexto);
+  let reloj;
+  const fin = new Promise(function (r) { reloj = setTimeout(function () { r(null); }, c.votarMs || VOTAR_MS); });
+  for (const oye of oidos) {
+    const t = await Promise.race([fin, Promise.resolve().then(oye).catch(function (e) {
+      log('CONFIRMAR: un oído de casa falla (' + e.message + ')');
+      return '';
+    })]);
+    if (t === null) break;
+    if (!String(t || '').trim()) continue;
+    votos.push(String(t));
+    respuesta = recuento([delRapido].concat(votos.map(function (x) { return voto(x, contexto); })));
+    if (respuesta === 'si') break;
+  }
+  clearTimeout(reloj);
+  if (votos.length) {
+    log('CONFIRMAR: votan «' + String(primero || '').trim() + '» ' + votos.map(function (t) {
+      return '«' + t.trim() + '»';
+    }).join(' ') + ' → ' + (respuesta || 'no está claro'));
+  }
+  return { respuesta: respuesta, votos: votos };
+}
+
 /**
  * Lo que has dicho después de la pregunta. Devuelve { resuelta, interrumpio, aviso }:
  * con un sí o un no, `resuelta` (ya está dicho y hecho, no hace falta Claude para este
@@ -265,20 +344,35 @@ async function resolverConfirmacion(pendiente, transcript, c) {
   const log = c.log || function () {};
   const contexto = (pendiente.pregunta || '') + ' ' + (pendiente.frase || '');
   let respuesta = siONo(transcript, contexto);
+  // Parche 62: un «Okay» suelto del oído rápido no se da por bueno sin otro oído.
+  const hayOidos = Array.isArray(c.otrosOidos) && c.otrosOidos.length > 0;
+  if (respuesta === 'si' && hayOidos && OKEY.has(normalizar(transcript))) respuesta = null;
   // Parche 59: lo que ofrece el saludo no lo ha pedido él. Si contesta con una frase, venía
   // a otra cosa: ni segunda escucha (un segundo más) ni insistirle.
   if (!respuesta && pendiente.deSaludo && normalizar(transcript).split(' ').length > 3) {
     log('CONFIRMAR: ' + pendiente.id + ' era del saludo y pide otra cosa');
     return { resuelta: false, interrumpio: false, pendiente: null, aviso: '' };
   }
-  if (!respuesta) {
+  let votos = [];
+  if (!respuesta && normalizar(transcript).split(' ').length <= 3) {
+    const v = await votar(transcript, contexto, c, log);
+    respuesta = v.respuesta;
+    votos = v.votos;
+  }
+  // Sin texto y con los oídos de casa en pie, era ruido: no se paga otra escucha.
+  if (!respuesta && !votos.length && (normalizar(transcript) || !hayOidos)) {
     const otro = await segundaEscucha(c, log);
     if (otro) {
       respuesta = siONo(otro, contexto);
       if (!respuesta && pareceSi(otro, contexto)) transcript = otro;
     }
   }
-  if (!respuesta && !pendiente.repetida && pareceSi(transcript, contexto)) {
+  // Parche 62: si entre todos no lo tienen claro pero alguien ha oído algo que suena a sí o a
+  // no, se le pregunta aquí mismo: Claude tardaba 2 s más y volvía a empezar.
+  const duda = votos.length > 0 && [transcript].concat(votos).some(function (t) {
+    return voto(t, contexto) !== null;
+  });
+  if (!respuesta && !pendiente.repetida && (duda || pareceSi(transcript, contexto))) {
     log('CONFIRMAR: ' + pendiente.id + ' suena a sí pero no está claro, lo pregunto otra vez');
     const cortada = await decir(c, 'Perdone, señor, ¿sí o no?');
     return { resuelta: true, interrumpio: cortada, aviso: '',
@@ -318,4 +412,4 @@ async function resolverConfirmacion(pendiente, transcript, c) {
 }
 
 module.exports = { preguntarSiLoPide, resolverConfirmacion, siONo, pareceSi, turnoDeRespuesta,
-                   pedidoDeConfirmacion };
+                   pedidoDeConfirmacion, suenaASi, recuento, voto };

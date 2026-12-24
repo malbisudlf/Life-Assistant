@@ -68,6 +68,44 @@ function crear({ args, env, cwd, bin }) {
     if (inactividad.unref) inactividad.unref();
   }
 
+  /**
+   * Parche 61: si el mensaje pidió UNA herramienta, ya está acabado y su resultado ha vuelto, y
+   * `p.atajo` saca de él una respuesta, el turno se contesta ahí. Lo que hiciera antes en ese
+   * turno (sacar un id, mirar la agenda) da igual: ya lo ha leído. Lo del mensaje acabado
+   * importa: Claude Code ejecuta la primera herramienta mientras el modelo aún escribe la
+   * segunda (visto: resultado a los 80 ms y otra petición 300 ms después).
+   */
+  function mirarAtajo(p, evento) {
+    if (!p.atajo || p.cortar) return;
+    if (evento.type === 'stream_event') {
+      const e = evento.event || {};
+      if (e.type === 'message_start') { p.escribiendo = true; p.pedidas = 0; }
+      else if (e.type === 'message_stop') p.escribiendo = false;
+      else return;
+    } else {
+      const contenido = evento.message && evento.message.content;
+      if (!Array.isArray(contenido)) return;
+      for (const c of contenido) {
+        if (evento.type === 'assistant' && c.type === 'tool_use') {
+          p.pedidas++; p.faltan++;
+          if (p.adelantado) p.despues++;
+        } else if (evento.type === 'user' && c.type === 'tool_result') { p.faltan--; p.resultado = c; }
+      }
+    }
+    if (p.adelantado || p.escribiendo !== false || p.pedidas !== 1 || p.faltan !== 0) return;
+    const r = p.resultado;
+    p.resultado = null;                 // cada resultado se mira una vez
+    if (!r || r.is_error) return;
+    let respuesta = null;
+    try { respuesta = p.atajo(r.content); } catch { /* sin atajo, la vuelta entera */ }
+    if (!respuesta) return;
+    p.adelantado = respuesta;
+    p.resolve({
+      response: respuesta, sessionId: evento.session_id || null, isError: false, cortado: false,
+      adelantada: true, duration_ms: Date.now() - p.enviado,
+    });
+  }
+
   proc.stdout.on('data', function (trozo) {
     buffer += trozo.toString();
     let i;
@@ -93,10 +131,21 @@ function crear({ args, env, cwd, bin }) {
                      String(evento.response.error || '').slice(0, 200));
         continue;
       }
-      if (evento.type !== 'result') continue;
+      if (evento.type !== 'result') {
+        if (pendientes.length) mirarAtajo(pendientes[0], evento);
+        continue;
+      }
       const p = pendientes.shift();
       if (!p) continue;
       clearTimeout(p.reloj);
+      if (p.adelantado) {
+        // Parche 61: ya se contestó al acabar la herramienta; esto no lo oye nadie.
+        try {
+          if (p.alAcabar) p.alAcabar({ dicho: p.adelantado, final: String(evento.result || ''), despues: p.despues,
+            duration_ms: Date.now() - p.enviado });
+        } catch { /* lo ya contestado, contestado está */ }
+        continue;
+      }
       p.resolve({
         response: String(evento.result || ''),
         sessionId: evento.session_id || null,
@@ -114,12 +163,16 @@ function crear({ args, env, cwd, bin }) {
   proc.stdin.on('error', function () { /* lo cuenta el close */ });
 
   // Parche 59: `topeMs` para lo que puede seguir aparte, que tarda más que un turno.
+  // Parche 61: `atajo(contenido del resultado)` da la respuesta sin otra vuelta, o null;
+  // `alAcabar` recibe lo que Claude escribió después. Pide `--include-partial-messages`: sin
+  // esos eventos no se sabe cuándo acaba el mensaje y no hay atajo (se espera, como antes).
   function preguntar(texto, o) {
     const tope = (o && o.topeMs) || TURNO_MS;
     if (!viva) return Promise.reject(new Error('la sesión viva ya no está'));
     reiniciarInactividad();
     return new Promise(function (resolve, reject) {
-      const p = { resolve, reject, enviado: Date.now() };
+      const p = { resolve, reject, enviado: Date.now(), atajo: o && o.atajo, alAcabar: o && o.alAcabar, 
+        pedidas: 0, faltan: 0, despues: 0 };
       p.reloj = setTimeout(function () {
         console.warn('[SESION-VIVA] Turno sin respuesta en ' + tope + ' ms: se mata');
         try { proc.kill('SIGTERM'); } catch { /* ya muerto */ }
