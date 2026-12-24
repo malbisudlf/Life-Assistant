@@ -2825,7 +2825,24 @@ Vuelta atrás: `docker tag claude-phone-voice-app:antes-p62 claude-phone-voice-a
 `~/.claude-phone` `docker compose up -d --no-build voice-app`; y `patch -R -p1` del mismo `.diff`
 en `~/.claude-phone-cli`, para que la siguiente reconstrucción no lo devuelva.
 
-## Parakeet afinado solo en español: a medio medir, SIN poner (2026-12-24)
+## Parakeet afinado solo en español: medido y DESCARTADO tal cual (2026-12-24)
+
+**Veredicto del banco, a 4 bits y con el código de `veloz`: no se pone.** Oye muchos más síes, pero también
+los inventa, y un «sí» claro abre la puerta sin votar:
+
+| | Producción | Afinado |
+|---|---|---|
+| WER dev, 320 frases (libros) | 7,67 % | 7,04 % (dentro del ruido) |
+| WER órdenes modernas a 30 dB | 10,8 % | **14,4 %** (peor) |
+| Síes recortados aceptados | 42 de 146 | 114 de 146 |
+| «No» recortado oído como sí | 1 de 300 | **9 de 300** |
+| Otras palabras oídas como sí | 3 de 494 | **49 de 494** |
+| Ruido y retazos oídos como sí | 1 de 400 | **20 de 400** |
+| dev que acaban en coma | 11 | 55 |
+
+Latencia y RAM, iguales (~435 ms, ~0,9 GB). Solo valdría como votante o con un segundo oído obligatorio; el
+próximo afinado necesita silencios, ruido y órdenes modernas. Sin comparar: los cinco audios de llamadas
+reales. El control `original` se quedó en 353 de 3.943 y no se usa. Lo de abajo es lo que había antes del banco.
 
 La causa del parche 62 es que Parakeet no se puede fijar en español. La noche del 23 al 24 se afinó en
 la P100 de jacobo (12 capas de arriba, decodificador y joint; ~350 h de audio degradado a teléfono, con
