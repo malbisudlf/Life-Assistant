@@ -41627,17 +41627,18 @@ def pantalla_imagen(request: Request, n: int = Path(..., ge=0, le=9)):
 
 
 @app.get("/tele/escena")
-def tele_escena(request: Request, response: Response, dentro: bool = False):
+def tele_escena(request: Request, response: Response, tengo: int = Query(0, ge=0)):
     """Lo que pregunta la app de la tele cada pocos segundos: si hay algo que enseñar y, si no
-    lo tiene ya `dentro`, el billete con el que abrirlo. Con la llave del tablero."""
+    es lo que ya `tengo`, el billete con el que abrirlo. Con la llave del tablero."""
     if not _token_ok(_extract_service_token(request), TELE_TABLERO_TOKEN):
         raise HTTPException(status_code=401, detail="Token inválido")
     response.headers["Cache-Control"] = "no-store"
     if not PANTALLA:
-        return {"hay": False, "billete": ""}
+        return {"hay": False, "version": 0, "billete": ""}
     _pantallas.app_pregunta()
-    hay = _pantallas.hay("tele")
-    return {"hay": hay, "billete": _pantallas.billete("tele") if hay and not dentro else ""}
+    version = _pantallas.hay("tele")
+    return {"hay": version > 0, "version": version,
+            "billete": _pantallas.billete("tele") if version and version != tengo else ""}
 
 
 # ── Spotify: la música, en cualquier dispositivo ──────────────────────────────

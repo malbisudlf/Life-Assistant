@@ -140,7 +140,8 @@
   // Cada 4 s se pregunta si hay algo que enseñar. Si lo hay, el backend da un billete de un
   // solo uso y su página se abre encima. Al acabarse, se vuelve a lo de antes: al tablero, o
   // fuera de la app si se abrió solo para eso (y la tele sigue con lo que tuviera).
-  var marco = null, paraEso = false, primera = true, descartada = false, puesto = 0;
+  var marco = null, paraEso = false, primera = true, descartada = false, puesto = 0,
+      listo = false, sabida = 0;   // la última que se ha abierto o descartado
   function quitarMarco() {
     if (marco) { document.body.removeChild(marco); marco = null; }
     $("tt").className = "";
@@ -148,7 +149,7 @@
   function escena() {
     if (document.hidden) return;
     var x = new XMLHttpRequest();
-    x.open("GET", API + "/tele/escena?dentro=" + (marco || descartada ? "true" : "false"), true);
+    x.open("GET", API + "/tele/escena?tengo=" + (marco || descartada ? sabida : 0), true);
     x.setRequestHeader("X-Auth-Token", LLAVE);
     x.timeout = 10000;
     x.onload = function () {
@@ -161,7 +162,9 @@
         if (marco && paraEso) { quitarMarco(); salir(); return; }
         paraEso = false;
         quitarMarco();
-      } else if (r.billete && !marco && !descartada) {
+      } else if (r.billete && !marco) {
+        sabida = r.version;
+        descartada = false;
         marco = document.createElement("iframe");
         marco.id = "escena";
         marco.src = API + "/pantalla#" + r.billete;
@@ -171,12 +174,13 @@
         listo = false;
       } else if (marco && !listo && new Date().getTime() - puesto > 20000) {
         quitarMarco();      // no ha llegado a cargar: la próxima vuelta trae otro billete
+      } else if (marco) {
+        sabida = r.version;   // la página cambia sola de una pantalla a la siguiente
       }
     };
     x.onerror = x.ontimeout = function () { if (!marco) $("tt").className = ""; };
     x.send();
   }
-  var listo = false;
   window.addEventListener("message", function (ev) {
     if (!marco || ev.source !== marco.contentWindow) return;
     if (ev.data === "jarvis:atras") atras();

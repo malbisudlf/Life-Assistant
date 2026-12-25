@@ -221,9 +221,11 @@ class Pantallas:
             self._cambio.notify_all()
             return quitadas
 
-    def hay(self, sitio: str) -> bool:
+    def hay(self, sitio: str) -> int:
+        """La versión de lo que hay puesto en ese sitio, o 0."""
         with self._cambio:
-            return self._viva(sitio) is not None
+            p = self._viva(sitio)
+            return p["version"] if p else 0
 
     def delante(self, sitio: str) -> bool:
         """Si su página está abierta y preguntando ahora mismo."""
