@@ -2239,6 +2239,9 @@ sea seguro» y «que pueda vigilar las cámaras cuando yo se lo pida».
   Mikel, a sabiendas, en esa variable. **Otros nombres, con barras**
   (`cocina/comedor=camera.x`): se pregunta por la habitación y no por la marca. Los nombres
   que hay van en la descripción de la herramienta, para no gastar una vuelta en descubrirlos.
+- **Lo que no se ha podido ver no sale en `camaras`**: va en `sin_imagen` (o en `motivo`, con
+  `ok: false`, si no se vio ninguna), también cuando la visión contesta vacío. Un fallo no puede
+  parecer una descripción.
 - La foto la da HA (`/api/camera_proxy/<entidad>`), la describe el modelo de visión
   (`PC_VISION_MODELO` o `JARVIS_MODEL`, `detail: low`) y se suelta: no se guarda ni se
   escribe en el registro.
@@ -2252,6 +2255,14 @@ sea seguro» y «que pueda vigilar las cámaras cuando yo se lo pida».
   `CAMARA_AVISO_PAUSA_SEG` entre avisos; lo que ya se veía al empezar (el coche aparcado)
   no avisa. Al acabar sin nada, «sin novedad». Cinco fallos seguidos de la cámara la paran
   y lo dice. Vive en memoria: un reinicio del backend la corta sin aviso.
+
+### `casa_leer`: de un aparato, todo a la primera (2026-12-25)
+
+«¿Ha acabado la impresora?» costó cuatro búsquedas: su estado y su progreso son sensores que no se
+llaman «impresora». Si lo buscado son tres cosas o menos, se añade lo demás que mide el mismo aparato
+(se lo pregunta a HA con `device_entities`), con el estado, el progreso y los errores delante. Sale de
+la lista ya filtrada, así que lo privado sigue fuera. Las tildes dan igual, y un aparato apagado se
+dice apagado, no inexistente.
 
 ### `camaras_detecciones` y los avisos de Frigate (2026-11-18)
 

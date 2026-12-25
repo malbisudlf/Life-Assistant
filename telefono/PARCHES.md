@@ -2863,6 +2863,36 @@ journalctl -u claude-phone-api --since today | grep RESPALDO
 Después, la foto (`telefono/claude-phone/exportar.sh`). Vuelta atrás: `RESPALDO_CODEX=0` en el
 servicio (queda solo la explicación hablada), o `patch -R -p1` del mismo `.diff` y reiniciar.
 
+## El parche 64: descolgar con el backend reiniciándose (2026-12-25)
+
+El 24 a las 16:48 Mikel llamó en pleno despliegue. Claude Code conecta su MCP al arrancar y no lo
+vuelve a intentar: la sesión nació sin herramientas ni contexto, y nueve segundos después, con el
+backend ya en pie, le contestó que no tenía acceso a la casa.
+
+**Qué hace.** Cada `system init` dice cómo están los MCP. Si alguno ha fallado, `sesion-viva.js` manda
+`mcp_reconnect` por stdin cada segundo hasta que conecta, sin cerrar la sesión. La frase siguiente
+espera como mucho `HERRAMIENTAS_ESPERA_MS` (3 s) y lleva el contexto que faltó. Si aún no hay
+herramientas, Claude sabe que es un reinicio y lo dice así, en vez de negar que las tenga.
+
+**No cubre** una sesión que se abre con la propia pregunta (sin precalentar): esa primera frase va sin
+herramientas y la siguiente ya las tiene. Tampoco las llamadas a terceros.
+
+**Tests:** `claude-api-server/test/parche64.test.js` (3; con los demás del puente, 37). Probado en caja
+con el Claude Code de verdad (2.1.358) y un MCP de prueba que nace caído y vuelve a los 5 s: reconecta
+y usa la herramienta. Falta verlo en una llamada.
+
+**SIN APLICAR.** Va encima del 63 y solo toca el puente, sin llamadas en curso:
+
+```bash
+P=~/stack/Life-Assistant/telefono      # tras el git pull
+cd ~/.claude-phone-cli && patch -p1 --dry-run < $P/parche-64.diff && patch -p1 -b -z .bak-p64 < $P/parche-64.diff
+sudo systemctl restart claude-phone-api      # o matar el PID de claude-api-server/server.js
+journalctl -u claude-phone-api --since today | grep -i herramientas
+```
+
+Después, la foto (`telefono/claude-phone/exportar.sh`). Vuelta atrás: `patch -R -p1` del mismo `.diff`
+y reiniciar.
+
 ## Parakeet afinado solo en español: medido y DESCARTADO tal cual (2026-12-24)
 
 **Veredicto del banco, a 4 bits y con el código de `veloz`: no se pone.** Oye muchos más síes, pero también
