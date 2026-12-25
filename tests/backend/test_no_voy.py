@@ -182,6 +182,20 @@ class TestNoVoy:
     def test_fechas_malas(self, agenda, d, h):
         assert main._j_no_voy("clases", desde=d, hasta=h)["ok"] is False
 
+    def test_el_preparador_sigue_viendo_lo_que_esta_en_pausa(self, agenda):
+        """Si no lo viera, volvería a apuntar una sesión que ya está en el calendario."""
+        assert main._j_no_voy("Entrenamiento gente")["hecho"]
+        assert "Entrenamiento gente" not in [e["title"] for e in main._eventos_con_fecha(dias=2)]
+        assert "Entrenamiento gente" in [e["title"] for e in main._wa_prep_calendario()]
+
+    def test_el_altavoz_no_anuncia_lo_que_esta_en_pausa(self, agenda):
+        ahora = datetime(2026, 12, 15, 7, 45, tzinfo=main.LOCAL_TZ).astimezone(timezone.utc)
+        crudo = [{"subject": "Piscina", "isAllDay": False,
+                  "start": {"dateTime": "2026-12-15T07:00:00", "timeZone": "UTC"}}]
+        assert main._evento_en_un_cuarto(crudo, ahora)["title"] == "Piscina"
+        assert main._j_no_voy("la piscina")["hecho"]
+        assert main._evento_en_un_cuarto(crudo, ahora) is None
+
     def test_sin_calendario(self, agenda, monkeypatch):
         monkeypatch.setattr(main, "get_events", lambda credentials=None: {"error": "No autenticado"})
         assert main._j_no_voy("piscina")["ok"] is False
@@ -313,6 +327,25 @@ class TestUnaAlarmaUnDia:
         _montar(mock_requests, [_alarma(OCHO, 1, "08:30", TODOS, saltar=_iso(1))])
         r = main._j_dejame_dormir(dia=_iso(2), hora="08:30")
         assert r["hecho"] is False and _iso(1) in r["motivo"]
+        assert not mock_requests.called("PATCH", "/rest/v1/alarmas")
+
+    def _semanal_mañana(self, saltar):
+        # A ocho horas vista, para que caiga dentro de las 24 de «déjame dormir» a cualquier hora.
+        cuando = datetime.now(timezone.utc) + timedelta(hours=8)
+        dia = cuando.astimezone(main.LOCAL_TZ).date()
+        return {**_alarma(OCHO, 1, "08:30", TODOS), "cuando": cuando.isoformat(),
+                "saltar": (dia + timedelta(days=saltar)).isoformat()}
+
+    def test_dejame_dormir_dice_que_se_pierde_la_de_otro_dia(self, mock_requests):
+        """«El jueves no» y luego «mañana déjame dormir»: el jueves vuelve a sonar, y se dice."""
+        fila = self._semanal_mañana(2)
+        _montar(mock_requests, [fila])
+        r = main._j_dejame_dormir()
+        assert r["hecho"] and fila["saltar"] in r["ojo"]
+
+    def test_deshacer_dejame_dormir_no_toca_la_de_otro_dia(self, mock_requests):
+        _montar(mock_requests, [self._semanal_mañana(2)])
+        assert main._j_dejame_dormir(deshacer=True)["hecho"] is False
         assert not mock_requests.called("PATCH", "/rest/v1/alarmas")
 
     @pytest.mark.parametrize("dia,hora", [("mañana", ""), ("", "a las ocho"), ("2020-01-01", "08:30")])

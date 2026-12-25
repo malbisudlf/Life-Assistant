@@ -281,8 +281,8 @@ Lo que sobraba, y qué se hizo:
 | Qué pasaba | Qué se cambió |
 |---|---|
 | «Día no lectivo» y «Día festivo» (08:00-19:00 en el calendario de clases) contaban como clase: todo retenido hasta las 19:00 y el teléfono mudo | Son de todo el día (`ausencias.dia_sin_clase`) |
-| Avisos en ráfaga: cinco en dos segundos al soltarse | `_mandar_juntos`: lo que solo se lee y coincide va en una notificación. Las averías y lo que lleva botón, no |
-| Informes programados repetidos letra por letra cada semana (12 de 21) | La huella es el contenido, 30 días. Un puerto nuevo sí avisa |
+| Avisos en ráfaga: cinco en dos segundos al soltarse | `_mandar_juntos`: lo que solo se lee y coincide va en una notificación. Las averías y lo que lleva botón, no. Lo apartado ya está reservado: si la pasada se rompe después, sale igual |
+| Informes programados repetidos letra por letra cada semana (12 de 21) | La huella es el contenido, 30 días. Un puerto nuevo sí avisa. No valen por informes los sucesos (Grafana, los vigilantes y el reloj de n8n) ni la cuenta atrás del dominio, que cambia cada día: esos, por su nombre y cada cinco días |
 | Jacobo caído: dos alertas de Grafana, el vigilante y una llamada | Las de Prometheus callan si el vigilante lo ve caído |
 | El mismo issue del vigilante avisado tres veces, y de madrugada | Un issue es una huella; espera a la mañana |
 | «Llevas N días sin entrenar» a las 19:00 y otra vez a las 21:30 | Solo el de la noche, con el hueco por delante |
