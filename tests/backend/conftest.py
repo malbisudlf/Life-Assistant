@@ -121,6 +121,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "backend"
 
 import json as json_lib
 import warnings
+from datetime import datetime
 
 import pytest
 
@@ -401,6 +402,24 @@ def client():
 @pytest.fixture
 def auth_headers():
     return {"Authorization": f"Bearer {main.create_token()}"}
+
+
+@pytest.fixture
+def reloj_parado(monkeypatch):
+    """`reloj_parado(2027, 1, 1, 0, 10)`: para `datetime.now()` de main en esa hora de aquí, y
+    la devuelve. Sin nada, en la de ahora: para comparar dos textos que llevan la hora, que
+    si no fallan cuando el minuto cambia entre uno y otro. `time.time()` sigue andando."""
+    def _parar(*cuando):
+        ahora = (datetime(*cuando, tzinfo=main.LOCAL_TZ) if cuando
+                 else datetime.now(main.LOCAL_TZ))
+
+        class _Reloj(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return ahora.astimezone(tz) if tz else ahora.replace(tzinfo=None)
+        monkeypatch.setattr(main, "datetime", _Reloj)
+        return ahora
+    return _parar
 
 
 @pytest.fixture

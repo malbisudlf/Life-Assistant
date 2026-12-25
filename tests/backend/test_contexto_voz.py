@@ -65,8 +65,8 @@ class TestTexto:
         assert "Año Nuevo" in hoy and "Vacaciones" in hoy and "Nochevieja" not in hoy
         assert manana == "Mañana, sábado: nada en la agenda."
 
-    def test_lo_que_queda_de_hoy_y_lo_de_manana(self, monkeypatch):
-        ahora = datetime.now(main.LOCAL_TZ)
+    def test_lo_que_queda_de_hoy_y_lo_de_manana(self, monkeypatch, reloj_parado):
+        ahora = reloj_parado()
         manana = ahora + timedelta(days=1)
         _fuentes(monkeypatch, eventos={"events": [
             {"title": "Ya pasó", "start": _iso(ahora - timedelta(hours=3)),

@@ -234,9 +234,10 @@ class TestElChat:
         assert mock_requests.called("POST", "/turno") == []
 
     def test_el_escritorio_habla_pero_piensa_claude(self, client, auth_headers, mock_requests,
-                                                    con_claude):
+                                                    con_claude, reloj_parado):
         """El Jarvis de escritorio (2026-11-20): respuesta para decir en voz alta, pero
         pensada por Claude con el prompt de voz, como las notas de voz de Telegram."""
+        reloj_parado()
         mock_requests.add("POST", "caja.test:3340/turno", FakeResponse({"respuesta": "A sus órdenes"}))
         r = client.post("/jarvis", headers=auth_headers,
                         json={"mensaje": "hola", "voz": True, "pensar_con_claude": True})
