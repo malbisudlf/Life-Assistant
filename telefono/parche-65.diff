@@ -1,5 +1,5 @@
 diff --git a/claude-api-server/respaldo.js b/claude-api-server/respaldo.js
-index ee664a0..6a02dc0 100644
+index ee664a0..713e5bc 100644
 --- a/claude-api-server/respaldo.js
 +++ b/claude-api-server/respaldo.js
 @@ -35,12 +35,17 @@ const APAGAR = [...OBLIGATORIAS, 'apps', 'plugins', 'browser_use', 'browser_use_
@@ -74,7 +74,7 @@ index ee664a0..6a02dc0 100644
        p.on('error', acabar);
        p.on('close', () => acabar(new Error('Codex salió sin terminar')));
        p.stdin.on('error', () => { /* lo cuenta el close */ });
-@@ -169,7 +182,9 @@ async function correr(prompt, { sistema, ficheroMcp, topeMs = TOPE_MS }) {
+@@ -169,10 +182,17 @@ async function correr(prompt, { sistema, ficheroMcp, topeMs = TOPE_MS }) {
  // Lo hablado en cada llamada (el suplente no tiene la sesión de Claude) y lo que ha
  // contestado él, que hay que contarle a Claude cuando vuelva.
  const llamadas = new Map();
@@ -84,7 +84,15 @@ index ee664a0..6a02dc0 100644
    if (!llamadas.has(callId)) llamadas.set(callId, { turnos: [], suplidos: [] });
    return llamadas.get(callId);
  };
-@@ -185,32 +200,50 @@ function apuntar(callId, dicho, respuesta) {
++// Parche 65: visto con el Codex real: a «abre el garaje» contestaba «De acuerdo.» con un id inventado
++// («CONFIRMAR: garaje»), sin llamar a la herramienta, y no pasaba nada.
++const REGLA = '[Para hacer o proponer algo, llama SIEMPRE antes a su herramienta, también si hay que confirmarlo: '
++  + 'es ella quien lo propone. La línea ✅ CONFIRMAR se copia del `linea_para_la_llamada` que devuelva en este turno; '
++  + 'sin ese resultado, ni la pongas ni digas «De acuerdo.».]\n';
+ const limpio = (t) => String(t || '').replace(/[[\]«»]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300);
+ 
+ /** Claude ha contestado: se apunta, y lo suplido ya lo sabe. */
+@@ -185,32 +205,50 @@ function apuntar(callId, dicho, respuesta) {
  
  function olvidar(callId) { llamadas.delete(callId); }
  
@@ -120,8 +128,9 @@ index ee664a0..6a02dc0 100644
    const l = de(callId);
    const antes = l.turnos.map((t) => 'Él: ' + t.dicho + '\nTú: ' + t.respuesta).join('\n');
    try {
-     const texto = await correr(contexto + (antes ? '[Lo hablado en esta llamada]\n' + antes + '\n[Fin]\n\n' : '') + dicho,
+-    const texto = await correr(contexto + (antes ? '[Lo hablado en esta llamada]\n' + antes + '\n[Fin]\n\n' : '') + dicho,
 -      { sistema, ficheroMcp });
++    const texto = await correr(contexto + (antes ? '[Lo hablado en esta llamada]\n' + antes + '\n[Fin]\n\n' : '') + REGLA + dicho,
 +      { sistema, ficheroMcp, signal: control.signal, topeMs: hasta ? Math.max(1000, hasta - Date.now()) : TOPE_MS });
      const response = paraVoz(texto, !l.avisado);
      l.avisado = true;
