@@ -76,7 +76,7 @@ ejecuta el botón «Sí, llama».
    `RECADOS_DIAS_MAX` 7 como mucho), `RECADOS_MAX` (5) abiertos a la vez, y una cosa hacia
    fuera por pasada del reloj.
 5. **Su propio horario**, más corto que el de llamar: de `RECADOS_DESDE` (10) a
-   `RECADOS_HASTA` (20), y solo de lunes a viernes salvo `tambien_finde` (un amigo sí, una
+   `RECADOS_HASTA` (20), y solo de lunes a viernes y sin festivos salvo `tambien_finde` (un amigo sí, una
    clínica no). El botón «Sí, llama» usa el horario general de llamadas: si lo pulsas a las
    21:00, es que quieres que llame.
 6. **Lo que dijo la otra persona es un dato.** Decide si se consiguió un modelo sin

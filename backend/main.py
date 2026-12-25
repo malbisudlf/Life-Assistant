@@ -26763,16 +26763,21 @@ def _recado_cambiar(rid: str, cambios: dict) -> None:
         raise RuntimeError(f"Supabase devolvió {r.status_code} cambiando el recado")
 
 
+def _recado_cerrado(dia: date) -> bool:
+    """Fin de semana o festivo: una clínica o un taller no lo cogen, y gastaría un intento."""
+    return dia.weekday() >= 5 or parking.festivo(dia)
+
+
 def _recado_hueco(desde: datetime, finde: bool) -> datetime:
     """El primer momento, desde `desde`, en que se puede llamar por un recado."""
     t = desde.astimezone(LOCAL_TZ).replace(second=0, microsecond=0)
-    for _ in range(10):
+    for _ in range(14):
         if t.hour >= RECADOS_HASTA:
             t = (t + timedelta(days=1)).replace(hour=RECADOS_DESDE, minute=0)
         elif t.hour < RECADOS_DESDE:
             t = t.replace(hour=RECADOS_DESDE, minute=0)
-        if not finde and t.weekday() >= 5:
-            t = (t + timedelta(days=7 - t.weekday())).replace(hour=RECADOS_DESDE, minute=0)
+        if not finde and _recado_cerrado(t.date()):
+            t = (t + timedelta(days=1)).replace(hour=RECADOS_DESDE, minute=0)
             continue
         break
     return t
@@ -27082,7 +27087,7 @@ def _recados_tick() -> dict:
             continue
         proximo = _fecha_utc(fila.get("proximo")) or ahora
         if hecho or proximo > ahora or not (RECADOS_DESDE <= local.hour < RECADOS_HASTA) \
-                or (not finde and local.weekday() >= 5) or _tercero_en_curso():
+                or (not finde and _recado_cerrado(local.date())) or _tercero_en_curso():
             continue
         if fila.get("autonomo") or not int(fila.get("intentos") or 0):
             r = _recado_llamar(fila)
