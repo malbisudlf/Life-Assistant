@@ -32,7 +32,7 @@ from collections import defaultdict
 from datetime import datetime
 from statistics import median
 
-from reglas import SIN_DATO, ZONA
+from .reglas import SIN_DATO, ZONA
 
 # Lo que una automatización puede mover. Un sensor dispara; esto es lo que se dispara.
 ACTUABLES = ("light", "switch", "cover", "climate", "fan", "lock", "input_boolean")

@@ -22,11 +22,11 @@ import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+# Lo compartido con el backend vive en `backend/gemelo_casa/`: es lo único que entra en su
+# imagen de Docker, y Jarvis usa el mismo reproductor que esta consola.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 
-import historia   # noqa: E402
-import reglas     # noqa: E402
-import rutinas    # noqa: E402
+from gemelo_casa import historia, reglas, rutinas   # noqa: E402
 
 CASA = Path(os.environ.get("GEMELO_DIR", Path.home() / "gemelo-casa"))
 

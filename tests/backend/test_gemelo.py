@@ -7,11 +7,9 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "gemelo"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "backend"))
 
-import historia   # noqa: E402
-import reglas     # noqa: E402
-import rutinas    # noqa: E402
+from gemelo_casa import historia, reglas, rutinas   # noqa: E402
 
 ZONA = ZoneInfo("Europe/Madrid")
 GARAJE, MOVIL, LUZ, TEMP = "binary_sensor.puerta_garaje", "device_tracker.movil", "light.entrada", "sensor.temp"

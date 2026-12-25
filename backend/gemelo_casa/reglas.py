@@ -47,6 +47,28 @@ def _numero(estado):
         return None
 
 
+def _hora(hhmm) -> None:
+    """ValueError si no es una hora del día. «24:00» vale: es el final de un «entre»."""
+    if not 0 <= _minutos(hhmm) <= 1440 or not 0 <= int(str(hhmm).split(":")[1]) < 60:
+        raise ValueError(hhmm)
+
+
+# Lo que cabe en cada pieza. Una clave que no se entiende es un error, no algo que saltarse:
+# una condición ignorada en silencio daría una cuenta falsa con toda la seguridad del mundo.
+CLAVES = {"id", "descripcion", "cuando", "si", "espera_min", "en_falso_si", "entonces"}
+_FORMAS_CUANDO = ({"a_las"}, {"entidad", "pasa_a", "de", "durante_min"},
+                  {"entidad", "por_encima", "durante_min"}, {"entidad", "por_debajo", "durante_min"})
+_FORMAS_SI = ({"entre"}, {"dias"}, {"entidad", "es"}, {"entidad", "no_es"},
+              {"entidad", "por_encima"}, {"entidad", "por_debajo"})
+
+
+def _sobra(pieza: dict, formas, donde: str) -> str:
+    if any(set(pieza) <= f for f in formas):
+        return ""
+    return (f"`{donde}` mezcla o lleva campos que no existen ({', '.join(sorted(map(str, pieza)))}). Vale una de: "
+            + "; ".join(", ".join(sorted(f)) for f in formas) + ".")
+
+
 def validar(regla: dict) -> str:
     """'' si la regla se entiende; si no, qué le pasa."""
     if not isinstance(regla, dict) or not isinstance(regla.get("cuando"), dict):
@@ -54,22 +76,40 @@ def validar(regla: dict) -> str:
     c = regla["cuando"]
     try:
         if "a_las" in c:
-            _minutos(c["a_las"])
+            _hora(c["a_las"])
         elif not c.get("entidad"):
             return "`cuando` necesita `entidad` o `a_las`."
         elif not any(k in c for k in ("pasa_a", "por_encima", "por_debajo")):
             return "`cuando` necesita `pasa_a`, `por_encima` o `por_debajo`."
+        elif not isinstance(c["entidad"], str):
+            return "`entidad` es una sola, no una lista."
+        if set(regla) - CLAVES:
+            return f"La regla no tiene {', '.join(sorted(set(regla) - CLAVES))}. Tiene: {', '.join(sorted(CLAVES))}."
+        sobra = _sobra(c, _FORMAS_CUANDO, "cuando")
+        if sobra:
+            return sobra
         for k in ("por_encima", "por_debajo", "durante_min"):
             if k in c:
                 float(c[k])
+        if float(c.get("durante_min") or 0) < 0 or float(regla.get("espera_min") or 0) < 0:
+            return "Los minutos no pueden ser negativos."
         for s in regla.get("si") or []:
             if "entre" in s:
-                _minutos(s["entre"][0]), _minutos(s["entre"][1])
+                desde, hasta = s["entre"]
+                _hora(desde), _hora(hasta)
             elif "dias" in s:
                 if any(d not in DIAS for d in s["dias"]):
                     return f"Los días son {', '.join(DIAS)}."
             elif not s.get("entidad") or not any(k in s for k in ("es", "no_es", "por_encima", "por_debajo")):
                 return "Cada condición de `si` necesita `entidad` con `es`/`no_es`/`por_encima`/`por_debajo`, o `entre`, o `dias`."
+            elif not isinstance(s["entidad"], str):
+                return "`entidad` es una sola, no una lista: una condición por aparato."
+            sobra = _sobra(s, _FORMAS_SI, "si")
+            if sobra:
+                return sobra
+            for k in ("por_encima", "por_debajo"):
+                if k in s:
+                    float(s[k])
         f = regla.get("en_falso_si")
         if f is not None and not (f.get("entidad") and "pasa_a" in f and float(f.get("antes_de_min", 0)) > 0):
             return "`en_falso_si` necesita `entidad`, `pasa_a` y `antes_de_min`."
@@ -221,6 +261,29 @@ def reproducir(regla: dict, cambios: list, desde: float | None = None, hasta: fl
     return _informe(regla, disparos, desde, hasta)
 
 
+def reproducir_varias(reglas: list, cambios: list, desde: float | None = None,
+                      hasta: float | None = None) -> dict:
+    """Varias reglas que son una sola automatización (en Home Assistant caben varios
+    disparadores en una): se juntan los disparos, y dos en el mismo segundo son uno."""
+    juntos: dict = {}
+    for r in reglas:
+        for d in reproducir(r, cambios, desde, hasta)["lista"]:
+            juntos.setdefault(int(d["ts"]), d)
+    disparos = [juntos[k] for k in sorted(juntos)]
+    for antes, d in zip([None] + disparos, disparos):
+        d["rafaga"] = antes is not None and d["ts"] - antes["ts"] < RAFAGA_S
+    if desde is None and cambios:
+        desde = cambios[0][0]
+    if hasta is None and cambios:
+        hasta = cambios[-1][0]
+    return _informe(reglas[0], disparos, desde, hasta)
+
+
+def _elige_la_hora(regla: dict) -> bool:
+    """Si la propia regla dice a qué horas: entonces saltar de madrugada no tiene nada de raro."""
+    return "a_las" in regla["cuando"] or any("entre" in s for s in regla.get("si") or [])
+
+
 def _informe(regla: dict, disparos: list, desde, hasta) -> dict:
     dias = max(1, round(((hasta or 0) - (desde or 0)) / 86400)) if disparos or desde is not None else 0
     por_dia = Counter(d["cuando"][:10] for d in disparos)
@@ -235,6 +298,9 @@ def _informe(regla: dict, disparos: list, desde, hasta) -> dict:
         "en_falso": sum(d["en_falso"] for d in disparos),
         "en_rafaga": sum(d["rafaga"] for d in disparos),
         "de_madrugada": sum(n for h, n in por_hora.items() if h < 7),
+        # Disparos con al menos una marca: sumar las marcas contaría dos veces el mismo.
+        "dudosos": sum(d["tras_reconexion"] or d["en_falso"] or d["rafaga"]
+                       or (not _elige_la_hora(regla) and int(d["cuando"][11:13]) < 7) for d in disparos),
         "por_hora": dict(sorted(por_hora.items())),
         "por_dia_semana": {d: por_semana[d] for d in DIAS if por_semana[d]},
         "lista": disparos,
