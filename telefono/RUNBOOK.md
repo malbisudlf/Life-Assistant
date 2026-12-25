@@ -391,6 +391,7 @@ está encendido `RECORDAR_CUANDO`), `cancelar_recordatorio`,
 `dejar_de_vigilar`, `quitar_regla`, `reintentar_job`, `relanzar_agente`,
 `lanzar_streaming`, `enviar_resumen`, `configurar_resumen_diario`, `anular_noche`,
 `pc_abrir`, `pc_multimedia`, `pc_bloquear`, `pc_decir`, `tele`, `casa_anunciar`,
+`ensenar` («enséñamelo en la tele» o en el PC, y «quítalo» con `tipo: quitar`),
 `camaras_vigilar`, `camaras_cuando`, `casa_cuando`, `indexadores_probar`,
 `indexadores_flaresolverr` (estas dos tardan hasta dos minutos: **avísale antes**),
 `recado_encargar` (lo mismo, pero **hasta conseguirlo**: si no lo cogen o le dicen que
