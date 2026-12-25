@@ -222,7 +222,7 @@ class TestReenviarElPermiso:
         r = main._j_reenviar_permiso()
         assert r["ok"] is True and r["canal"] == "movil" and r["pr"] == 300
         aviso = main._avisos_movil[0]
-        assert aviso["id"] == self.RID and aviso["critico"] is True
+        assert aviso["id"] == self.RID and aviso["critico"] is False
         assert aviso["acciones"][0]["action"] == f"LA_DESPLEGAR_{self.RID}"
 
     def test_sin_aviso_apuntado_manda_uno_nuevo_con_el_mismo_boton(self, mock_requests,

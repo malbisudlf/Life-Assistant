@@ -18454,13 +18454,15 @@ REGLA_WA_CITA          = "whatsapp_cita"
 REGLA_WA_ENTRENO       = "whatsapp_entreno"
 REGLA_WA_ENTRENO_INFO  = "whatsapp_entreno_info"
 # Las que dejan TRABAJO PARADO hasta que contestes: un arreglo verificado esperando
-# permiso y una sesión que no puede seguir sin ti. Son las que suenan con el móvil en
-# silencio, y por lo mismo las que no se pueden pasar a mañana por el presupuesto del día
-# ni esperar a que salgas del gimnasio: hasta el 2026-10-11 el permiso de despliegue
+# permiso y una sesión que no puede seguir sin ti. Por eso no se pueden pasar a mañana por
+# el presupuesto del día ni esperar a que salgas del gimnasio: hasta el 2026-10-11 el permiso de despliegue
 # (PRIO_ALTA) entraba en el presupuesto como cualquier regla, y con tres avisos ya
 # salidos se iba a las 08:30 del día siguiente mientras el teléfono sonaba diciendo «te
 # acabo de mandar la notificación».
 _REGLAS_BLOQUEANTES    = (REGLA_DESPLIEGUE, REGLA_SESION_BLOQUEADA)
+# Las que además suenan con el móvil en silencio. El permiso de despliegue dejó de estar
+# aquí el 2026-12-25 (ver `DESPLIEGUE_LLAMA`): puede esperar, y despertó a Mikel.
+_REGLAS_CRITICAS       = (REGLA_SESION_BLOQUEADA,)
 # El parte del turno de noche. No se valora con «útil / no útil» como los demás: lo que
 # se hace con él es abrirlo y aprobar lo que hay dentro, así que sus botones son otros.
 REGLA_NOCHE            = "noche"
@@ -24626,8 +24628,8 @@ def _notificar(titulo: str, texto: str, *, voz: bool = False, aviso_id: str = ""
     puede hacer sin ellos.
 
     `critico` pide que suene **aunque el móvil esté en silencio**. Lo decide el backend por
-    la misma regla que el teléfono (`docs/LLAMADAS.md`): solo lo que se queda BLOQUEADO
-    hasta que contestes, que hoy es exactamente una cosa, el permiso de despliegue. Si
+    la regla del aviso (`_REGLAS_CRITICAS`), que hoy es exactamente una: una sesión que no
+    puede seguir sin ti. El permiso de despliegue lo fue hasta el 2026-12-25. Si
     algún día suena por algo que podía esperar, dejarás de mirarlo — y con él se irá el
     aviso que sí importaba.
 
@@ -31161,8 +31163,7 @@ def _j_reenviar_permiso() -> dict:
             canal = _notificar("⏰ Arreglo esperando permiso",
                                f"El PR #{pr} está con el CI en verde.\n\n¿Lo subo a main? "
                                f"Luego {PASO_QUE_FALTA}.",
-                               aviso_id=rid, acciones=_acciones_aviso(rid, REGLA_DESPLIEGUE),
-                               critico=True)
+                               aviso_id=rid, acciones=_acciones_aviso(rid, REGLA_DESPLIEGUE))
         except Exception as e:
             logger.warning("Despliegue: no se pudo reenviar el permiso de %s (%s)", rid, e)
             canal = ""
@@ -33308,6 +33309,12 @@ class PrListoIn(BaseModel):
 # id del permiso: el 409 es «ya sonó». Esas filas no gastan el tope de las cotidianas
 # (`_llamadas_cotidianas_hoy` solo cuenta las reglas de su catálogo).
 _despliegue_por_llamar: bool | None = None
+# Si el permiso de despliegue, además del aviso, llama por teléfono. Apagado desde el
+# 2026-12-25: ese día un test intermitente dejó un PR esperando permiso a las tres de la
+# mañana, el móvil se desenchufó a las 06:01 (lo que cuenta como despertar) y a las 07:00
+# en punto sonaron una notificación crítica y tres llamadas. Un arreglo que espera permiso
+# puede esperar: se queda en una notificación normal, a la hora de los avisos.
+DESPLIEGUE_LLAMA = _flag("DESPLIEGUE_LLAMA", "0")
 
 
 def _entregar_aviso_ya(rid: str) -> str:
@@ -33350,7 +33357,7 @@ def _entregar_aviso_ya(rid: str) -> str:
     try:
         canal = _notificar(f"⏰ {texto[:60]}", f"{texto}\n\n— Jarvis", aviso_id=rid,
                            acciones=_acciones_aviso(rid, regla),
-                           critico=regla in _REGLAS_BLOQUEANTES)
+                           critico=regla in _REGLAS_CRITICAS)
     except Exception as e:
         # Mismo criterio que el despachador: si no ha salido, la reserva se libera y el
         # siguiente tick lo vuelve a intentar.
@@ -33440,7 +33447,7 @@ def _llamar_despliegue(rid: str, pr: int = 0) -> bool:
 def _retomar_llamada_despliegue() -> dict:
     """Desde el tick: si quedó un permiso sin llamar porque dormías, llama ahora."""
     global _despliegue_por_llamar
-    if _despliegue_por_llamar is False:
+    if not DESPLIEGUE_LLAMA or _despliegue_por_llamar is False:
         return {}
     if not _telefono_puede_sonar(_ahora_local())[0]:
         return {}
@@ -33523,14 +33530,15 @@ def revision_pr_listo(request: Request, body: PrListoIn, token: str = ""):
              f"verde.\n\n¿Lo subo a main? Luego {PASO_QUE_FALTA}.")
     apuntado = _apuntar_aviso(REGLA_DESPLIEGUE, texto, prioridad=PRIO_ALTA,
                               cuando=_cuando_avisar(_ahora_local()), id=rid)
-    # Y además suena el teléfono, pero solo si estás despierto: un PR que se pone verde de
+    # Con `DESPLIEGUE_LLAMA`, además suena el teléfono, solo si estás despierto: un PR verde de
     # madrugada sonaba de madrugada. Si no puede sonar (o no se ha podido apuntar), se
     # deja pendiente y lo retoma el tick de Home Assistant cuando te despiertes.
-    puede, motivo = _telefono_puede_sonar(_ahora_local())
-    if not (puede and _llamar_despliegue(rid, numero)):
-        _despliegue_por_llamar = True
-        if not puede:
-            logger.info("PR #%s: la llamada del permiso espera (%s)", numero, motivo)
+    if DESPLIEGUE_LLAMA:
+        puede, motivo = _telefono_puede_sonar(_ahora_local())
+        if not (puede and _llamar_despliegue(rid, numero)):
+            _despliegue_por_llamar = True
+            if not puede:
+                logger.info("PR #%s: la llamada del permiso espera (%s)", numero, motivo)
     logger.info("PR #%s listo para desplegar (avería %s)", numero, fila.get("origen"))
     return {"ok": True, "avisado": apuntado, "pr": numero}
 
@@ -34783,13 +34791,11 @@ def _despachar_vencidos(juntos: list, solo_pedidos: bool = False) -> dict:
             canal = _notificar(f"⏰ {titulo}", f"{texto}\n\n— Jarvis",
                                voz=_voz_al_despachar(fila, regla), aviso_id=rid,
                                acciones=_acciones_aviso(rid, regla),
-                               # Los únicos que suenan con el móvil en silencio, y por
-                               # la misma razón los dos: hay trabajo PARADO hasta que
-                               # contestes. Un arreglo verificado esperando permiso, o
-                               # una sesión que no puede seguir sin ti. Lo que solo es
-                               # urgente o importante no entra aquí — es la misma
-                               # frontera que decide quién puede llamarte por teléfono.
-                               critico=regla in _REGLAS_BLOQUEANTES)
+                               # Lo único que suena con el móvil en silencio: una
+                               # sesión que no puede seguir sin ti. Lo que solo es
+                               # urgente o importante no entra aquí, y un arreglo que
+                               # espera permiso tampoco (ver `_REGLAS_CRITICAS`).
+                               critico=regla in _REGLAS_CRITICAS)
             enviados += 1
             if regla and not _es_tuyo(regla):
                 presupuesto -= 1

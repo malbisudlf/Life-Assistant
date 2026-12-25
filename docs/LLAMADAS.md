@@ -47,7 +47,7 @@ Desde que existe la centralita, no todos los «Hablarlo» suenan por el mismo si
 | Motivo | Quién contesta | Botón/disparo |
 |---|---|---|
 | Permiso de despliegue (botón) | Jarvis-GPT, dashboard | «Hablarlo» abre `PantallaLlamada` (`?llamada=1&tipo=despliegue`) |
-| Permiso de despliegue (llamada automática de `pr-listo`) | Jarvis-Claude, centralita | `_llamar_despliegue`. **No puede mergear**: la llamada manda al botón «Desplegar» de la notificación (ver `docs/AVERIAS.md`) |
+| Permiso de despliegue (llamada automática de `pr-listo`) | Jarvis-Claude, centralita | **Apagada desde el 2026-12-25** (`DESPLIEGUE_LLAMA=0`). `_llamar_despliegue`. **No puede mergear**: la llamada manda al botón «Desplegar» de la notificación (ver `docs/AVERIAS.md`) |
 | Avería de infraestructura (vigilancia) | Jarvis-Claude, centralita | Automática, `_llamar()` desde `/vigilancia/estado` |
 | Hallazgo de revisión nocturna / vigilante | Jarvis-Claude, centralita | Botón «Hablarlo» → `POST /revision/{id}/accion` `{"accion":"hablar"}` |
 | Aviso de una sesión de Claude Code | Jarvis-Claude, centralita | Botón «Hablarlo» → `POST /sesion/{id}/accion` `{"accion":"hablar"}` |
@@ -183,7 +183,7 @@ Assistant cuando el móvil deja de cargar, que no depende del túnel.
 |---|---|---|
 | Avería (vigilancia) | Se aplaza; el aviso al móvil sale igual | Sola: el primer sondeo con el teléfono abierto llama, si la avería sigue viva |
 | Alarmas de respaldo (`critico`) | Suena igual (`aunque_duermas`) | — |
-| Permiso de despliegue (`pr-listo`) | Se aplaza; el aviso al móvil sale igual. Hasta ahora sonaba a cualquier hora | El tick de Home Assistant (`_retomar_llamada_despliegue`). Una llamada por permiso: se reserva en `avisos_llamadas`, y esa fila no gasta el tope de las cotidianas |
+| Permiso de despliegue (`pr-listo`), solo con `DESPLIEGUE_LLAMA=1` | Se aplaza; el aviso al móvil sale igual. Hasta ahora sonaba a cualquier hora | El tick de Home Assistant (`_retomar_llamada_despliegue`). Una llamada por permiso: se reserva en `avisos_llamadas`, y esa fila no gasta el tope de las cotidianas |
 | Cotidianas | No suena, y no se aplaza (como antes) | — |
 | «Hablarlo» (revisión, sesión) | Suena (`aunque_duermas`): lo has pedido tú, así que estás despierto | — |
 | Reintentos y buzón de una serie | Heredan el permiso de su primera llamada | — |

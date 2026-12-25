@@ -154,6 +154,11 @@ ni por llamada ni por SMS, el regulador español prohíbe usar móviles con pref
 Caller ID, y comprar número se sale del presupuesto. Todo el detalle, en
 `docs/LLAMADAS.md`.
 
+**El permiso ya no llama ni atraviesa el silencio del móvil** (desde el 2026-12-25). Es una
+notificación normal con su botón, a la hora de los avisos. La llamada sigue escrita detrás
+de `DESPLIEGUE_LLAMA` (apagada); lo que sigue describe cómo se porta si se enciende. El
+porqué, en `docs/BUGS_HISTORICOS.md`.
+
 **La llamada del permiso espera a que estés despierto** (desde el 2026-09-27). Antes
 sonaba a cualquier hora: un arreglo que se ponía verde de madrugada te llamaba de
 madrugada. Ahora el aviso al móvil sale igual, pero la llamada solo si consta tu señal de
@@ -176,8 +181,8 @@ la tengas. Y si aun así no te llega, Jarvis-Claude tiene `reenviar_permiso` (ve
 
 **El permiso tampoco se pasa a mañana ni espera a que salgas del gimnasio.** Junto con el
 aviso de una sesión bloqueada forma `_REGLAS_BLOQUEANTES`: lo que deja trabajo parado
-hasta que contestes. Esas ya eran las únicas que suenan con el móvil en silencio; ahora
-también se saltan el presupuesto del día y la espera por lugar.
+hasta que contestes, y por eso se salta el presupuesto del día y la espera por lugar. Con el
+móvil en silencio solo suena la sesión bloqueada (`_REGLAS_CRITICAS`).
 
 **Quien contesta esa llamada no puede subir nada a `main`.** Por la centralita descuelga
 Jarvis-Claude, que no tiene la herramienta `desplegar` (está fuera de la lista blanca del

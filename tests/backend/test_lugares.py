@@ -271,10 +271,17 @@ class TestDespachoSegunElLugar:
 
     def test_sin_clase_lo_critico_sigue_sonando(self, mock_requests):
         self.clases = []
-        self._pendientes(mock_requests, [self._fila(regla=main.REGLA_DESPLIEGUE,
+        self._pendientes(mock_requests, [self._fila(regla=main.REGLA_SESION_BLOQUEADA,
                                                     prioridad=main.PRIO_URGENTE)])
         assert main._despachar_recordatorios()["recordatorios"] == 1
         assert self.enviados[0]["critico"] is True
+
+    def test_el_permiso_de_despliegue_no_atraviesa_el_silencio(self, mock_requests):
+        self.clases = []
+        self._pendientes(mock_requests, [self._fila(regla=main.REGLA_DESPLIEGUE,
+                                                    prioridad=main.PRIO_ALTA)])
+        assert main._despachar_recordatorios()["recordatorios"] == 1
+        assert self.enviados[0]["critico"] is False
 
 
 class TestEnClaseNadaSuena:
