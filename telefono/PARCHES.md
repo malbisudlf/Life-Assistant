@@ -2863,6 +2863,49 @@ journalctl -u claude-phone-api --since today | grep RESPALDO
 Después, la foto (`telefono/claude-phone/exportar.sh`). Vuelta atrás: `RESPALDO_CODEX=0` en el
 servicio (queda solo la explicación hablada), o `patch -R -p1` del mismo `.diff` y reiniciar.
 
+## El parche 65: el suplente, también con la API caída y al colgar (2026-12-25) — SIN APLICAR
+
+Va encima del 63 y del 64 (la reconexión del MCP), en ese orden.
+
+- **La API caída no estaba cubierta.** Con un 429, 500 o 529, Claude Code 2.1.358 reintenta diez
+  veces: a los 45 s seguía sin dar error, así que el 63 no llegaba a saltar. Ahora, al tercer aviso de
+  reintento (~2 s) se corta ese turno, si no ha usado ninguna herramienta, y con el corte confirmado
+  contesta Codex: Claude no puede revivir y hacerlo otra vez. `SESION_VIVA_REINTENTOS` cambia el 3.
+- **El proceso por turno y los trabajos aparte** también tienen suplente. Si la sesión viva murió
+  después de usar una herramienta, no se repite nada.
+- **Al colgar, Codex muere**, y si la sesión viva se cerraba a mitad ya no se lanza otro Claude para
+  una llamada que no existe.
+- **El tope cuenta desde la pregunta** (26 s, `RESPALDO_HASTA_MS`), no desde que falla Claude: la
+  voice-app se cansa a los 30. Si pasa de `fondoMs`, sigue aparte, como un turno de Claude.
+- **Lo que está haciéndose aparte y lo que no se oyó** también lo lee Codex (podía repetirlo), y
+  `sinOir` ya no pisa un aviso con otro. El aviso de una llamada saliente no gasta Codex ni el «sigo
+  con el suplente», que no lo oía nadie.
+- **`noPuede`** usa la clase que da Claude Code (`rate_limit`, `overloaded`…) y, sin ella, sus
+  mensajes: caza «Credit balance is too low», «out of usage credits», «reached your … limit» y
+  «Unable to connect to API», y no «Context limit reached». Un límite de peticiones ya no se cuenta
+  como cupo agotado.
+
+**`/ask-structured` se queda sin suplente:** no lo ha llamado nadie en los registros que hay.
+
+**Las llamadas a terceros no se quedaban mudas**, según el código: si la sesión de Claude falla, el
+backend sigue con OpenAI hasta el final (`_tercero_turno`). No se ha tocado. Si también fallara
+OpenAI, Jarvis se disculpa y cuelga.
+
+**Latencia, medida en caja** (una frase, sin herramientas, dos turnos): ~1 s de arranque de Codex y
+~3,4 s hasta la respuesta; con esfuerzo `none` en vez de `low`, casi igual. No se ha bajado. Lo siguiente por probar es `codex app-server`, un
+proceso por llamada; ojo, no tiene `--ignore-user-config`.
+
+**Sin probar con el Codex real:** nada de este parche. Sigue pendiente que una acción que se confirma
+(garaje, WhatsApp) acabe en su `✅ CONFIRMAR:`. Los tests usan un Claude y un Codex falsos
+(`test/parche65.test.js`); lo de los reintentos y el corte sí se miró en el Claude Code de caja contra
+una API de mentira.
+
+```bash
+P=~/stack/Life-Assistant/telefono      # con el 64 ya aplicado
+cd ~/.claude-phone-cli && patch -p1 --dry-run < $P/parche-65.diff && patch -p1 -b -z .bak-p65 < $P/parche-65.diff
+sudo systemctl restart claude-phone-api
+```
+
 ## Parakeet afinado solo en español: medido y DESCARTADO tal cual (2026-12-24)
 
 **Veredicto del banco, a 4 bits y con el código de `veloz`: no se pone.** Oye muchos más síes, pero también
