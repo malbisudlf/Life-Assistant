@@ -225,7 +225,7 @@ ATAJO_ACUSE = frozenset({
     "anadir_sesion_entrenamiento",
 })
 # Las de mirar cuya respuesta es siempre la misma frase, que ya trae el resultado.
-ATAJO_LECTURA = frozenset({"parking_deusto"})
+ATAJO_LECTURA = frozenset({"parking_deusto", "camaras_mirar"})
 ATAJO_FRASE_MAX = 240
 # Con cualquiera de estas en el resultado hay algo más que contar: que lo cuente el modelo.
 _ATAJO_PEROS = ("error", "motivo", "aviso", "sin_confirmar", "ya_estaba", "texto_ajeno",
