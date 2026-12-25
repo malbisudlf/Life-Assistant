@@ -2851,7 +2851,7 @@ llamadas a terceros.
 
 **Tests:** `claude-api-server/test/parche63.test.js` (5; con los demás del puente, 34).
 
-**SIN APLICAR.** Solo toca el puente, sin llamadas en curso:
+**Aplicado en caja el 2026-12-25** (`.bak-p63`). Solo toca el puente, sin llamadas en curso:
 
 ```bash
 P=~/stack/Life-Assistant/telefono      # tras el git pull
