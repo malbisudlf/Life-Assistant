@@ -1735,7 +1735,8 @@ def _token_ok(provided: str, expected: str) -> bool:
     """Comparación en tiempo constante; falsa si el token esperado no está configurado."""
     if not expected or not provided:
         return False
-    return hmac.compare_digest(provided, expected)
+    # En bytes: con `str`, compare_digest solo admite ASCII y lanza TypeError con lo demás.
+    return hmac.compare_digest(provided.encode("utf-8", "surrogatepass"), expected.encode("utf-8"))
 
 
 def _graph_fallo(r, contexto: str) -> dict | None:
@@ -3720,7 +3721,7 @@ TALLER_RESUMENES_DIR = os.getenv("TALLER_RESUMENES_DIR", "")
 
 def verify_taller(request: Request):
     provisto = _extract_service_token(request)
-    if not TALLER_TOKEN or not provisto or not hmac.compare_digest(provisto, TALLER_TOKEN):
+    if not _token_ok(provisto, TALLER_TOKEN):
         raise HTTPException(status_code=401, detail="Token del taller no válido")
 
 
@@ -52078,6 +52079,8 @@ _HERRAMIENTAS_AJENAS = frozenset({
     "dia_reconstruir",                                       # con quién habló y qué asuntos le llegaron
     "investigaciones",                                       # un informe hecho leyendo la web
     "buscar_documentos", "leer_documento",                   # un PDF que te mandaron
+    "resumenes_buscar",                                      # el resumen de ese mismo PDF
+    "leer_briefing",                                         # noticias y newsletters de otros
     "buscar_en_internet", "leer_pagina",                     # la web
     "pc_pantalla",                                           # lo que haya abierto: un WhatsApp Web
     "pc_elementos",                                          # los nombres de botones que pone una web
@@ -52119,7 +52122,7 @@ _TRAS_AJENO_SE_PUEDE = frozenset({
     "indexadores_estado", "whatsapp_chats", "whatsapp_leer", "whatsapp_programados", "llamadas_a_otros", "recados",
     "llamada_grabacion",
     "whatsapp_pendientes", "vida_buscar", "dia_reconstruir", "simular_finanzas", "investigaciones",
-    "buscar_documentos", "leer_documento", "ver_proyectos", "github_prs",
+    "buscar_documentos", "leer_documento", "resumenes_buscar", "ver_proyectos", "github_prs",
     # Solo a SU chat de Telegram, sin parámetro de destino: un fichero suyo, a él.
     "enviar_archivo",
     # Su lista de lo que vende. Cambiarla, solo si lo dice él (`_AJENO_SI_LO_PIDES`).
@@ -53059,6 +53062,16 @@ def _tel_turno(llamada: str) -> dict:
     return datos
 
 
+def _sin_corchetes(texto: str) -> str:
+    """El texto sin lo que va entre corchetes, también con otros dentro. Si queda un cierre
+    suelto no se sabe dónde acababa el aviso: solo cuenta lo que viene después. Y si queda
+    una apertura, lo de antes."""
+    antes = None
+    while antes != texto:
+        antes, texto = texto, re.sub(r"\[[^\[\]]*\]", " ", texto)
+    return texto.rsplit("]", 1)[-1].split("[", 1)[0]
+
+
 class TelefonoTurnoIn(BaseModel):
     llamada: str = Field(..., max_length=64)
     texto:   str = Field("", max_length=4000)
@@ -53074,7 +53087,7 @@ def telefono_turno(body: TelefonoTurnoIn, request: Request):
         raise HTTPException(status_code=401, detail="Token inválido")
     if not _TEL_LLAMADA.match(body.llamada):
         raise HTTPException(status_code=422, detail="Llamada inválida")
-    suyo = re.sub(r"\[[^\]]*\]", " ", body.texto)
+    suyo = _sin_corchetes(body.texto)
     ahora = time.time()
     with _tel_turnos_lock:
         for vieja in [k for k, d in _tel_turnos.items() if ahora - d["ts"] > TEL_TURNO_TTL_S]:
@@ -55737,7 +55750,7 @@ def _firma_twilio_ok(request: Request, cuerpo: dict) -> bool:
     esperada = base64.b64encode(
         hmac.new(TWILIO_TOKEN.encode(), datos.encode("utf-8"), hashlib.sha1).digest()
     ).decode()
-    return hmac.compare_digest(firma, esperada)
+    return _token_ok(firma, esperada)
 
 
 @app.post("/telefono/voz")

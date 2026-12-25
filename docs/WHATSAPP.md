@@ -399,7 +399,7 @@ dos motores del chat). Es una frontera de código: no depende de que el modelo s
   el resultado de una herramienta.
 - **Las listas son cerradas.** Una herramienta nueva nace bloqueada tras leer texto ajeno,
   y hay que apuntarla a sabiendas. Traen texto ajeno (`_HERRAMIENTAS_AJENAS`): WhatsApp, lo
-  que dijeron en una llamada, el parte del buzón, los documentos, la web, la pantalla del
+  que dijeron en una llamada, el parte del buzón, los documentos y sus resúmenes, el briefing, la web, la pantalla del
   PC, un MCP y los proyectos. No cuentan `moodle_entregas` ni los títulos de Jellyfin: son
   campos cortos de fuentes concretas, y atarle las manos a «qué entrega tengo, ponme un
   aviso» saldría caro a cambio de poco.
