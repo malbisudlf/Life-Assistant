@@ -2593,6 +2593,14 @@ describe("alarmas de respaldo", () => {
 
   test("el estado se lee en una frase", () => {
     expect(alarmaEstadoTexto({ estado: "armada" })).toBe("puesta");
+    // Varios días sin sonar: hasta cuándo, no «esta vez».
+    const hoy = new Date(2026, 11, 25, 20);
+    const dias = ["2026-12-28", "2026-12-29"];
+    expect(alarmaEstadoTexto({ estado: "armada", saltada: true, no_suena_el: dias[0], no_suena_dias: dias,
+      suena_de_nuevo: "2026-12-30 08:30" }, hoy)).toBe("no suena hasta el mié 30");
+    expect(alarmaEstadoTexto({ estado: "armada", saltada: false, no_suena_el: dias[1] }, hoy))
+      .toBe("puesta · no suena el mar 29");
+    expect(alarmaEstadoTexto({ estado: "armada", saltada: true }, hoy)).toBe("esta vez no suena");
     expect(alarmaEstadoTexto({ estado: "avisada" })).toBe("esperando que confirmes");
     expect(alarmaEstadoTexto({ estado: "escalada", intentos: 3 })).toBe("insistiendo (3)");
     // «Déjame dormir»: sigue puesta, pero tiene que verse que esta vez no suena.

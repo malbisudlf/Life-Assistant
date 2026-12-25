@@ -3061,13 +3061,26 @@ export function alarmaCuandoTexto(alarma, hoy = new Date()) {
   return m ? `${repeticion} a las ${m[1]}:${m[2]}` : repeticion;
 }
 
+/** Una alarma puesta: si hay días en que no suena, cuáles o hasta cuándo. */
+function alarmaPuestaTexto(alarma, hoy) {
+  const dias = alarma?.no_suena_dias || (alarma?.no_suena_el ? [alarma.no_suena_el] : []);
+  if (alarma?.saltada) {
+    return dias.length > 1 && alarma?.suena_de_nuevo
+      ? `no suena hasta ${alarmaDormirDiaTexto(alarma.suena_de_nuevo.slice(0, 10), hoy)}`
+      : "esta vez no suena";
+  }
+  if (!dias.length) return "puesta";
+  return `puesta · no suena ${alarmaDormirDiaTexto(dias[0], hoy)}`
+    + (dias.length > 1 ? ` y ${dias.length - 1} más` : "");
+}
+
 /** Qué está haciendo una alarma ahora mismo, en una palabra. */
-export function alarmaEstadoTexto(alarma) {
+export function alarmaEstadoTexto(alarma, hoy = new Date()) {
   const intentos = Number(alarma?.intentos) || 0;
   switch (alarma?.estado) {
     // «Déjame dormir»: sigue puesta, pero esta vez no va a sonar. Tiene que verse en la
     // fila: una semanal que dice «puesta» a secas parece que te va a despertar igual.
-    case "armada":   return alarma?.saltada ? "esta vez no suena" : "puesta";
+    case "armada":   return alarmaPuestaTexto(alarma, hoy);
     // Ya sonó y sigue esperando respuesta: es lo que más importa distinguir de "puesta",
     // porque significa que la casa está a punto de despertarse.
     case "avisada":  return "esperando que confirmes";

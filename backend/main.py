@@ -19045,6 +19045,52 @@ def _alarma_dias(valor) -> list:
     return sorted(fuera)
 
 
+# Los días que una alarma se salta. El primero va donde siempre, en `saltar` (una columna
+# `date`: no le cabe otro); los demás, detrás de los días en `repetir`: «1,2,3,no:2026-12-31».
+# Misma fila y mismo PATCH, sin migración, y lo que solo entiende lo de antes lo lee bien:
+# `_alarma_dias` tira lo que no sea un día. Perder una de estas marcas es que suene.
+_ALARMA_SALTO = "no:"
+
+
+def _alarma_saltos(fila: dict) -> set:
+    """Los días locales (`date`) que esa alarma no suena. Lo ilegible no cuenta: ante la
+    duda, suena."""
+    crudos = [str(fila.get("saltar") or "")]
+    if isinstance(fila.get("repetir"), str):
+        crudos += [t.strip()[len(_ALARMA_SALTO):] for t in fila["repetir"].split(",")
+                   if t.strip().startswith(_ALARMA_SALTO)]
+    fuera = set()
+    for crudo in crudos:
+        try:
+            fuera.add(datetime.strptime(crudo, "%Y-%m-%d").date())
+        except ValueError:
+            continue
+    return fuera
+
+
+def _alarma_repetir_guardar(dias, saltos=()) -> Optional[str]:
+    """La columna `repetir`: los días de la semana y, detrás, los que se salta de más."""
+    dias = _alarma_dias(dias)
+    return ",".join([str(d) for d in dias]
+                    + [f"{_ALARMA_SALTO}{d.isoformat()}" for d in sorted(saltos) if dias]) or None
+
+
+def _alarma_saltos_cambios(fila: dict, saltos: set) -> dict:
+    """Lo que hay que escribir para que esa alarma se salte justo `saltos`. Los pasados se
+    caen solos, y `repetir` solo va si cambia."""
+    suyo   = _alarma_cuando(fila).astimezone(LOCAL_TZ).date()
+    desde  = min(suyo, datetime.now(LOCAL_TZ).date())
+    orden  = sorted(d for d in saltos if d >= desde)
+    dias   = _alarma_dias(fila.get("repetir"))
+    if not dias:                       # de una sola vez: solo puede saltarse su día
+        orden = [d for d in orden if d == suyo]
+    cambios = {"saltar": orden[0].isoformat() if orden else None}
+    repetir = _alarma_repetir_guardar(dias, orden[1:])
+    if dias and (_ALARMA_SALTO in str(fila.get("repetir")) or orden[1:]) and repetir != fila.get("repetir"):
+        cambios["repetir"] = repetir
+    return cambios
+
+
 def _alarma_repeticion_texto(dias) -> str:
     """"todos los lunes", "los lunes, miércoles y viernes", "todos los días"."""
     dias = _alarma_dias(dias)
@@ -19112,8 +19158,10 @@ def _alarma_reprogramar(fila: dict, estado_previo: str, ahora: datetime) -> Opti
                "confirmado_at": None}
     # La marca de ESTA vez se borra. Una de más adelante («la de las 8:30, el jueves no», dicho
     # el martes) tiene que llegar viva al jueves: ni se toca.
-    if str(fila.get("saltar") or "") <= cuando.astimezone(LOCAL_TZ).date().isoformat():
-        cambios["saltar"] = None
+    suyo = cuando.astimezone(LOCAL_TZ).date()
+    quedan = {d for d in _alarma_saltos(fila) if d > suyo}
+    if not quedan or quedan != _alarma_saltos(fila):
+        cambios.update(_alarma_saltos_cambios(fila, quedan))
     if not _alarma_reservar(fila, estado_previo, cambios):
         return None
     # El reloj puede estar durmiendo hasta dentro de horas: sin esto, la alarma rearmada
@@ -19499,9 +19547,7 @@ def _alarma_saltada(fila: dict) -> bool:
     de esta vez: una marca vieja (de una semana que ya pasó, o de antes de editarla a
     otro día) no coincide con nada y no calla nada."""
     cuando = _alarma_cuando(fila)
-    saltar = str(fila.get("saltar") or "")
-    return bool(cuando and saltar) and \
-        cuando.astimezone(LOCAL_TZ).date().isoformat() == saltar
+    return bool(cuando) and cuando.astimezone(LOCAL_TZ).date() in _alarma_saltos(fila)
 
 
 def _alarma_saltar(fila: dict, ahora: datetime) -> None:
@@ -19626,6 +19672,18 @@ def _alarma_editar(alarma_id: str, fecha: str, hora: str, etiqueta: str = "",
                "escalado_at":   None,
                "confirmado_at": None}
 
+    if dias:
+        # Cambiarle la hora no le quita las vacaciones: los días saltados de más viajan en
+        # `repetir`, que esto reescribe. Si no se pueden leer se pierden, y entonces suena.
+        try:
+            antes = next((f for f in _alarma_leer_vivas() if str(f.get("id")) == alarma_id), None)
+            primero = str((antes or {}).get("saltar") or "")
+            cambios["repetir"] = _alarma_repetir_guardar(dias, [
+                d for d in _alarma_saltos(antes or {})
+                if d.isoformat() != primero and d >= datetime.now(LOCAL_TZ).date()])
+        except Exception as e:   # noqa: BLE001
+            logger.warning("Alarma %s: editada sin poder leer sus días saltados (%s)", alarma_id, _causa(e))
+
     def _patch(filtro_estado):
         r = http.patch(f"{ALARMAS_URL}?id=eq.{alarma_id}&{filtro_estado}",
                        headers={**supabase_headers(), "Prefer": "return=representation"},
@@ -19666,6 +19724,8 @@ def _alarma_listar(filas: Optional[list] = None) -> list:
         cuando = _alarma_cuando(fila)
         if cuando is None:
             continue
+        suyo   = cuando.astimezone(LOCAL_TZ).date()
+        saltos = [d.isoformat() for d in sorted(_alarma_saltos(fila)) if d >= suyo]
         fuera.append({"id": fila.get("id"),
                       "cuando": cuando.astimezone(LOCAL_TZ).strftime("%Y-%m-%d %H:%M"),
                       "etiqueta": fila.get("etiqueta") or "",
@@ -19674,8 +19734,10 @@ def _alarma_listar(filas: Optional[list] = None) -> list:
                       "repetir": _alarma_dias(fila.get("repetir")),
                       "saltada": fila.get("estado") == "armada" and _alarma_saltada(fila),
                       # Un día suelto en que no suena, aunque no sea la próxima vez.
-                      **({"no_suena_el": str(fila["saltar"])} if str(fila.get("saltar") or "")
-                         >= cuando.astimezone(LOCAL_TZ).date().isoformat() else {}),
+                      # `no_suena_el` es el primero (lo que ya se leía); con varios, van todos.
+                      **({"no_suena_el": saltos[0], "suena_de_nuevo": _alarma_vuelve(fila)}
+                         if saltos else {}),
+                      **({"no_suena_dias": saltos} if len(saltos) > 1 else {}),
                       # «5 minutos más»: a qué hora vuelve a sonar.
                       "vuelve": (_alarma_cuando(fila, "avisado_at").astimezone(LOCAL_TZ)
                                  .strftime("%H:%M")
@@ -19749,52 +19811,45 @@ def _alarma_dejame_dormir(deshacer: bool = False) -> dict:
     del_dia = _alarma_dormir_de(filas, dia)
     if deshacer:
         # La marca de otro día («el jueves no») no es de este «déjame dormir».
-        del_dia = [f for f in del_dia if str(f.get("saltar") or dia) == dia]
-    # Una marca por alarma: la de esta mañana se lleva la que hubiera puesta para más adelante,
-    # y ese día volvería a sonar sin que él lo supiera.
-    pisadas = {str(f.get("id")): f for f in del_dia if str(f.get("saltar") or "") > dia}
-    ids     = [str(f.get("id")) for f in del_dia if re.match(_UUID_PATTERN, str(f.get("id") or ""))]
-    if not ids:
+        del_dia = [f for f in del_dia if _alarma_saltada(f) or not _alarma_saltos(f)]
+    del_dia = [f for f in del_dia if re.match(_UUID_PATTERN, str(f.get("id") or ""))]
+    if not del_dia:
         return {"ok": True, "hecho": False, "motivo": "no hay ninguna alarma que saltar"}
     # Condicional sobre `armada`, como todo aquí: si mientras tanto empezó a sonar, la
     # marca ya no tiene nada que callar — para eso está «estoy despierto».
-    r = http.patch(
-        f"{ALARMAS_URL}?id=in.({','.join(ids)})&estado=eq.armada",
-        headers={**supabase_headers(), "Prefer": "return=representation"},
-        json={"saltar": None if deshacer else dia},
-    )
-    if r.status_code >= 300:
-        raise _supabase_error(r)
-    tocadas = r.json() or []
-    detalle = []
-    for fila in sorted(tocadas, key=lambda f: str(f.get("cuando") or "")):
-        cuando = _alarma_cuando(fila)
-        if cuando is None:
-            continue
-        vuelve = _alarma_proxima(cuando, fila.get("repetir"), cuando)
-        detalle.append({"hora":     cuando.astimezone(LOCAL_TZ).strftime("%H:%M"),
-                        "etiqueta": fila.get("etiqueta") or "",
-                        "repeticion": _alarma_repeticion_texto(fila.get("repetir")),
-                        "vuelve":   vuelve.strftime("%Y-%m-%d %H:%M") if vuelve and not deshacer else None})
+    el_dia = {datetime.strptime(dia, "%Y-%m-%d").date()}
+    tocadas, fallos = _alarma_guardar_saltos(
+        [(f, _alarma_saltos(f) - el_dia if deshacer else _alarma_saltos(f) | el_dia) for f in del_dia],
+        "estado=eq.armada")
+    detalle = [{"hora":       _alarma_hora_local(fila),
+                "etiqueta":   fila.get("etiqueta") or "",
+                "repeticion": _alarma_repeticion_texto(fila.get("repetir")),
+                "vuelve":     None if deshacer else _alarma_vuelve(fila)}
+               for fila in sorted(tocadas, key=lambda f: str(f.get("cuando") or ""))]
     logger.info("Alarmas: «déjame dormir» %s para el %s (%d)",
                 "deshecho" if deshacer else "puesto", dia, len(tocadas))
-    perdidas = [pisadas[i] for i in (str(f.get("id")) for f in tocadas) if i in pisadas]
     return {"ok": True, "hecho": bool(tocadas), "dia": dia, "deshecho": deshacer,
             "cuantas": len(tocadas), "alarmas": detalle,
-            **({"ojo": "; ".join(
-                f"La de las {_alarma_hora_local(f)} se iba a saltar el {f['saltar']} y ahora ese día "
-                "sonará: solo sé saltarme un día de cada alarma" for f in perdidas)} if perdidas else {})}
+            **({"frase": _alarma_saltos_frase(tocadas, sorted(el_dia), deshacer)} if tocadas else {}),
+            **({"motivo": _alarma_fallos_texto(fallos, deshacer)} if fallos else {})}
 
 
 # ── Una alarma, un día ───────────────────────────────────────────────────────
 # «La de las ocho y media, quítala, pero solo mañana» (cinco veces en noviembre y diciembre de
 # 2026): cancelar la mataba para siempre y «déjame dormir» se llevaba también la que sí quería.
-# Es la misma marca `saltar`, puesta en una alarma concreta y un día concreto.
+# Es la misma marca, puesta en una alarma concreta y un día concreto, o en varios: «el jueves y
+# el viernes no», «hasta el 7 de enero no» (2026-12-25: solo cabía uno, y el segundo pisaba al
+# primero). Cada día se pone y se quita sin tocar los demás.
+
+# Lo más que se calla de una vez. Un despertador mudo un año por un año mal entendido no se
+# nota hasta que se llega tarde.
+ALARMA_SALTOS_MAX_DIAS = 62
+
 
 def _alarma_suena_el(fila: dict, dia: date) -> bool:
     """¿Sonaría esa alarma ese día? Cuenta la semanal que aún no ha llegado a él."""
     cuando = _alarma_cuando(fila)
-    if cuando is None or str(fila.get("saltar") or "") == dia.isoformat():
+    if cuando is None or dia in _alarma_saltos(fila):
         return False
     suyo = cuando.astimezone(LOCAL_TZ).date()
     if suyo == dia:
@@ -19810,66 +19865,174 @@ def _alarma_horas(filas: list) -> list:
     return sorted({_alarma_hora_local(f) for f in filas})
 
 
-def _alarma_saltar_dia(dia: str = "", hora: str = "", deshacer: bool = False, menos: str = "") -> dict:
-    """Que ese día no suene la de esa hora (o ninguna, sin hora). Las demás, y los demás días,
-    siguen igual. `menos` es la que se queda: la que se acaba de poner."""
-    dia, hora = str(dia or "").strip(), str(hora or "").strip()
+def _alarma_vuelve(fila: dict, tras: Optional[date] = None) -> Optional[str]:
+    """La próxima vez que suena de verdad (después de `tras`, si se da), contando los días
+    saltados. `None`: no vuelve."""
+    cuando = _alarma_cuando(fila)
+    if cuando is None:
+        return None
+    suyo = cuando.astimezone(LOCAL_TZ).date()
+    if tras:
+        suyo = max(suyo, tras + timedelta(days=1))
+    for n in range(2 * ALARMA_SALTOS_MAX_DIAS + 8):
+        if _alarma_suena_el(fila, suyo + timedelta(days=n)):
+            return f"{(suyo + timedelta(days=n)).isoformat()} {_alarma_hora_local(fila)}"
+    return None
+
+
+def _alarma_guardar_saltos(pares: list, filtro_estado: str) -> tuple:
+    """Escribe los días saltados de cada `(fila, saltos)`. Devuelve las filas como han quedado
+    y las que no se han podido cambiar. Las que quedan igual van en un solo PATCH."""
+    grupos: dict = {}
+    for fila, saltos in pares:
+        cambios = _alarma_saltos_cambios(fila, saltos)
+        # Reescribir `repetir` solo vale sobre el que se leyó: si entretanto cambiaste los
+        # días de la alarma, manda lo tuyo.
+        filtro = f"&repetir=eq.{quote(str(fila['repetir']), safe='')}" if "repetir" in cambios else ""
+        grupos.setdefault((json.dumps(cambios), filtro), []).append(fila)
+    hechas, fallos, error = [], [], None
+    for (cambios, filtro), filas in grupos.items():
+        cambios = json.loads(cambios)
+        try:
+            r = http.patch(
+                f"{ALARMAS_URL}?id=in.({','.join(str(f['id']) for f in filas)})&{filtro_estado}{filtro}",
+                headers={**supabase_headers(), "Prefer": "return=representation"}, json=cambios)
+            if r.status_code >= 300:
+                raise _supabase_error(r)
+            idas = {str(f.get("id")) for f in r.json() or []}
+        except Exception as e:   # noqa: BLE001
+            # Con otra ya cambiada, un error a secas le haría creer que no se ha hecho nada.
+            logger.warning("Alarmas: no se han podido cambiar los días saltados (%s)", _causa(e))
+            error, idas = e, set()
+        for f in filas:
+            (hechas if str(f["id"]) in idas else fallos).append(
+                {**f, **cambios} if str(f["id"]) in idas else f)
+    if error is not None and not hechas:
+        raise error
+    return hechas, fallos
+
+
+def _alarma_fallos_texto(filas: list, deshacer: bool) -> str:
+    return (f"No he podido cambiar la de las {', '.join(_alarma_horas(filas))}: "
+            + ("sigue como estaba" if deshacer else "esa va a sonar"))
+
+
+def _alarma_dia_texto(dia: date) -> str:
+    return f"{_ALARMA_DIAS_NOMBRE[dia.isoweekday() - 1]} {dia.day} de {_PODCAST_MESES[dia.month - 1]}"
+
+
+def _alarma_saltos_frase(filas: list, dias: list, deshacer: bool) -> str:
+    """Lo que Jarvis dice en alto: qué días y, sobre todo, cuándo vuelve a sonar."""
+    textos = [_alarma_dia_texto(d) for d in dias]
+    if len(dias) > 3:
+        cuales = f"en {len(dias)} días, del {textos[0]} al {textos[-1]}"
+    else:
+        cuales = "el " + (", el ".join(textos[:-1]) + " y el " if len(textos) > 1 else "") + textos[-1]
+    horas = _alarma_horas(filas)
+    quien = ("La de las " if len(horas) == 1 else "Las de las ") + \
+        (", ".join(horas[:-1]) + " y " if len(horas) > 1 else "") + horas[-1]
+    if deshacer:
+        return f"{quien} {'vuelve' if len(horas) == 1 else 'vuelven'} a sonar {cuales}."
+    vuelven = sorted(v for v in (_alarma_vuelve(f, dias[0]) for f in filas) if v)
+    cola = ""
+    if vuelven:
+        v = datetime.strptime(vuelven[0], "%Y-%m-%d %H:%M")
+        cola = f" Vuelve a sonar el {_alarma_dia_texto(v.date())} a las {v:%H:%M}."
+    return f"{quien} no {'suena' if len(horas) == 1 else 'suenan'} {cuales}.{cola}"
+
+
+def _alarma_fechas(dia: str, hasta: str, dias, hoy: date) -> tuple:
+    """`(fechas, motivo)` de «el jueves», «el jueves y el viernes» o «hasta el 7 de enero»."""
+    try:
+        sueltas = [datetime.strptime(str(d).strip(), "%Y-%m-%d").date()
+                   for d in ([dias] if isinstance(dias, str) else dias or []) if str(d).strip()]
+        desde = datetime.strptime(dia, "%Y-%m-%d").date() if dia else None
+        fin   = datetime.strptime(hasta, "%Y-%m-%d").date() if hasta else None
+    except (TypeError, ValueError):
+        return [], "El día va como YYYY-MM-DD"
+    if fin:
+        desde = max(desde or hoy, hoy)
+        if fin < desde:
+            return [], "Ese día ya ha pasado" if fin < hoy else "El último día va antes que el primero"
+        if (fin - desde).days >= ALARMA_SALTOS_MAX_DIAS:
+            return [], f"No la callo más de {ALARMA_SALTOS_MAX_DIAS} días de una vez"
+        sueltas += [desde + timedelta(days=n) for n in range((fin - desde).days + 1)]
+    elif desde:
+        sueltas.append(desde)
+    fechas = sorted({d for d in sueltas if d >= hoy})
+    if sueltas and not fechas:
+        return [], "Ese día ya ha pasado"
+    if fechas and (fechas[-1] - hoy).days > 2 * ALARMA_SALTOS_MAX_DIAS:
+        return [], "Ese día queda demasiado lejos: revisa el año"
+    return fechas, None
+
+
+def _alarma_saltar_dia(dia: str = "", hora: str = "", deshacer: bool = False, menos: str = "",
+                       hasta: str = "", dias=None, todos: bool = False) -> dict:
+    """Que ese día —o esos— no suene la de esa hora (o ninguna, sin hora). Las demás, y los
+    demás días, siguen igual. `menos` es la que se queda: la que se acaba de poner. `todos`,
+    al deshacer, quita cuanto haya saltado."""
+    dia, hora, hasta = (str(x or "").strip() for x in (dia, hora, hasta))
     if re.fullmatch(r"\d:\d\d", hora):
         hora = f"0{hora}"
     if hora and not _HORA_RE.match(hora):
         return {"ok": False, "motivo": "La hora va como HH:MM"}
-    hoy, filas = datetime.now(LOCAL_TZ).date(), [f for f in _alarma_leer_vivas() if _alarma_cuando(f)]
-    es_la_hora = lambda f: not hora or _alarma_hora_local(f) == hora   # noqa: E731
+    hoy = datetime.now(LOCAL_TZ).date()
+    fechas, motivo = _alarma_fechas(dia, hasta, dias, hoy)
+    if motivo:
+        return {"ok": False, "motivo": motivo}
+    filas = [f for f in _alarma_leer_vivas() if _alarma_cuando(f)]
+    mias  = [f for f in filas if str(f.get("id") or "") != menos
+             and re.match(_UUID_PATTERN, str(f.get("id") or ""))
+             and (not hora or _alarma_hora_local(f) == hora)]
 
-    def _de(d: date) -> list:
-        """Las que tocan ese día: las que suenan o, al deshacer, las que están saltadas."""
-        return [f for f in filas if str(f.get("id") or "") != menos
-                and (str(f.get("saltar") or "") == d.isoformat() if deshacer else _alarma_suena_el(f, d))]
+    def _toca(f: dict, d: date) -> bool:
+        """Suena ese día o, al deshacer, se lo está saltando."""
+        return d in _alarma_saltos(f) if deshacer else _alarma_suena_el(f, d)
 
-    if dia:
-        try:
-            el_dia = datetime.strptime(dia, "%Y-%m-%d").date()
-        except ValueError:
-            return {"ok": False, "motivo": "El día va como YYYY-MM-DD"}
-        if el_dia < hoy:
-            return {"ok": False, "motivo": "Ese día ya ha pasado"}
-    else:
-        # Solo la hora: la próxima vez que suene esa.
-        el_dia = next((d for d in (hoy + timedelta(days=n) for n in range(8))
-                       if any(map(es_la_hora, _de(d)))), hoy)
-    del_dia = _de(el_dia)
-    tocan   = [f for f in del_dia if es_la_hora(f) and re.match(_UUID_PATTERN, str(f.get("id") or ""))]
-    iso     = el_dia.isoformat()
-    if not tocan:
+    if not fechas and deshacer and todos:
+        fechas = sorted({d for f in mias for d in _alarma_saltos(f) if d >= hoy})
+    elif not fechas:
+        # Solo la hora: la próxima vez que suene esa (o, al deshacer, el primer día saltado).
+        fechas = (sorted({d for f in mias for d in _alarma_saltos(f) if d >= hoy})[:1] if deshacer else
+                  [d for d in (hoy + timedelta(days=n) for n in range(ALARMA_SALTOS_MAX_DIAS))
+                   if any(_alarma_suena_el(f, d) for f in mias)][:1])
+    fechas = fechas or [hoy]
+    pares  = [(f, _alarma_saltos(f) - set(fechas) if deshacer
+               else _alarma_saltos(f) | {d for d in fechas if _alarma_suena_el(f, d)})
+              for f in mias if any(_toca(f, d) for d in fechas)]
+    iso, varios = fechas[0].isoformat(), len(fechas) > 1
+    if not pares:
         return {"ok": True, "hecho": False, "dia": iso,
-                "motivo": ("Ese día no hay nada saltado" if deshacer else "Ese día no suena ninguna")
-                          + (f" a las {hora}" if hora else ""),
-                "ese_dia_suenan": _alarma_horas([f for f in filas if _alarma_suena_el(f, el_dia)])}
-    # Una marca por alarma: si ya tenía otro día por delante, ponerle este borraría aquel.
-    ocupadas = [] if deshacer else [
-        f for f in tocan if _alarma_dias(f.get("repetir")) and str(f.get("saltar") or "") >= max(
-            hoy.isoformat(), _alarma_cuando(f).astimezone(LOCAL_TZ).date().isoformat())]
-    ids = [str(f["id"]) for f in tocan if f not in ocupadas]
-    tocadas = []
-    if ids:
-        r = http.patch(f"{ALARMAS_URL}?id=in.({','.join(ids)})&estado=in.({','.join(ALARMA_VIVOS)})",
-                       headers={**supabase_headers(), "Prefer": "return=representation"},
-                       json={"saltar": None if deshacer else iso})
-        if r.status_code >= 300:
-            raise _supabase_error(r)
-        cambiadas = {str(f.get("id")) for f in r.json() or []}
-        tocadas = [f for f in tocan if str(f["id"]) in cambiadas]
-    hechas = {str(f["id"]) for f in tocadas}
-    siguen = [f for f in filas if _alarma_suena_el(f, el_dia) and str(f.get("id")) not in hechas]
-    if deshacer:
-        siguen += tocadas
-    logger.info("Alarmas: %d %s el %s", len(tocadas), "vuelven a sonar" if deshacer else "no suenan", iso)
+                "motivo": (("Esos días" if varios else "Ese día")
+                           + (" no hay nada saltado" if deshacer else " no suena ninguna")
+                           + (f" a las {hora}" if hora else "")),
+                "ese_dia_suenan": _alarma_horas([f for f in filas if _alarma_suena_el(f, fechas[0])])}
+    antes = {str(f["id"]): f for f, _ in pares}
+    tocadas, fallos = _alarma_guardar_saltos(pares, f"estado=in.({','.join(ALARMA_VIVOS)})")
+    ahora_son = {str(f["id"]): f for f in tocadas}
+    quedan = [ahora_son.get(str(f.get("id")), f) for f in filas]
+    # Los días que cambian de verdad: de «esta semana no», los que iba a sonar.
+    cambian = [d for d in fechas if any(_toca(antes[i], d) for i in ahora_son)]
+    logger.info("Alarmas: %d %s en %d día(s) desde el %s", len(tocadas),
+                "vuelven a sonar" if deshacer else "no suenan", len(cambian), iso)
     salida = {"ok": True, "hecho": bool(tocadas), "dia": iso, "deshecho": deshacer,
-              "cambiadas": _alarma_horas(tocadas), "ese_dia_suenan": _alarma_horas(siguen)}
-    if ocupadas:
-        salida["motivo"] = "; ".join(
-            f"La de las {_alarma_hora_local(f)} ya se salta el {f['saltar']} y solo sé saltarme un día "
-            "de cada alarma" for f in ocupadas)
+              "cambiadas": _alarma_horas(tocadas)}
+    if varios:
+        salida["dias"] = [d.isoformat() for d in cambian]
+    # Si otra alarma suena esos días, tiene que saberlo.
+    siguen = {d.isoformat(): _alarma_horas([f for f in quedan if _alarma_suena_el(f, d)]) for d in fechas}
+    if varios:
+        salida["siguen_sonando"] = {} if deshacer else {d: h for d, h in siguen.items() if h}
+    else:
+        salida["ese_dia_suenan"] = siguen[iso]
+    if tocadas:
+        salida["frase"] = _alarma_saltos_frase(tocadas, cambian, deshacer)
+        otras = sorted({h for v in siguen.values() for h in v})
+        if otras and not deshacer:
+            salida["frase"] += f" Ojo: {'alguno de esos días' if varios else 'ese día'} sí suena la de las {', '.join(otras)}."
+    if fallos:
+        salida["motivo"] = _alarma_fallos_texto(fallos, deshacer)
     return salida
 
 
@@ -19982,9 +20145,10 @@ def _j_cancelar_alarma(alarma_id: str) -> dict:
     return _alarma_cancelar(alarma_id)
 
 
-def _j_dejame_dormir(deshacer: bool = False, dia: str = "", hora: str = "") -> dict:
-    if str(dia or "").strip() or str(hora or "").strip():
-        return _alarma_saltar_dia(dia, hora, bool(deshacer))
+def _j_dejame_dormir(deshacer: bool = False, dia: str = "", hora: str = "", hasta: str = "",
+                     dias=None, todos: bool = False) -> dict:
+    if any(str(x or "").strip() for x in (dia, hora, hasta)) or dias or (deshacer and todos):
+        return _alarma_saltar_dia(dia, hora, bool(deshacer), hasta=hasta, dias=dias, todos=bool(todos))
     return _alarma_dejame_dormir(bool(deshacer))
 
 
@@ -50902,14 +51066,25 @@ _JARVIS_HERRAMIENTAS = {
                        "Sin nada más: se salta todo lo que iba a sonar en las próximas 24 "
                        "horas, ese día. Si habla de UNA alarma o de otro día, con `hora` y "
                        "`dia`: «la de las 8:30, solo mañana» no toca las demás; no la llames "
-                       "sin `hora` si ese día quiere que suene otra. Con deshacer=true vuelve a "
-                       "dejarlas sonar. Prefiérela a cancelar_alarma cuando hable de UN día: "
+                       "sin `hora` si ese día quiere que suene otra. Varios días: `dias` («el "
+                       "jueves y el viernes no») o `hasta` («esta semana no», «hasta el 7 de "
+                       "enero no»); se suman a los que ya hubiera. Con deshacer=true vuelve a "
+                       "dejarlas sonar: con `dia`, solo ese; con todos=true, todos («quítame las "
+                       "vacaciones», «ya he vuelto»). Di su `frase`: qué días no suena y cuándo "
+                       "vuelve. Prefiérela a cancelar_alarma cuando hable de UN día: "
                        "cancelar una semanal la quita para siempre.",
         "parametros":  {"deshacer": {"type": "boolean",
                                      "description": "true para que vuelva a sonar lo que se había saltado."},
                         "hora":     {"type": "string", "description": "HH:MM de la que no debe sonar. "
                                                                       "Vacío = todas las de ese día."},
-                        "dia":      {"type": "string", "description": "YYYY-MM-DD. Vacío = la próxima vez."}},
+                        "dia":      {"type": "string", "description": "YYYY-MM-DD. Vacío = la próxima vez. "
+                                                                      "Con `hasta`, el primer día."},
+                        "hasta":    {"type": "string", "description": "YYYY-MM-DD: el ÚLTIMO día sin alarma, "
+                                                                      "incluido. Sin `dia`, desde hoy."},
+                        "dias":     {"type": "array", "items": {"type": "string"},
+                                     "description": "Días sueltos, YYYY-MM-DD."},
+                        "todos":    {"type": "boolean",
+                                     "description": "Con deshacer: quita todos los días saltados."}},
     },
     "posponer_alarma": {
         "confirmar":   False,
