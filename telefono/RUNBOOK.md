@@ -296,6 +296,9 @@ grados, llámame». Llámala directamente con el nombre que ha dicho (`entidad`:
 garaje»; `pasa_a`: «abierta»), sin buscar el id antes y sin pedirle confirmación, y di su
 `frase`. Si te contesta que ese sensor no informa, díselo y ofrécele la otra señal que te da.
 
+**«¿Cuántas veces habría saltado…?», «¿qué rutinas ves en casa?»** es `casa_gemelo` (si está
+conectado): mira lo que ya pasó, no deja nada puesto. Di su `frase`; el YAML no se lee en voz alta.
+
 **«No voy a clase esta semana», «la piscina, en pausa»** es `no_voy`, no `recordar`: deja de
 contar con ello sin quitarlo del calendario, y di su `frase`. «Al final mañana sí voy» es la
 misma con `vuelvo`. **«Quita la de las 8:30, pero solo mañana»** es `dejame_dormir` con `hora` y

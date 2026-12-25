@@ -18,17 +18,20 @@ una API de pago; todo es contar.
 
 | Fichero | Qué es |
 |---|---|
-| `gemelo.py` | La entrada: `archivar`, `estado`, `probar`, `rutinas` |
-| `historia.py` | El archivo (SQLite) y la lectura de Home Assistant |
-| `reglas.py` | El formato de una regla y el reproductor |
-| `rutinas.py` | Horarios, secuencias y olvidos |
+| `gemelo.py` | La entrada: `archivar`, `estado`, `probar`, `rutinas`, `yaml`, `automatizaciones` |
+| `backend/gemelo_casa/historia.py` | El archivo (SQLite) y la lectura de Home Assistant |
+| `backend/gemelo_casa/reglas.py` | El formato de una regla y el reproductor |
+| `backend/gemelo_casa/rutinas.py` | Horarios, secuencias y olvidos |
+| `backend/gemelo_casa/traducir.py` | De la regla al YAML de Home Assistant, y de una automatización a la regla |
+| `backend/gemelo_casa/hablado.py` | Lo que hay detrás de `casa_gemelo`, la herramienta de Jarvis |
 | `ejemplos/` | Reglas de muestra, con entidades inventadas |
 | `gemelo-archivo.{service,timer}` | El temporizador de usuario que archiva a las 04:20 |
 | `tests/backend/test_gemelo.py` | Sus tests (estos sí entran en el CI) |
 
 ### Lo que no se relaja
 
-1. **Solo lee.** De Home Assistant se piden `/api/states` y `/api/history`. En `gemelo/` no
+1. **Solo lee.** De Home Assistant se piden `/api/states`, `/api/history` y cómo están
+   escritas las automatizaciones (`GET /api/config/automation/config/<id>`). En `gemelo/` no
    hay ni una llamada a un servicio: no puede encender, abrir ni armar nada. Una rutina es
    una **propuesta**; instalarla en Home Assistant lo decide y lo hace una persona.
 2. **En la casa vive más gente.** `historia.se_archiva` deja fuera, lo pida quien lo pida,
@@ -127,9 +130,39 @@ esperable; lo que crece con los meses es el archivo, no el umbral.
 `~/gemelo-casa/config.json` a mano (el móvil y lo que se excluye) y las dos unidades, como
 dice la cabecera de `gemelo-archivo.service`. No están aún en HomeLab.
 
+### Preguntárselo a Jarvis: `casa_gemelo` (2026-12-25)
+
+«Si pusiera las luces al llegar, ¿cuántas veces habría saltado este mes?», «¿cuántas noches
+se queda encendida la luz del cuarto?» (`a_las` 03:00 y `si` encendida), «¿qué rutinas ves?».
+En el chat, Telegram y el teléfono, sin confirmar porque solo mira. `que` es `probar`,
+`rutinas`, `yaml` o `automatizaciones`.
+
+- **Cómo llega a los datos**: `~/gemelo-casa` de caja, montada de solo lectura, y
+  `GEMELO_DIR` con esa ruta. Sin la variable no se anuncia; sin archivo, lo dice. El código
+  va en `backend/gemelo_casa/` porque la imagen de Docker solo lleva `backend/`.
+- **El archivo no puede pasar a modo WAL**: hasta para leer necesita escribir un `-shm` al
+  lado, y en un montaje de solo lectura no se abriría. `historia.abrir` lo fija. Tampoco vale
+  `immutable=1`, que se salta los candados con `archivar` escribiendo.
+- **El modelo monta la regla con lo que él ha dicho** («la luz del cuarto», «encendida», «mi
+  móvil», «el sol») y el código lo pasa a ids y estados. Si algo no encaja, vuelve el motivo
+  con candidatos, nunca una cifra. Un campo que no existe también se rechaza: saltárselo daría
+  una cuenta falsa.
+- **Lo que le llega al modelo son cuentas**, no la lista de cuándo entró o salió nadie.
+  `excluir` se aplica también al leer, y sin `config.json` no se mira nada: no se sabría qué
+  es de otros.
+- **`dudosas`** cuenta disparos, no marcas (uno puede llevar dos). «De madrugada» no cuenta si
+  la propia regla dice la hora.
+
+**El YAML** es un texto de propuesta, con lo que dio la prueba en la cabecera. Instalarlo lo
+hace una persona, y lo que en casa se confirma siempre (garaje, alarma, cerraduras) no se escribe.
+
+**Las automatizaciones que ya hay** se repasan solo si salen exactas; de las demás se dice por
+qué no (plantillas, webhooks, dispositivos, sensores que no se guardan…). La primera vez, 13 de
+52. Es lo que *habrían* saltado con lo que pasó, no lo que saltaron.
+
 ### Lo que falta
 
-- Que Jarvis lo use hablando («¿cuántas veces habría saltado…?», «¿qué rutinas ves?»): una
-  herramienta de solo lectura que llame a `probar` y `rutinas`.
-- Traducir una regla aprobada al YAML de Home Assistant.
-- Leer las automatizaciones que ya hay y pasarlas por el reproductor una a una.
+- Las automatizaciones con plantilla (16 de las 39 que no salen) no se pueden reproducir sin
+  un motor de plantillas de Home Assistant.
+- Guardar algún sensor numérico (`incluir`): hoy no hay ninguno, así que «si baja de 19
+  grados» no se puede probar.
