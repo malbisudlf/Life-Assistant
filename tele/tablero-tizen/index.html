@@ -70,7 +70,14 @@
     try { tizen.application.getCurrentApplication().exit(); } catch (e) { try { window.close(); } catch (e2) {} }
   }
   // Atrás desde lo que esté enseñando Jarvis lo quita; desde el tablero, cierra la app.
-  function atras() { if (marco && !paraEso) { descartada = true; quitarMarco(); } else salir(); }
+  // Una sola vez por pulsación, aunque el mando la mande por los dos caminos.
+  var pulsada = 0;
+  function atras() {
+    var ahora = new Date().getTime();
+    if (ahora - pulsada < 500) return;
+    pulsada = ahora;
+    if (marco && !paraEso) { descartada = true; quitarMarco(); } else salir();
+  }
   document.addEventListener("keydown", function (ev) {
     if (ev.keyCode === 10009 || ev.keyCode === 10182 || ev.keyCode === 27 || ev.keyCode === 8) atras();
   });
@@ -140,22 +147,28 @@
   // Cada 4 s se pregunta si hay algo que enseñar. Si lo hay, el backend da un billete de un
   // solo uso y su página se abre encima. Al acabarse, se vuelve a lo de antes: al tablero, o
   // fuera de la app si se abrió solo para eso (y la tele sigue con lo que tuviera).
-  var marco = null, paraEso = false, primera = true, descartada = false, puesto = 0,
+  var preguntando = false, marco = null, paraEso = false, primera = true, descartada = false, puesto = 0,
       listo = false, sabida = 0;   // la última que se ha abierto o descartado
   function quitarMarco() {
-    if (marco) { document.body.removeChild(marco); marco = null; }
+    if (marco) { document.body.removeChild(marco); marco = null; window.focus(); }
     $("tt").className = "";
   }
+  // Lo que no llega a cargar no puede dejar la tele en negro, haya red o no.
+  function atascada() { return marco && !listo && new Date().getTime() - puesto > 20000; }
   function escena() {
     if (document.hidden) return;
+    if (atascada()) quitarMarco();
+    if (preguntando) return;      // con la red colgada, una pregunta y no una cola
+    preguntando = true;
     var x = new XMLHttpRequest();
+    x.onloadend = function () { preguntando = false; };
     x.open("GET", API + "/tele/escena?tengo=" + (marco || descartada ? sabida : 0), true);
     x.setRequestHeader("X-Auth-Token", LLAVE);
     x.timeout = 10000;
     x.onload = function () {
       var r = null;
       try { r = x.status === 200 ? JSON.parse(x.responseText) : null; } catch (e) { r = null; }
-      if (!r) { $("tt").className = marco ? "callado" : ""; return; }
+      if (!r) { if (!marco) quitarMarco(); return; }
       if (primera) { primera = false; paraEso = r.hay; }
       if (!r.hay) {
         descartada = false;
@@ -172,13 +185,11 @@
         $("tt").className = "callado";
         puesto = new Date().getTime();
         listo = false;
-      } else if (marco && !listo && new Date().getTime() - puesto > 20000) {
-        quitarMarco();      // no ha llegado a cargar: la próxima vuelta trae otro billete
       } else if (marco) {
         sabida = r.version;   // la página cambia sola de una pantalla a la siguiente
       }
     };
-    x.onerror = x.ontimeout = function () { if (!marco) $("tt").className = ""; };
+    x.onerror = x.ontimeout = function () { if (!marco) quitarMarco(); };
     x.send();
   }
   window.addEventListener("message", function (ev) {
@@ -196,6 +207,8 @@
   });
   escena();
   setInterval(escena, 4000);
+  // Se espera a la primera respuesta para no enseñar el tablero de paso, pero no más de esto.
+  setTimeout(function () { if (!marco) quitarMarco(); }, 3000);
 </script>
 </body>
 </html>

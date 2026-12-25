@@ -88,7 +88,7 @@
 <script>
 (function () {
   "use strict";
-  var pase = "", version = 0, vuelta = 0, fallos = 0, camaras = null, acabada = false;
+  var pase = "", version = 0, vuelta = 0, ultima = 0, mirando = false, camaras = null, acabada = false;
   var CIAN = "#5ee7ff", AMBAR = "#ffb547";
 
   function $(id) { return document.getElementById(id); }
@@ -353,17 +353,22 @@
     try { window.close(); } catch (e) { /* no la abrió un script: se queda en negro */ }
   }
   function mirar() {
+    if (acabada) return;
+    // Un corte de red no la quita, pero sin noticias un minuto sí: lo que hay puesto es
+    // personal y nadie podría cerrarlo.
+    if (new Date().getTime() - ultima > 60000) { acabar("Cerrado"); return; }
+    if (mirando) return;
+    mirando = true;
     pedir("GET", "/pantalla/estado?version=" + version, pase, false, function (r) {
+      mirando = false;
       if (acabada) return;
-      fallos = 0;
+      ultima = new Date().getTime();
       var cambia = !!r.escena;
       try { alDia(r); } catch (e) { acabar("No he podido pintarlo."); return; }
       if (cambia) mirar();      // que se sepa ya que la nueva está puesta
     }, function (estado) {
-      if (acabada) return;
-      // Un corte de red no la quita; que el backend diga que ya no hay nada, sí. Sin
-      // noticias un minuto, también: lo que hay puesto es personal y nadie puede cerrarlo.
-      if (estado === 401 || ++fallos >= 15) acabar("Cerrado");
+      mirando = false;
+      if (!acabada && estado === 401) acabar("Cerrado");      // el backend dice que ya no hay nada
     });
   }
 
@@ -373,6 +378,7 @@
   if (!billete) { $("aviso").textContent = "Aquí no hay nada que ver."; return; }
   pedir("POST", "/pantalla/entrar", billete, false, function (r) {
     pase = r.pase;
+    ultima = new Date().getTime();
     try { alDia(r); } catch (e) { acabar("No he podido pintarlo."); return; }
     mirar();
     vuelta = setInterval(mirar, 4000);
