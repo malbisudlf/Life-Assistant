@@ -259,6 +259,10 @@ def _limpiar_estado():
     # La caché de /maps/departure: sin vaciarla, el primer test que calcule una ruta le
     # serviría su respuesta al siguiente que pida la misma, sin pasar por su mock.
     main._salida_cache.clear()
+    # Las plazas del parking de Deusto, que duran 30 s: el saludo de la llamada las dice si
+    # estás cerca, así que un test que las lea cambiaba el «¿Señor?» de otro. Solo se veía
+    # cuando xdist los ponía seguidos en el mismo proceso (CI de main, 2026-12-25).
+    main._parking_deusto_cache.clear()
     # El interruptor del resumen diario: sin limpiarlo, un test que lo apague dejaría el
     # correo apagado para todos los que vinieran detrás.
     main._brief_ajustes_cache = None
