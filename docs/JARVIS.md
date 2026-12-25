@@ -1379,6 +1379,28 @@ en vez del dashboard cuando el fragmento empieza por `#tele`, en diferido).
   la tele apagada, una vez al día). Encenderla sola es encender la tele de todos: con su visto
   bueno y probándola con ella delante.
 
+### «Jarvis, enséñamelo en la tele» (2026-12-25)
+
+La herramienta `ensenar` pone a pantalla completa, en la tele de la sala o en el PC
+(`donde: pc`), lo que se está hablando: `recorrido` (el camino y a qué hora salir), `agenda`,
+`grafica` (salud y entreno), `comparativa`, `tarjetas`, `fotos` (por su id) y `camara`.
+`tipo: quitar` la cierra; si no, se va sola a los 10 minutos. Nace apagada: `PANTALLA=0`.
+
+- **El modelo elige piezas, no escribe la página** (`backend/pantalla.py`): ni HTML ni
+  direcciones. La agenda, la salud, el tráfico, las fotos y las cámaras las saca el backend
+  con sus filtros de siempre. `backend/pantalla.html` pinta todo como texto, con JavaScript
+  ES5 y CSS de 2018, y su CSP solo deja correr su propio script.
+- **A la tele se llega por la app del tablero**, que pregunta cada 4 s en `GET /tele/escena`
+  con su llave y abre encima la página del backend. Hace falta la 1.1.0 (`instalar.sh`). Si se
+  abrió solo para eso, al quitarlo se cierra y la tele sigue con lo suyo.
+- **El enlace vale una vez y caduca** (60 s en la tele, 180 en el PC): va en el fragmento de
+  `/pantalla#…`, que no llega a ningún registro, y se cambia por un pase que vive en la memoria
+  de esa página. Todo en memoria: un reinicio del backend lo apaga. Sin nadie mirando 90 s,
+  también se quita.
+- **«Hecho» es que la página ha dicho que lo tiene pintado.** Con la tele apagada lo dice y no
+  la enciende, salvo que lo pida (`encender`).
+- **Tras leer algo ajeno**, solo si lo pide él en ese mensaje (`_AJENO_SI_LO_PIDES`).
+
 ### Los paneles que dibuja Jarvis (2026-11-12)
 
 «Enséñame el sueño de dos semanas contra el HRV» y en la vista aparece ese panel. **No es

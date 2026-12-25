@@ -82,8 +82,8 @@ class TestToolsList:
                         json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
                         headers={**TOKEN, "Mcp-Session-Id": sesion})
         nombres = {t["name"] for t in r.json()["result"]["tools"]}
-        # `casa_gemelo` está en la lista, pero sin GEMELO_DIR no se anuncia.
-        assert nombres == main._MCP_SERVIDOR_HERRAMIENTAS - {"casa_gemelo"}
+        # Están en la lista, pero nacen apagadas (GEMELO_DIR, PANTALLA) y así no se anuncian.
+        assert nombres == main._MCP_SERVIDOR_HERRAMIENTAS - {"casa_gemelo", "ensenar"}
         for peligrosa in ("desplegar", "mcp_conectar", "mcp_usar",
                           "encargar_a_una_sesion", "responder_a_la_sesion",
                           "arreglar_revision", "cobrar_entrenamiento", "encargar_al_pc",
