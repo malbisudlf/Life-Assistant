@@ -2930,10 +2930,16 @@ OpenAI, Jarvis se disculpa y cuelga.
 ~3,4 s hasta la respuesta; con esfuerzo `none` en vez de `low`, casi igual. No se ha bajado. Lo siguiente por probar es `codex app-server`, un
 proceso por llamada; ojo, no tiene `--ignore-user-config`.
 
-**Sin probar con el Codex real:** nada de este parche. Sigue pendiente que una acción que se confirma
-(garaje, WhatsApp) acabe en su `✅ CONFIRMAR:`. Los tests usan un Claude y un Codex falsos
-(`test/parche65.test.js`); lo de los reintentos y el corte sí se miró en el Claude Code de caja contra
-una API de mentira.
+**Probado con el Codex real** contra el mundo falso del simulador (Claude, falso y agotado).
+Antes, a «abre la puerta del garaje» contestaba «De acuerdo.» con un id inventado
+(`✅ CONFIRMAR: garaje`) sin llamar a la herramienta, 2 de 2: no se abría nada y no se oía por qué.
+Con una regla de más, solo en el prompt del suplente (`REGLA`): garaje 2 de 2, WhatsApp 2 de 2,
+borrar un evento 1 de 1 (y 2 de 2 sin la regla), con el id del backend y sin dar nada por hecho; la
+lectura, 2 de 2 sin pedir nada. De 5,4 a 8,8 s por turno. El simulador los marca en rojo solo porque al
+proponer se oye también «Claude está agotado, sigo con el suplente». Muestra pequeña, y falta oírlo en
+una llamada. La API caída, colgar a mitad, el proceso por turno y los trabajos aparte solo se han
+probado con un Codex falso (`test/parche65.test.js`); los reintentos y el corte sí se miraron en el
+Claude Code de caja contra una API de mentira.
 
 ```bash
 P=~/stack/Life-Assistant/telefono      # con el 64 ya aplicado
