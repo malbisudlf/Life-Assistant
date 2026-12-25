@@ -5745,6 +5745,9 @@ def _evento_en_un_cuarto(eventos: list, now: datetime) -> Optional[dict]:
         event_dt = datetime.fromisoformat(start_iso.replace("Z", "+00:00"))
         minutes_until = (event_dt - now).total_seconds() / 60
         if 13 <= minutes_until <= 17:
+            # A lo que ha dicho que no va (`no_voy`) no se le llama por el altavoz.
+            if _no_va({"title": event.get("subject"), "start": start_iso}):
+                continue
             return {"title": _clean_class_title(event.get("subject", "")), "start": start_iso}
     return None
 
@@ -10470,10 +10473,13 @@ def _daba_sesion(desde: datetime, hasta: datetime) -> Optional[bool]:
     Las sesiones que da están en el calendario (las apunta él o el preparador). Preguntar
     sin mirarlo salió mal siempre: seis preguntas en un mes y ninguna era una sesión, mientras
     que las de verdad las apuntaba él sin que nadie preguntara."""
-    datos = get_events(credentials=None)
+    margen = timedelta(minutes=30)
+    # No `get_events`, que empieza en este instante: al salir del gimnasio la sesión ya ha
+    # acabado y no estaría.
+    datos = _eventos_entre(*(d.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                             for d in (desde - margen, hasta + margen)))
     if not isinstance(datos, dict) or datos.get("error"):
         return None
-    margen = timedelta(minutes=30)
     for ev in datos.get("events") or []:
         ini, fin = _fecha_utc(ev.get("start")), _fecha_utc(ev.get("end"))
         if (ini and fin and not ev.get("isAllDay") and ini - margen < hasta and fin + margen > desde
@@ -19741,6 +19747,12 @@ def _alarma_dejame_dormir(deshacer: bool = False) -> dict:
         return {"ok": True, "hecho": False,
                 "motivo": f"no hay ninguna alarma en las próximas {ALARMA_DORMIR_HORAS} horas"}
     del_dia = _alarma_dormir_de(filas, dia)
+    if deshacer:
+        # La marca de otro día («el jueves no») no es de este «déjame dormir».
+        del_dia = [f for f in del_dia if str(f.get("saltar") or dia) == dia]
+    # Una marca por alarma: la de esta mañana se lleva la que hubiera puesta para más adelante,
+    # y ese día volvería a sonar sin que él lo supiera.
+    pisadas = {str(f.get("id")): f for f in del_dia if str(f.get("saltar") or "") > dia}
     ids     = [str(f.get("id")) for f in del_dia if re.match(_UUID_PATTERN, str(f.get("id") or ""))]
     if not ids:
         return {"ok": True, "hecho": False, "motivo": "no hay ninguna alarma que saltar"}
@@ -19766,8 +19778,12 @@ def _alarma_dejame_dormir(deshacer: bool = False) -> dict:
                         "vuelve":   vuelve.strftime("%Y-%m-%d %H:%M") if vuelve and not deshacer else None})
     logger.info("Alarmas: «déjame dormir» %s para el %s (%d)",
                 "deshecho" if deshacer else "puesto", dia, len(tocadas))
+    perdidas = [pisadas[i] for i in (str(f.get("id")) for f in tocadas) if i in pisadas]
     return {"ok": True, "hecho": bool(tocadas), "dia": dia, "deshecho": deshacer,
-            "cuantas": len(tocadas), "alarmas": detalle}
+            "cuantas": len(tocadas), "alarmas": detalle,
+            **({"ojo": "; ".join(
+                f"La de las {_alarma_hora_local(f)} se iba a saltar el {f['saltar']} y ahora ese día "
+                "sonará: solo sé saltarme un día de cada alarma" for f in perdidas)} if perdidas else {})}
 
 
 # ── Una alarma, un día ───────────────────────────────────────────────────────
@@ -21021,7 +21037,7 @@ def _jacobo_hora_despertar(ahora: datetime) -> tuple:
     candidatas = []
     try:
         for a in _alarma_leer_vivas():
-            if a.get("saltar"):
+            if _alarma_saltada(a):       # la marca de otro día no calla la de mañana
                 continue
             c = datetime.fromisoformat(str(a["cuando"]).replace("Z", "+00:00")).astimezone(LOCAL_TZ)
             if ahora < c <= ahora + timedelta(hours=16):
@@ -22032,9 +22048,10 @@ def _una_vez_por_pasada(clave: str, leer):
     return copia[clave]
 
 
-def _eventos_con_fecha_o_none(dias: int = 2) -> Optional[list]:
+def _eventos_con_fecha_o_none(dias: int = 2, todos: bool = False) -> Optional[list]:
     """Los eventos de los próximos días con sus fechas ya parseadas a hora local, o
-    None si no se pudieron leer.
+    None si no se pudieron leer. Con `todos`, también a los que ha dicho que no va
+    (`no_voy`): para quien pregunta qué hay apuntado, no qué va a hacer.
 
     Los de todo el día quedan fuera: no tienen hora a la que salir ni hueco que medir.
 
@@ -22051,7 +22068,7 @@ def _eventos_con_fecha_o_none(dias: int = 2) -> Optional[list]:
     if not isinstance(datos, dict) or datos.get("error"):
         return None
     limite, salida = _ahora_local() + timedelta(days=dias), []
-    for ev in _a_lo_que_va(datos.get("events")):
+    for ev in (datos.get("events") or []) if todos else _a_lo_que_va(datos.get("events")):
         if ev.get("isAllDay"):
             continue
         try:
@@ -32744,6 +32761,11 @@ def averia(request: Request, body: AveriaIn, token: str = ""):
 
 
 PROGRAMADO_REPETIR_DIAS = int(os.getenv("PROGRAMADO_REPETIR_DIAS", "30"))
+# Lo que no es un informe aunque llegue con `aviso`: las alertas de Grafana, los vigilantes de
+# n8n («No responde: Prometheus») y su reloj, que cuentan un suceso, y la caducidad del dominio
+# cuando ya tiene fecha.
+_PROGRAMADO_SUCESO = re.compile(r"^(grafana|vigilante|reloj de programados)\b", re.IGNORECASE)
+_PROGRAMADO_CADUCA = re.compile(r"\bcaduc(?:a|ó) el \d{4}-\d{2}-\d{2}", re.IGNORECASE)
 
 
 class ProgramadoRotoIn(BaseModel):
@@ -32817,8 +32839,11 @@ def programado_roto(request: Request, body: ProgramadoRotoIn, token: str = ""):
     # siete días digan lo que digan, y los cinco días de memoria no los callaban nunca. En
     # un mes, 12 de 21 eran letra por letra uno ya mandado. Esos llevan en la huella lo que
     # dicen, entero: lo mismo no se repite en PROGRAMADO_REPETIR_DIAS, y un puerto nuevo sí
-    # avisa. Las alertas de Grafana se quedan como estaban: cada una es un suceso.
-    informe = body.aviso and not workflow.startswith("Grafana")
+    # avisa. Los sucesos se quedan como estaban: la segunda caída de Prometheus en un mes dice
+    # lo mismo que la primera, y es otra. Y una cuenta atrás («caduca el… en 12 días») dice
+    # algo distinto cada mañana: con la huella del detalle avisaría los treinta días.
+    informe = body.aviso and not _PROGRAMADO_SUCESO.match(workflow) and not (
+        workflow == "Caducidad del dominio" and _PROGRAMADO_CADUCA.search(detalle))
     huella  = workflow if not informe else (
         f"{workflow}#{hashlib.sha256(str(body.detalle or '').encode()).hexdigest()[:16]}")
     apuntado = _apuntar_aviso(REGLA_PROGRAMADO, texto, prioridad=PRIO_ALTA,
@@ -34359,9 +34384,12 @@ def _mandar_juntos(filas: list) -> int:
         except Exception as e:
             logger.error("Recordatorios %s: fallo al enviar (%s); se liberan", ", ".join(ids), e)
             for rid in ids:
-                http.patch(f"{RECORDATORIOS_URL}?id=eq.{rid}",
-                           headers={**supabase_headers(), "Prefer": "return=minimal"},
-                           json={"enviado": False, "enviado_at": None})
+                try:
+                    http.patch(f"{RECORDATORIOS_URL}?id=eq.{rid}",
+                               headers={**supabase_headers(), "Prefer": "return=minimal"},
+                               json={"enviado": False, "enviado_at": None})
+                except requests.RequestException as e2:   # las demás tandas salen igual
+                    logger.error("Recordatorio %s: no se pudo liberar (%s)", rid, type(e2).__name__)
             continue
         for fila, rid, texto in zip(tanda, ids, textos):
             salidos += 1
@@ -34374,7 +34402,21 @@ def _mandar_juntos(filas: list) -> int:
 
 
 def _despachar_recordatorios(solo_pedidos: bool = False) -> dict:
-    """Manda los que ya han vencido. Lo llama el tick de HA.
+    """Manda los que ya han vencido, y al final, en una, los que se pueden juntar.
+
+    Esos ya están reservados (`enviado`) cuando se apartan: si Supabase falla con uno de
+    después, salen igual. Sin el `finally` se quedaban marcados como enviados sin sonar."""
+    juntos: list = []
+    try:
+        salida = _despachar_vencidos(juntos, solo_pedidos)
+    finally:
+        juntados = _mandar_juntos(juntos)
+    salida["recordatorios"] += juntados
+    return salida
+
+
+def _despachar_vencidos(juntos: list, solo_pedidos: bool = False) -> dict:
+    """Manda los que ya han vencido y deja en `juntos` los que van en una sola notificación.
 
     No puede tumbar a quien lo llama: el tick existe sobre todo para el resumen diario, y
     un fallo aquí se registra y se sigue. Mismo criterio que el disparo de la rutina.
@@ -34406,7 +34448,6 @@ def _despachar_recordatorios(solo_pedidos: bool = False) -> dict:
     enviados = pospuestos = caducados = retirados = llamadas = retenidos = 0
     # Lo que `_sigue_en_pie` lee una vez por pasada (los eventos del calendario).
     vigencia: dict = {}
-    juntos: list = []
     for fila in vencidos:
         rid = str(fila.get("id") or "")
         if not re.match(_UUID_PATTERN, rid):
@@ -34522,7 +34563,6 @@ def _despachar_recordatorios(solo_pedidos: bool = False) -> dict:
             http.patch(f"{RECORDATORIOS_URL}?id=eq.{rid}",
                        headers={**supabase_headers(), "Prefer": "return=minimal"},
                        json={"enviado": False, "enviado_at": None})
-    enviados += _mandar_juntos(juntos)
     salida = {"recordatorios": enviados}
     if pospuestos:
         salida["avisos_pospuestos"] = pospuestos
@@ -47194,7 +47234,7 @@ def _wa_prep_lineas(mensajes: list, desde: int = 1) -> str:
 def _wa_prep_calendario() -> Optional[list]:
     """Los eventos que vienen, o None si Graph no contesta: sin saber qué hay, ni se apunta ni
     se quita nada (la ráfaga se reintenta)."""
-    eventos = _eventos_con_fecha_o_none(dias=WA_PREP_DIAS)
+    eventos = _eventos_con_fecha_o_none(dias=WA_PREP_DIAS, todos=True)
     if eventos is None:
         return None
     ahora = _ahora_local()
