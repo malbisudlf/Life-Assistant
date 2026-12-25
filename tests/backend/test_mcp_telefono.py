@@ -82,7 +82,7 @@ class TestToolsList:
                         json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
                         headers={**TOKEN, "Mcp-Session-Id": sesion})
         nombres = {t["name"] for t in r.json()["result"]["tools"]}
-        assert nombres == main._MCP_SERVIDOR_HERRAMIENTAS
+        assert nombres == main._MCP_SERVIDOR_HERRAMIENTAS - {"ensenar"}   # PANTALLA nace apagada
         for peligrosa in ("desplegar", "mcp_conectar", "mcp_usar",
                           "encargar_a_una_sesion", "responder_a_la_sesion",
                           "arreglar_revision", "cobrar_entrenamiento", "encargar_al_pc",
