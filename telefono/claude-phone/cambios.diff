@@ -1,8 +1,8 @@
 diff --git a/claude-api-server/server.js b/claude-api-server/server.js
-index c895444..112f0ba 100644
+index c895444..f1dc6dc 100644
 --- a/claude-api-server/server.js
 +++ b/claude-api-server/server.js
-@@ -24,6 +24,17 @@ const {
+@@ -24,6 +24,19 @@ const {
    validateRequiredFields,
    buildRepairPrompt,
  } = require('./structured');
@@ -14,13 +14,15 @@ index c895444..112f0ba 100644
 +const { Trabajos } = require('./trabajos');
 +// Parche 61: contestar al acabar la herramienta, sin la segunda vuelta de Claude.
 +const atajo = require('./atajo');
++// Parche 63: quién contesta si Claude no puede (el cupo agotado, la sesión caducada).
++const respaldo = require('./respaldo');
 +const { randomUUID } = require('crypto');
 +const SESION_VIVA = process.env.SESION_VIVA !== '0';
 +const SESION_VIVA_MAX = parseInt(process.env.SESION_VIVA_MAX) || 6;
  
  const app = express();
  const PORT = process.env.PORT || 3333;
-@@ -88,6 +99,9 @@ function buildClaudeEnvironment() {
+@@ -88,6 +101,9 @@ function buildClaudeEnvironment() {
      PYENV_ROOT: path.join(HOME, '.pyenv'),
      BUN_INSTALL: path.join(HOME, '.bun'),
      // CRITICAL: These tell Claude Code it's running in the proper environment
@@ -30,7 +32,7 @@ index c895444..112f0ba 100644
      CLAUDECODE: '1',
      CLAUDE_CODE_ENTRYPOINT: 'cli',
    };
-@@ -114,7 +128,79 @@ console.log('[STARTUP] API keys loaded:', apiKeys.join(', '));
+@@ -114,7 +130,79 @@ console.log('[STARTUP] API keys loaded:', apiKeys.join(', '));
  const sessions = new Map();
  
  // Model selection - Sonnet for balanced speed/quality
@@ -111,7 +113,7 @@ index c895444..112f0ba 100644
  
  function parseClaudeStdout(stdout) {
    // Claude Code CLI may output JSONL; when it does, extract the `result` message.
-@@ -144,13 +230,15 @@ function parseClaudeStdout(stdout) {
+@@ -144,13 +232,15 @@ function parseClaudeStdout(stdout) {
    return { response, sessionId };
  }
  
@@ -129,7 +131,7 @@ index c895444..112f0ba 100644
    ];
  
    if (callId) {
-@@ -189,6 +277,165 @@ function runClaudeOnce({ fullPrompt, callId, timestamp }) {
+@@ -189,6 +279,165 @@ function runClaudeOnce({ fullPrompt, callId, timestamp }) {
    });
  }
  
@@ -295,7 +297,7 @@ index c895444..112f0ba 100644
  /**
   * Voice Context - Prepended to all voice queries
   *
-@@ -197,6 +444,18 @@ function runClaudeOnce({ fullPrompt, callId, timestamp }) {
+@@ -197,6 +446,18 @@ function runClaudeOnce({ fullPrompt, callId, timestamp }) {
   * - Output COMPLETED for status logging (12 words max)
   * - For Slack delivery requests: do the work, send to Slack, then acknowledge
   */
@@ -314,7 +316,7 @@ index c895444..112f0ba 100644
  const VOICE_CONTEXT = `[VOICE CALL CONTEXT]
  This query comes via voice call. You MUST include BOTH of these lines in your response:
  
-@@ -221,6 +480,24 @@ Example response:
+@@ -221,6 +482,24 @@ Example response:
  
  `;
  
@@ -339,7 +341,7 @@ index c895444..112f0ba 100644
  // Middleware
  app.use(express.json());
  
-@@ -265,8 +542,11 @@ app.post('/ask', async (req, res) => {
+@@ -265,8 +544,11 @@ app.post('/ask', async (req, res) => {
      });
    }
  
@@ -352,7 +354,7 @@ index c895444..112f0ba 100644
  
    console.log(`[${timestamp}] QUERY: "${prompt.substring(0, 100)}..."`);
    console.log(`[${timestamp}] MODEL: ${CLAUDE_MODEL}`);
-@@ -280,33 +560,119 @@ app.post('/ask', async (req, res) => {
+@@ -280,33 +562,134 @@ app.post('/ask', async (req, res) => {
       * 2. VOICE_CONTEXT - general voice call instructions
       * 3. User's prompt - what they actually said
       */
@@ -454,6 +456,20 @@ index c895444..112f0ba 100644
 +        if (r.adelantada) console.log(`[${new Date().toISOString()}] ATAJO: contestado al acabar la herramienta (${duration_ms}ms)`);
 +        if (r.isError) {
 +          console.error(`[${new Date().toISOString()}] ERROR (sesión viva): ${r.response.substring(0, 500)}`);
++          // Parche 63: que Claude no pueda no deja la llamada muda. Si ya había usado alguna
++          // herramienta no se repite el turno: se dice qué pasa y ya.
++          if (!r.cortado && respaldo.noPuede(r.response)) {
++            const s = r.usadas ? { response: respaldo.excusa(r.response), contar: null } : await respaldo.suplir({
++              callId, dicho: horaAhora() + prompt, error: r.response, sistema: FICHERO_SISTEMA, ficheroMcp: ficheroMcpLocal(sid),
++              contexto: cabecera(devicePrompt) + bitacora.contexto(callId) + await contexto.pedir(),
++            });
++            if (s.contar) {
++              sinOir.set(sid, s.contar);
++              if (!esAvisoSaliente) bitacora.apuntarTurno(callId, prompt, s.response);
++            }
++            console.warn(`[${new Date().toISOString()}] RESPALDO: ${s.contar ? 'contesta Codex' : 'sin suplente'} (${Date.now() - startTime}ms)`);
++            return res.json({ success: true, response: s.response, sessionId: null, duration_ms: Date.now() - startTime });
++          }
 +          return res.json({ success: false, error: `Claude CLI failed: ${r.response}`, duration_ms });
 +        }
 +        ({ response, sessionId } = r);
@@ -487,10 +503,11 @@ index c895444..112f0ba 100644
  
      console.log(`[${new Date().toISOString()}] RESPONSE (${duration_ms}ms): "${response.substring(0, 100)}..."`);
 +    if (callId && !esAvisoSaliente) bitacora.apuntarTurno(callId, prompt, response);
++    respaldo.apuntar(callId, prompt, response);
  
      res.json({ success: true, response, sessionId, duration_ms });
  
-@@ -389,7 +755,7 @@ app.post('/ask-structured', async (req, res) => {
+@@ -389,7 +772,7 @@ app.post('/ask-structured', async (req, res) => {
  
      for (let attempt = 0; attempt <= retries; attempt++) {
        attemptsMade = attempt + 1;
@@ -499,13 +516,14 @@ index c895444..112f0ba 100644
        totalDuration += duration_ms;
  
        if (code !== 0) {
-@@ -472,11 +838,145 @@ app.post('/end-session', (req, res) => {
+@@ -472,11 +855,146 @@ app.post('/end-session', (req, res) => {
    const { callId } = req.body;
    const timestamp = new Date().toISOString();
  
 +  // Parche 59: lo que siga en marcha acaba, y se lo cuenta el backend. La sesión original
 +  // puede ser justo la que está trabajando: esa se cierra sola al terminar.
 +  if (callId) {
++    respaldo.olvidar(callId);
 +    const mudada = conversa.get(callId);
 +    conversa.delete(callId);
 +    if (mudada) {
@@ -645,7 +663,7 @@ index c895444..112f0ba 100644
    res.json({ success: true });
  });
  
-@@ -503,17 +1003,22 @@ app.get('/', (req, res) => {
+@@ -503,17 +1021,22 @@ app.get('/', (req, res) => {
      endpoints: {
        'POST /ask': 'Send a prompt to Claude',
        'POST /ask-structured': 'Send a prompt and return validated JSON (n8n)',
