@@ -80,6 +80,8 @@ import nombres_voz
 import recordar
 # «Cuando pase X en casa, haz Y» (docs/JARVIS.md): qué aparato es y cuándo salta.
 import casa_cuando
+# La historia de la casa y el reproductor de reglas (docs/GEMELO.md). Solo lee.
+from gemelo_casa import hablado as gemelo_hablado, historia as gemelo_historia
 # De unas fotos por Telegram a un anuncio de segunda mano (docs/VENDER.md).
 import ventas
 
@@ -27279,7 +27281,7 @@ _MISION_LEER = frozenset({
     "whatsapp_pendientes", "whatsapp_programados", "llamadas_a_otros", "recados",
     "vida_buscar", "investigaciones", "buscar_documentos", "leer_documento", "github_prs",
     "camaras_detecciones", "camaras_mirar", "trafico", "parking_deusto", "simular_finanzas",
-    "buscar_en_internet", "leer_pagina",
+    "casa_gemelo", "buscar_en_internet", "leer_pagina",
 })
 # Lo que puede HACER sin preguntar: nada de esto sale de tu móvil, tus notas o tu cola de
 # trabajo. Quedan fuera a propósito `recordar` (la memoria de Jarvis la escribe una
@@ -41005,6 +41007,67 @@ def _j_casa_cuando(entidad: str, pasa_a: str = "", supera=None, baja_de=None, mi
             "frase": " ".join([f"Hecho. {parametros['que_es']}. {vigencia}.", *avisos])}
 
 
+# ── EL GEMELO DE LA CASA ──────────────────────────────────────────────────────
+# «Si pusiera las luces al llegar, ¿cuántas veces habría saltado este mes?», «¿qué rutinas
+# ves?», «¿cuántas noches se queda encendida la luz del cuarto?». Ver docs/GEMELO.md.
+#
+#  - **Solo lee.** El archivo lo escribe `gemelo-archivo.timer` en caja; aquí llega montado
+#    de solo lectura (`GEMELO_DIR`). A Home Assistant se le piden los nombres y cómo están
+#    escritas las automatizaciones, y ni un servicio: lo que se propone es un texto.
+#  - **Al modelo le llegan cuentas**, no a qué hora entró o salió nadie, y nada de lo que la
+#    configuración del gemelo o `_CASA_PRIVADO` dejan fuera.
+#  - Nace apagada: sin `GEMELO_DIR` no se anuncia, ni en el chat ni por teléfono.
+GEMELO_DIR = os.getenv("GEMELO_DIR", "").strip()
+GEMELO_AUTOS_TTL_S = 600      # leerlas es una petición al Green por automatización
+_gemelo_autos_cache: dict = {"hasta": 0.0, "lista": None}
+
+
+def _gemelo_estados() -> list:
+    """Lo que hay en casa ahora, para los nombres. Sin HA se va con los ids del archivo."""
+    try:
+        return [x for x in (_casa_cuando_ha("/api/states") or []) if isinstance(x, dict)]
+    except Exception as e:   # noqa: BLE001
+        logger.info("Gemelo: sin nombres de Home Assistant (%s)", type(e).__name__)
+        return []
+
+
+def _gemelo_automatizaciones() -> list:
+    c = _gemelo_autos_cache
+    if c["lista"] is None or time.time() >= c["hasta"]:
+        c["lista"] = gemelo_historia.automatizaciones_de_ha(_casa_cuando_ha)
+        c["hasta"] = time.time() + GEMELO_AUTOS_TTL_S
+    return c["lista"]
+
+
+def _j_casa_gemelo(que: str, regla=None, dias=None, buscar: str = "") -> dict:
+    if not GEMELO_DIR:
+        return {"ok": False, "motivo": "El gemelo de la casa no está conectado (GEMELO_DIR)."}
+    que = str(que or "").strip().lower()
+    if que not in ("probar", "rutinas", "yaml", "automatizaciones"):
+        return {"ok": False, "motivo": "`que` es probar, rutinas, yaml o automatizaciones."}
+    autos = []
+    if que == "automatizaciones":
+        try:
+            autos = _gemelo_automatizaciones()
+        except Exception as e:   # noqa: BLE001
+            return {"ok": False, "motivo": f"Home Assistant no me da sus automatizaciones ({type(e).__name__})."}
+    try:
+        with gemelo_hablado.Casa(GEMELO_DIR, _gemelo_estados(), privado=lambda t: bool(_CASA_PRIVADO.search(t)),
+                                 ruido=lambda e: bool(_CASA_RUIDO.search(e))) as casa:
+            if que == "probar":
+                return casa.probar(regla, dias)
+            if que == "yaml":
+                return casa.escribir(regla, dias, rechazo=_frigate_casa_rechazo)
+            if que == "rutinas":
+                return casa.rutinas(buscar)
+            return casa.automatizaciones(autos, dias, buscar)
+    except gemelo_hablado.SinArchivo as e:
+        return {"ok": False, "motivo": str(e)}
+    except gemelo_hablado.NoEncaja as e:
+        return {"ok": False, "motivo": str(e), **e.datos,
+                "nota": "Corrige la regla y repite la llamada; no le des ninguna cifra de esto."}
+
+
 # La cámara de la vista J.A.R.V.I.S.: con «Jarvis ve» encendido, cada mensaje lleva un
 # fotograma. No se le pasa al modelo que piensa (Claude Code por `-p` no recibe imágenes,
 # y el bucle de OpenAI tendría que pagarla en cada vuelta): se describe UNA vez aquí, con
@@ -48487,6 +48550,9 @@ def _j_mis_capacidades() -> dict:
     if not _casa_entidades():
         apagado.append("Home Assistant no ha mandado el catálogo de la casa, así que no "
                        "sé qué dispositivos hay.")
+    if not GEMELO_DIR:
+        apagado.append("El gemelo de la casa no está conectado (GEMELO_DIR), así que no puedo "
+                       "contar cuántas veces habría saltado algo ni ver rutinas.")
     if not (SMTP_HOST and BRIEF_TO):
         apagado.append("El correo no está configurado: sin él no puedo mandar el resumen "
                        "ni avisar de los recordatorios.")
@@ -50558,6 +50624,35 @@ _JARVIS_HERRAMIENTAS = {
                                    "description": "Una o dos palabras: «lavadora», «cocina temperatura», «fuel»."}},
         "requiere_ha_directo": True,
     },
+    "casa_gemelo": {
+        "confirmar":   False,
+        "fn":          _j_casa_gemelo,
+        "descripcion": "La historia de la casa: cuántas veces HABRÍA pasado algo, contado sobre lo "
+                       "que pasó de verdad. Solo lee: no enciende ni instala nada. `que`: probar "
+                       "(«si pusiera las luces al llegar, ¿cuántas veces habría saltado este mes?», "
+                       "«¿cuántas noches se queda encendida la luz del cuarto?»), rutinas («¿qué "
+                       "rutinas ves en casa?»), automatizaciones (cuánto saltan las que ya hay en "
+                       "Home Assistant y cuáles no se pueden repasar) y yaml (la regla escrita para "
+                       "que él la pegue en Home Assistant). Para dejar algo puesto de verdad, "
+                       "`casa_cuando`. Di su `frase`.",
+        "parametros":  {
+            "que":    {"type": "string", "enum": ["probar", "rutinas", "yaml", "automatizaciones"]},
+            "regla":  {"type": "object", "description":
+                       "Para probar y yaml. {cuando, si?, espera_min?, en_falso_si?, entonces?}. "
+                       "cuando: {entidad, pasa_a, de?, durante_min?}, {entidad, por_encima|por_debajo} o "
+                       "{a_las: \"HH:MM\"}. si (se cumplen todas): {entidad, es|no_es}, {entidad, "
+                       "por_encima|por_debajo}, {entre: [\"22:00\", \"07:00\"]} o {dias: [\"lun\"]}. "
+                       "en_falso_si: {entidad, pasa_a, antes_de_min}. entonces (yaml): {entidad, estado} o "
+                       "{avisar}. Los aparatos, como los dice él o por su id; su móvil es «mi móvil» (en "
+                       "casa, fuera) y el sol, «el sol» (de noche, de día). Contar noches: a_las \"03:00\" "
+                       "con si encendida."},
+            "dias":   {"type": "integer", "description": "Cuántos días atrás (por defecto 30). «Este mes» son "
+                                                         "los que van de mes."},
+            "buscar": {"type": "string", "description": "En rutinas y automatizaciones: solo las de ese aparato."},
+        },
+        "obligatorios": ["que"],
+        "requiere_gemelo": True,
+    },
     "casa_anunciar": {
         "confirmar":   False,
         "fn":          _j_casa_anunciar,
@@ -51245,6 +51340,8 @@ _TRAS_AJENO_SE_PUEDE = frozenset({
     "turno_de_noche", "errores", "jobs", "contar_revision", "respuesta_notificacion",
     "mis_reglas", "mis_vigilancias", "mis_recordatorios", "mis_alarmas", "mis_patrones",
     "casa_dispositivos", "casa_leer", "pc_ventanas", "pc_pantalla",
+    # 2026-12-25: la historia de su casa, en cuentas. No instala nada.
+    "casa_gemelo",
     # 2026-12-21: dos números del marcador público de la universidad.
     "parking_deusto",
     # 2026-12-21: los audios de WhatsApp. Uno da nombres de tu agenda y horas; el otro solo
@@ -51576,6 +51673,7 @@ def _jarvis_esquema() -> list:
         and not h.get("solo_telefono")
         and (_tele_configurada() or not h.get("requiere_tele"))
         and (_ha_directo() or not h.get("requiere_ha_directo"))
+        and (bool(GEMELO_DIR) or not h.get("requiere_gemelo"))
         and ((_ha_directo() and _garaje_configurado()) or not h.get("requiere_garaje"))
         and ((_ha_directo() and bool(_camaras())) or not h.get("requiere_camaras"))
         and (_frigate_configurado() or not h.get("requiere_frigate"))
@@ -51740,6 +51838,8 @@ _MCP_SERVIDOR_SOLO_LECTURA = {
     # 2026-11-12: el tráfico en directo. Minutos, kilómetros y nombres de carretera de
     # Google. De una cita solo dice la hora, no el título (que puede ser de otro).
     "trafico",
+    # 2026-12-25: el gemelo de la casa. Cuentas sobre su propio histórico.
+    "casa_gemelo",
     # 2026-12-21: las plazas del parking de Deusto. Dos números, nada escrito por nadie.
     "parking_deusto",
     # 2026-12-23: lo que tiene en venta. Títulos sin enlaces, teléfonos ni órdenes
@@ -51885,7 +51985,7 @@ def _mcp_telefono_nombres(sin_shell: bool) -> frozenset:
     nombres = frozenset(_MCP_SERVIDOR_HERRAMIENTAS)
     if sin_shell:
         nombres |= {n for n in _MCP_TELEFONO_LEER if n in _JARVIS_HERRAMIENTAS}
-    return nombres
+    return nombres if GEMELO_DIR else nombres - {"casa_gemelo"}
 
 
 def _mcp_servidor_tools_list(sin_shell: bool = False) -> list:
@@ -54604,6 +54704,7 @@ _JARVIS_RELLENOS = {
     "investigaciones":    "Miro las investigaciones.",
     "llamada_grabacion":  "Escucho la grabación.",
     "casa_leer":          "Lo miro en la casa.",
+    "casa_gemelo":        "Repaso lo que ha pasado en casa.",
     "casa_anunciar":      "Lo digo por el altavoz.",
     "estoy_despierto":    "Vale, la quito.",
     "posponer_alarma":    "Cinco minutos más.",

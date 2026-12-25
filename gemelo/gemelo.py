@@ -9,6 +9,8 @@ Ver docs/GEMELO.md. Se ejecuta EN caja, que es quien llega a Home Assistant:
     python3 gemelo/gemelo.py probar regla.json --dias 14 --lista
     python3 gemelo/gemelo.py rutinas                  # lo que la casa hace sola o a mano
     python3 gemelo/gemelo.py rutinas --probar         # y cada una, pasada por el reproductor
+    python3 gemelo/gemelo.py yaml regla.json          # la regla, como texto para Home Assistant
+    python3 gemelo/gemelo.py automatizaciones         # las que ya hay, por el reproductor
 
 No gasta nada: ni un modelo, ni una API de pago. Y no puede tocar la casa: de Home
 Assistant solo lee (`historia.py`).
@@ -26,7 +28,7 @@ from pathlib import Path
 # imagen de Docker, y Jarvis usa el mismo reproductor que esta consola.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 
-from gemelo_casa import historia, reglas, rutinas   # noqa: E402
+from gemelo_casa import historia, reglas, rutinas, traducir   # noqa: E402
 
 CASA = Path(os.environ.get("GEMELO_DIR", Path.home() / "gemelo-casa"))
 
@@ -67,7 +69,20 @@ def main(argv=None) -> int:
     r.add_argument("--todas", action="store_true", help="también lo que ya hace una automatización")
     r.add_argument("--json", action="store_true")
     r.add_argument("--max", type=int, default=25)
+    y = sub.add_parser("yaml", help="escribe la regla como automatización; NO la instala")
+    y.add_argument("regla")
+    au = sub.add_parser("automatizaciones", help="las que ya hay en Home Assistant, por el reproductor")
+    au.add_argument("--dias", type=int, default=30)
     o = p.parse_args(argv)
+
+    if o.orden == "yaml":
+        regla = json.loads(Path(o.regla).read_text(encoding="utf-8"))
+        motivo = reglas.validar(regla)
+        if motivo:
+            print(f"La regla no vale: {motivo}", file=sys.stderr)
+            return 2
+        print(traducir.yaml(traducir.a_automatizacion(regla)))
+        return 0
 
     db = historia.abrir(CASA / "historia.sqlite")
     conf = historia.configuracion(CASA / "config.json")
@@ -116,6 +131,20 @@ def main(argv=None) -> int:
                 marcas = [m for m, si in (("reconexión", d["tras_reconexion"]), ("en falso", d["en_falso"]),
                                            ("ráfaga", d["rafaga"])) if si]
                 print(f"  {d['cuando']}" + (f"   ← {', '.join(marcas)}" if marcas else ""))
+        return 0
+
+    if o.orden == "automatizaciones":
+        from gemelo_casa import hablado   # arrastra `casa_cuando`: solo hace falta aquí
+        url, token = _entorno()
+        with hablado.Casa(CASA) as casa:
+            r = casa.automatizaciones(historia.automatizaciones_de_ha(
+                lambda ruta: historia._pedir(url.rstrip("/") + ruta, token)), o.dias)
+        print(r["frase"])
+        for u in r["repasadas"]:
+            print(f"  {u['veces']:4d} ({u['dudosas']} dudosas)  {u['nombre']}"
+                  + ("" if u["activa"] else " [apagada]") + (f"  — {u['matiz']}" if u.get("matiz") else ""))
+        for n in r["no_se_pueden"]:
+            print(f"  no: {n['cuantas']} porque {n['motivo']} ({'; '.join(n['ejemplos'])})")
         return 0
 
     # rutinas

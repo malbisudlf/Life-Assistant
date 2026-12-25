@@ -97,6 +97,8 @@ def validar(regla: dict) -> str:
             if "entre" in s:
                 desde, hasta = s["entre"]
                 _hora(desde), _hora(hasta)
+                if _minutos(desde) == _minutos(hasta):
+                    return "`entre` empieza y acaba a la misma hora."
             elif "dias" in s:
                 if any(d not in DIAS for d in s["dias"]):
                     return f"Los días son {', '.join(DIAS)}."

@@ -6,8 +6,9 @@ así su memoria crece sin tocar la configuración ni el disco del Green.
 
 Tres cosas que no se relajan:
 
-- **Solo lee.** De Home Assistant se pide `/api/history` y `/api/states`, nada más. Aquí
-  no hay ni una llamada a un servicio: el gemelo no puede encender ni abrir nada.
+- **Solo lee.** De Home Assistant se pide `/api/history`, `/api/states` y cómo están
+  escritas las automatizaciones, nada más. Aquí no hay ni una llamada a un servicio: el
+  gemelo no puede encender ni abrir nada.
 - **En la casa vive más gente.** No se archiva la ubicación de nadie salvo el móvil que
   diga la configuración (`movil`), ni las personas, ni lo que suena en teles y altavoces.
   Lo que no está en el archivo no se puede minar ni contar.
@@ -22,6 +23,7 @@ import os
 import sqlite3
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -72,6 +74,9 @@ def abrir(ruta: str | os.PathLike) -> sqlite3.Connection:
     ruta.parent.mkdir(parents=True, exist_ok=True)
     nueva = not ruta.exists()
     db = sqlite3.connect(ruta)
+    # El backend lo lee desde un montaje de solo lectura (`abrir_para_leer`). En modo WAL,
+    # hasta para leer hay que escribir un `-shm` al lado, y allí no se podría.
+    db.execute("pragma journal_mode = delete")
     db.execute("create table if not exists cambios ("
                " entidad text not null, ts real not null, estado text not null,"
                " primary key (entidad, ts)) without rowid")
@@ -81,6 +86,32 @@ def abrir(ruta: str | os.PathLike) -> sqlite3.Connection:
         # Solo para su usuario: dice cuándo no hay nadie en casa.
         os.chmod(ruta, 0o600)
     return db
+
+
+def abrir_para_leer(ruta: str | os.PathLike) -> sqlite3.Connection:
+    """El archivo, sin poder tocarlo: es como lo abre el backend, que lo tiene montado de
+    solo lectura. FileNotFoundError si no está; `sqlite3.Error` si no se deja leer.
+
+    Nada de `immutable=1`: se saltaría los candados, y a las 04:20 `archivar` escribe."""
+    ruta = Path(ruta).resolve()
+    if not ruta.is_file():
+        raise FileNotFoundError(str(ruta))
+    db = sqlite3.connect(ruta.as_uri() + "?mode=ro", uri=True, timeout=3)
+    try:
+        db.execute("select 1 from cambios limit 1").fetchone()
+    except sqlite3.Error:
+        db.close()
+        raise
+    return db
+
+
+def estados_vistos(db: sqlite3.Connection) -> dict:
+    """{entidad: [estados por los que ha pasado, el más repetido antes]}."""
+    vistos: dict = {}
+    for entidad, estado in db.execute("select entidad, estado from cambios group by entidad, estado"
+                                      " order by entidad, count(*) desc"):
+        vistos.setdefault(entidad, []).append(estado)
+    return vistos
 
 
 def guardar(db: sqlite3.Connection, filas) -> int:
@@ -129,6 +160,26 @@ def _pedir(url: str, token: str):
 def entidades_de_ha(url: str, token: str, conf: dict, pedir=_pedir) -> list:
     estados = pedir(url.rstrip("/") + "/api/states", token)
     return sorted(e["entity_id"] for e in estados if se_archiva(e.get("entity_id", ""), conf))
+
+
+def automatizaciones_de_ha(pedir, hilos: int = 4) -> list:
+    """Las automatizaciones que ya hay: [{"nombre", "activa", "conf"}]. `pedir(ruta)` hace el
+    GET. `conf` es None si Home Assistant no la da: solo enseña las que llevan `id` (las
+    escritas a mano en un YAML pueden no llevarlo). De pocas en pocas, que el Green es pequeño."""
+    autos = [e for e in pedir("/api/states") or [] if str(e.get("entity_id", "")).startswith("automation.")]
+
+    def una(e: dict) -> dict:
+        a = e.get("attributes") or {}
+        conf = None
+        if a.get("id"):
+            try:
+                conf = pedir("/api/config/automation/config/" + urllib.parse.quote(str(a["id"]), safe=""))
+            except Exception:   # noqa: BLE001 — la que no se deja leer se cuenta como tal
+                conf = None
+        return {"nombre": a.get("friendly_name") or e["entity_id"], "activa": e.get("state") == "on", "conf": conf}
+
+    with ThreadPoolExecutor(max_workers=hilos) as grupo:
+        return list(grupo.map(una, autos))
 
 
 def _ts(iso: str) -> float:
