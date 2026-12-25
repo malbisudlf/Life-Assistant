@@ -2699,6 +2699,11 @@ adelantaron, y ninguno perdió la segunda petición. En las llamadas reales son 
 turnos: **estimado, 0,27 s de media por turno** (0,4 s con lo que tardaba la segunda vuelta en
 esas llamadas, casi todas con el modelo anterior).
 
+**Desde el 2026-12-25, también `camaras_mirar` (si se mira una sola y se ve) y `clima`**: traen
+su `frase`. En 30 días de llamadas, redactar con lo que ya decía el resultado costó 0,9 s en cada
+una. De paso, las cámaras se miran a la vez y `guardar_idea` contesta con la idea ya guardada: el
+título lo pone el modelo después (eran 2,5 s, las dos veces que se usó).
+
 **Lo que se pierde:** el comentario que solo se le ocurre al leer el resultado. En la prueba, al
 borrar una cita, sin el parche añadió que mañana había pádel; con él, no. Lo que ya sabe por el
 contexto (que el viernes es Navidad) lo sigue diciendo, dentro de la frase.

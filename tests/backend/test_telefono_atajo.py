@@ -46,9 +46,9 @@ class TestCatalogo:
         esquemas = _propiedades(client, NUEVA)
         for nombre in llamada.ATAJO_ACUSE & set(esquemas):
             assert "decir_al_acabar" in esquemas[nombre]["properties"], nombre
-        for nombre in ("whatsapp_enviar", "garaje", "parking_deusto"):
+        for nombre in ("whatsapp_enviar", "garaje", "parking_deusto", "camaras_mirar", "clima"):
             assert "es_todo" in esquemas[nombre]["properties"], nombre
-        for nombre in ("agenda", "mis_alarmas", "dejame_dormir", "vida_buscar", "clima"):
+        for nombre in ("agenda", "mis_alarmas", "dejame_dormir", "vida_buscar"):
             assert not {"es_todo", "decir_al_acabar"} & set(esquemas[nombre]["properties"]), nombre
         assert not any({"es_todo", "decir_al_acabar"} & set(e["required"]) for e in esquemas.values())
 

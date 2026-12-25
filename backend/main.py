@@ -12520,6 +12520,19 @@ def _clima_fecha(dia: str) -> Optional[date]:
     return fecha if hoy <= fecha < hoy + timedelta(days=CLIMA_DIAS) else None
 
 
+def _clima_frase(fecha: date, c: dict, llueve: bool) -> str:
+    """Lo mismo que el resultado, en una frase para decirla en voz alta (el atajo del teléfono)."""
+    dia = _dia_txt(fecha.isoformat())
+    if "ahora" in c:
+        texto = (f"Ahora {c['ahora']['grados']} grados y {'lloviendo' if c['ahora']['lloviendo'] else c['ahora']['cielo']}"
+                 f"; {dia}, entre {c['min']} y {c['max']}")
+    else:
+        texto = f"{dia[:1].upper()}{dia[1:]}, {c['cielo']}, entre {c['min']} y {c['max']} grados"
+    lluvia = re.sub(r"(\d) h\b", r"\1 horas", c["lluvia"].split(" (")[0]) if llueve else "sin lluvia"
+    viento = " y viento fuerte" if "viento_kmh" in c else ""
+    return f"{texto}, {'con ' if llueve else ''}{lluvia}{viento}."
+
+
 def _j_clima(dia: str = "") -> dict:
     fecha = _clima_fecha(dia)
     if fecha is None:
@@ -12556,6 +12569,11 @@ def _j_clima(dia: str = "") -> dict:
             if isinstance(c.get("apparent_temperature"), (int, float)):
                 salida["ahora"]["sensacion"] = round(c["apparent_temperature"])
             salida["lluvia"] += ", de aquí a la noche" if por_hora else ""
+        llueve = any(p >= CLIMA_LLUVIA_MIN for _, p in por_hora)
+        moja = (salida["ahora"]["lloviendo"] or salida["ahora"]["cielo"] if es_hoy else salida["cielo"])
+        # Sin dato de lluvia, o si el cielo dice una cosa y las horas otra, que lo cuente el modelo.
+        if por_hora and (llueve or not re.search("True|lluvi|llovi|tormenta|chubasc", str(moja))):
+            salida["frase"] = _clima_frase(fecha, salida, llueve)
     except (requests.RequestException, RuntimeError, ValueError, TypeError, KeyError, IndexError) as e:
         logger.error("Clima: la previsión no ha llegado (%s)", _causa(e))
         return {"ok": False, "motivo": "El servicio del tiempo no contesta ahora mismo."}
