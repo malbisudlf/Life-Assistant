@@ -400,7 +400,7 @@ index b015265..2aa70c1 100644
          console.warn('[SESION-VIVA] Turno sin respuesta en ' + tope + ' ms: se mata');
 diff --git a/claude-api-server/test/parche65.test.js b/claude-api-server/test/parche65.test.js
 new file mode 100644
-index 0000000..a9a5aec
+index 0000000..0a2138d
 --- /dev/null
 +++ b/claude-api-server/test/parche65.test.js
 @@ -0,0 +1,130 @@
@@ -529,8 +529,8 @@ index 0000000..a9a5aec
 +    }
 +    assert.ok(pid);
 +    await fetch(url + '/end-session', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ callId: 'c1' }) });
-+    await turno;
-+    await new Promise((r) => setTimeout(r, 300));
++    await new Promise((r) => setTimeout(r, 1500));      // por sí solo tardaría 20 s
 +    assert.throws(() => process.kill(Number(pid), 0), /ESRCH/);
++    await turno;
 +  });
 +});
