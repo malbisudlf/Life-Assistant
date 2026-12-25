@@ -22,6 +22,7 @@ export default function VentanaEvento({
         background: "#161719", border: "0.5px solid rgba(255,255,255,0.1)",
         borderRadius: 16, padding: "28px 32px", zIndex: 201,
         width: "min(420px, 90vw)", boxShadow: "0 24px 80px rgba(0,0,0,0.6)",
+        maxHeight: "90vh", overflowY: "auto",   // con el móvil tumbado no cabe entera
         animation: "fadeInOverlay 0.2s ease",
       }}>
         <div style={{ fontFamily: "'DM Mono', monospace", fontSize: 15, color: "var(--text)", marginBottom: 18, textAlign: "center" }}>
