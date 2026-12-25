@@ -118,6 +118,36 @@ class TestLaNoche:
                             lambda: main.datetime(2026, 9, dia, hora, minuto,
                                                   tzinfo=main.timezone.utc))
 
+    def test_antes_de_las_nueve_no_llama_ni_despierto(self, client, mock_requests, avisos,
+                                                       monkeypatch):
+        """2026-12-25: la alarma sonó a las 06:01, desenchufó el móvil y se volvió a dormir.
+        Esa señal ya no basta para que una caída de madrugada suene a las 07:00."""
+        self._de_noche(monkeypatch)
+        _cae(client, 3)
+        self._a_las(monkeypatch, 6, 1)
+        main._anotar_despierto(main._ahora_local(), "cargador")
+        for hora, minuto in ((7, 0), (8, 0), (8, 59)):
+            self._a_las(monkeypatch, hora, minuto)
+            r = _cae(client, 1).json()
+            assert r["llamado"] is False and r["aplazada"] is True, (hora, minuto)
+            assert "09:00" in r["motivo"]
+        assert not mock_requests.called("POST", CENTRALITA)
+        self._a_las(monkeypatch, 9, 0)
+        assert _cae(client, 1).json()["llamado"] is True
+        assert len(mock_requests.called("POST", CENTRALITA)) == 1 and len(avisos) == 1
+
+    def test_las_alarmas_de_respaldo_no_esperan_a_las_nueve(self, client, mock_requests,
+                                                            avisos, monkeypatch):
+        self._a_las(monkeypatch, 7, 15)
+        assert _cae(client, 3, sujeto="alarmas", critico=True).json()["llamado"] is True
+
+    def test_lo_cotidiano_no_espera_a_las_nueve(self, monkeypatch):
+        """El tope es de las averías: el resto del teléfono sigue con su señal."""
+        self._a_las(monkeypatch, 7, 10)
+        main._anotar_despierto(main._ahora_local(), "cargador")
+        assert main._telefono_puede_sonar(main._ahora_local())[0] is True
+        assert main._averia_puede_llamar(main._ahora_local())[0] is False
+
     def test_por_la_manana_espera_a_que_te_despiertes(self, client, mock_requests,
                                                       avisos, monkeypatch):
         """Acabada la franja no llama sola: espera a tu señal de despertar. No hay reloj
@@ -125,15 +155,15 @@ class TestLaNoche:
         llama entonces."""
         self._de_noche(monkeypatch)
         _cae(client, 3)
-        self._a_las(monkeypatch, 7, 5)
+        self._a_las(monkeypatch, 9, 5)
         r = _cae(client, 1)
         assert r.json()["llamado"] is False and r.json()["aplazada"] is True
         assert "despierto" in r.json()["motivo"]
         assert not mock_requests.called("POST", CENTRALITA)
 
-        self._a_las(monkeypatch, 7, 10)
+        self._a_las(monkeypatch, 9, 10)
         main._anotar_despierto(main._ahora_local(), "despertar")
-        self._a_las(monkeypatch, 7, 15)
+        self._a_las(monkeypatch, 9, 15)
         r = _cae(client, 1)
         assert r.json()["llamado"] is True
         assert len(mock_requests.called("POST", CENTRALITA)) == 1
