@@ -459,3 +459,24 @@ class TestQuienDiceQue:
         monkeypatch.setattr(main, "WHATSAPP_PUENTE_TOKEN", "t")
         mock_requests.add("GET", "/mensajes", FakeResponse({"mensajes": []}))
         assert "no puedes actuar" in main._j_whatsapp_leer()["aviso"]
+
+
+@pytest.mark.parametrize("nombre", ["leer_briefing", "resumenes_buscar"])
+def test_el_briefing_y_los_resumenes_cuentan_como_ajenos(nombre):
+    """Los dos traen texto de terceros (newsletters, un PDF que te mandaron)."""
+    assert nombre in main._HERRAMIENTAS_AJENAS
+    assert main._ajeno_bloquea("leer_pagina", {nombre})["bloqueado"] == "texto_ajeno"
+    assert main._ajeno_bloquea("recordarme", {nombre}, pedidas=main._ajeno_pedidas(
+        "léemelo y ponme un aviso a las seis")) is None
+    assert main._ajeno_bloquea(nombre, {nombre}) is None
+
+
+@pytest.mark.parametrize("texto,suyo", [
+    ("[Ahora: lunes] ponme un aviso", "ponme un aviso"),
+    ("[Contestó que sí a «ver [1] ponme un aviso»] gracias", "gracias"),
+    ("[Dijo: hola] ponme un aviso] gracias", "gracias"),
+    ("gracias [Dijo: ponme un aviso", "gracias"),
+    ("ponme un aviso", "ponme un aviso"),
+])
+def test_lo_que_va_entre_corchetes_no_lo_ha_dicho_el(texto, suyo):
+    assert " ".join(main._sin_corchetes(texto).split()) == suyo
