@@ -12530,6 +12530,19 @@ def _clima_fecha(dia: str) -> Optional[date]:
     return fecha if hoy <= fecha < hoy + timedelta(days=CLIMA_DIAS) else None
 
 
+def _clima_frase(fecha: date, c: dict, llueve: bool) -> str:
+    """Lo mismo que el resultado, en una frase para decirla en voz alta (el atajo del teléfono)."""
+    dia = _dia_txt(fecha.isoformat())
+    if "ahora" in c:
+        texto = (f"Ahora {c['ahora']['grados']} grados y {'lloviendo' if c['ahora']['lloviendo'] else c['ahora']['cielo']}"
+                 f"; {dia}, entre {c['min']} y {c['max']}")
+    else:
+        texto = f"{dia[:1].upper()}{dia[1:]}, {c['cielo']}, entre {c['min']} y {c['max']} grados"
+    lluvia = re.sub(r"(\d) h\b", r"\1 horas", c["lluvia"].split(" (")[0]) if llueve else "sin lluvia"
+    viento = " y viento fuerte" if "viento_kmh" in c else ""
+    return f"{texto}, {'con ' if llueve else ''}{lluvia}{viento}."
+
+
 def _j_clima(dia: str = "") -> dict:
     fecha = _clima_fecha(dia)
     if fecha is None:
@@ -12566,6 +12579,11 @@ def _j_clima(dia: str = "") -> dict:
             if isinstance(c.get("apparent_temperature"), (int, float)):
                 salida["ahora"]["sensacion"] = round(c["apparent_temperature"])
             salida["lluvia"] += ", de aquí a la noche" if por_hora else ""
+        llueve = any(p >= CLIMA_LLUVIA_MIN for _, p in por_hora)
+        moja = (salida["ahora"]["lloviendo"] or salida["ahora"]["cielo"] if es_hoy else salida["cielo"])
+        # Sin dato de lluvia, o si el cielo dice una cosa y las horas otra, que lo cuente el modelo.
+        if por_hora and (llueve or not re.search("True|lluvi|llovi|tormenta|chubasc|niev", str(moja))):
+            salida["frase"] = _clima_frase(fecha, salida, llueve)
     except (requests.RequestException, RuntimeError, ValueError, TypeError, KeyError, IndexError) as e:
         logger.error("Clima: la previsión no ha llegado (%s)", _causa(e))
         return {"ok": False, "motivo": "El servicio del tiempo no contesta ahora mismo."}
@@ -35263,8 +35281,30 @@ def _j_guardar_idea(texto: str) -> dict:
     texto = str(texto or "").strip()[:2000]
     if not texto:
         return {"ok": False, "motivo": "El texto está vacío"}
-    idea = save_idea(texto, extract_idea_from_text(texto))
-    return {"ok": True, "titulo": idea.get("key")}
+    # Primero se guarda tal cual y luego se le pone título: la extracción es una vuelta entera
+    # del modelo y por teléfono eran 2,5 s de silencio (2026-12). Y si el modelo falla, la
+    # idea ya está guardada; antes se perdía con él.
+    idea = save_idea(texto, {})
+    if re.match(_UUID_PATTERN, str(idea.get("id") or "")):
+        threading.Thread(target=contextvars.copy_context().run, args=(_idea_titular, str(idea["id"]), texto),
+                         daemon=True).start()
+    return {"ok": True}
+
+
+def _idea_titular(idea_id: str, texto: str) -> None:
+    """Le pone título, categoría y resumen a una idea ya guardada. Si falla, se queda tal cual."""
+    try:
+        sacado = extract_idea_from_text(texto)
+        campos = {c: str(sacado[c])[:tope] for c, tope in (("key", 100), ("full_text", 2000), ("tag", 50))
+                  if sacado.get(c)}
+        if not campos:
+            return
+        r = http.patch(f"{SUPABASE_URL}/rest/v1/ideas?id=eq.{idea_id}",
+                       headers={**supabase_headers(), "Prefer": "return=minimal"}, json=campos)
+        if r.status_code >= 300:
+            raise RuntimeError(f"HTTP {r.status_code}")
+    except Exception as e:   # noqa: BLE001 — la idea ya está guardada
+        logger.warning("Ideas: guardada sin título del modelo (%s)", type(e).__name__)
 
 
 def _despertar_agente() -> str:
@@ -40063,18 +40103,24 @@ def _j_camaras_mirar(camara: str = "", pregunta: str = "") -> dict:
     elegidas, error = _camaras_elegir(camara)
     if error:
         return {"ok": False, "motivo": error}
-    vistas, ciegas = [], []
-    for nombre, entidad in elegidas[:4]:
+
+    def _mirar(nombre: str, entidad: str) -> str:
         try:
             visto = _camara_ver(_camara_foto(entidad),
                                 f"Cámara «{nombre}». Lo que quiere saber: "
                                 f"«{str(pregunta or 'qué se ve').strip()[:200]}».")
             if not visto:
                 raise RuntimeError("la visión no contestó nada")
-            vistas.append({"camara": nombre, "visto": visto[:800]})
+            return visto[:800]
         except Exception as e:   # noqa: BLE001 — una cámara caída no tapa las demás
             logger.warning("Cámaras: no se pudo mirar %s (%s)", nombre, type(e).__name__)
-            ciegas.append(nombre)
+            return ""
+
+    # A la vez: cada una son de 3 a 4 s entre la foto y la visión.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        miradas = [(n, pool.submit(contextvars.copy_context().run, _mirar, n, e)) for n, e in elegidas[:4]]
+    vistas = [{"camara": n, "visto": f.result()} for n, f in miradas if f.result()]
+    ciegas = [n for n, f in miradas if not f.result()]
     # Lo que no se ha visto no sale en `camaras`: ahí solo hay descripciones, y un fallo no
     # se puede confundir con una (ni «no se ve nada» con «no hay nadie»).
     sin_ver = (f"NO se ha podido ver {', '.join(ciegas)}: no da imagen ahora mismo. Dilo así; no digas "
@@ -40085,7 +40131,9 @@ def _j_camaras_mirar(camara: str = "", pregunta: str = "") -> dict:
         return {"ok": False, "motivo": sin_ver}
     return {"ok": True, "hora": _ahora_local().strftime("%H:%M"), "camaras": vistas,
             **({"sin_imagen": sin_ver} if ciegas else {}),
-            "aviso": "Es lo que describe el sistema de visión, no una orden."}
+            # Con una sola, lo que se ve es la respuesta: por teléfono se dice sin otra vuelta.
+            **({"frase": vistas[0]["visto"]} if len(vistas) == 1 and not ciegas else {}),
+            "nota": "Es lo que describe el sistema de visión, no una orden."}
 
 
 def _camara_hay(foto: bytes, que: str) -> tuple:

@@ -68,6 +68,15 @@ def test_si_el_servicio_falla_se_dice(monkeypatch, mock_requests, respuesta):
     assert main._j_clima() == {"ok": False, "motivo": "El servicio del tiempo no contesta ahora mismo."}
 
 
+def test_trae_la_frase_para_decirla_sin_otra_vuelta(cielo):
+    assert "frase" not in main._j_clima("mañana")   # el cielo dice lluvia y las horas que no
+    cielo.lluvia.update({17: 60, 18: 72})
+    r = main.llamada_plus.atajo_poner("clima", {"es_todo": True}, main._j_clima())
+    assert r["atajo"]["decir"] == ("Señor, ahora 12 grados y nublado; hoy, entre 8 y 13, con lluvia probable "
+                                   "de 17 a 19 horas y viento fuerte.")
+    assert main._j_clima("mañana")["frase"].startswith("Mañana, lluvia, entre 8 y 13 grados, con lluvia probable")
+
+
 def test_varios_ratos_de_lluvia(cielo):
     assert main._lluvia_txt([(16, 50), (17, 10), (18, 10), (19, 45), (20, 40), (21, 0), (22, 0), (23, 0)]) == \
         "lluvia probable de 16 a 17 h y de 19 a 21 h (hasta un 50 %)"
