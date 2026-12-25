@@ -12572,7 +12572,7 @@ def _j_clima(dia: str = "") -> dict:
         llueve = any(p >= CLIMA_LLUVIA_MIN for _, p in por_hora)
         moja = (salida["ahora"]["lloviendo"] or salida["ahora"]["cielo"] if es_hoy else salida["cielo"])
         # Sin dato de lluvia, o si el cielo dice una cosa y las horas otra, que lo cuente el modelo.
-        if por_hora and (llueve or not re.search("True|lluvi|llovi|tormenta|chubasc", str(moja))):
+        if por_hora and (llueve or not re.search("True|lluvi|llovi|tormenta|chubasc|niev", str(moja))):
             salida["frase"] = _clima_frase(fecha, salida, llueve)
     except (requests.RequestException, RuntimeError, ValueError, TypeError, KeyError, IndexError) as e:
         logger.error("Clima: la previsión no ha llegado (%s)", _causa(e))
