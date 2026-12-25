@@ -38,6 +38,24 @@ def tablero(monkeypatch):
     return ahora
 
 
+def test_la_cena_de_nochevieja_sigue_puesta_a_las_doce(monkeypatch):
+    """A las 00:10 del 1 de enero el tablero borraba lo que había empezado el 31 y sigue."""
+    ahora = datetime(2027, 1, 1, 0, 10, tzinfo=main.LOCAL_TZ)
+
+    def ev(titulo, ini, fin, todo_el_dia=False):
+        return {"title": titulo, "start": ini, "end": fin, "isAllDay": todo_el_dia, "organizo": True}
+    monkeypatch.setattr(main, "_eventos_y_clases", lambda: ([
+        ev("Comida", "2027-01-01T13:00:00Z", "2027-01-01T15:00:00Z"),
+        ev("Cena", "2026-12-31T20:00:00Z", "2027-01-01T02:00:00Z"),
+        ev("Merienda", "2026-12-31T16:00:00Z", "2026-12-31T17:00:00Z"),
+        ev("Último día del año", "2026-12-31T00:00:00Z", "2027-01-01T00:00:00Z", True),
+        ev("Año Nuevo", "2027-01-01T00:00:00Z", "2027-01-02T00:00:00Z", True)], []))
+    assert main._tablero_agenda(ahora) == [
+        {"hora": "todo el día", "titulo": "Año Nuevo", "en_curso": False},
+        {"hora": "21:00", "titulo": "Cena", "en_curso": True},
+        {"hora": "14:00", "titulo": "Comida", "en_curso": False}]
+
+
 def test_sin_llave_no_entra(client, tablero):
     assert client.get("/tele/tablero").status_code == 401
     assert client.get("/tele/tablero", headers={"X-Auth-Token": "otra"}).status_code == 401
