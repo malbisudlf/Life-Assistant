@@ -91,6 +91,13 @@ def tramos_sin_clase(texto: str) -> list:
     return tramos
 
 
+def festivo(dia: date) -> bool:
+    """Si es fiesta y está todo cerrado. Los que dependen del municipio no se saben."""
+    pascua = _pascua(dia.year)
+    return (dia.month, dia.day) in _FIJOS or dia in (pascua - timedelta(days=3), pascua - timedelta(days=2),
+                                                     pascua + timedelta(days=1))
+
+
 def sin_clase(dia: date, tramos=()) -> bool:
     """Si ese día se sabe de antemano que no es lectivo: fin de semana, festivo, Navidad,
     los días grandes de Semana Santa, agosto o lo que diga la configuración."""

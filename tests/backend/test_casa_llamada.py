@@ -57,6 +57,60 @@ class TestLeer:
         monkeypatch.setattr(main, "HA_TOKEN", "")
         assert main._j_casa_leer()["ok"] is False
 
+    @pytest.mark.parametrize("buscar", ["cámara fría", "camara fria", "la cámara"])
+    def test_las_tildes_dan_igual(self, monkeypatch, mock_requests, buscar):
+        monkeypatch.setattr(main, "HA_URL", "http://ha.test:8123")
+        monkeypatch.setattr(main, "HA_TOKEN", "t")
+        mock_requests.add("GET", "/api/states", FakeResponse([_x("sensor.x1", "3", friendly_name="Cámara fría")]))
+        assert [x["id"] for x in main._j_casa_leer(buscar)["lecturas"]] == ["sensor.x1"]
+
+
+class TestElAparatoEntero:
+    """«¿Ha acabado la impresora?» costó cuatro búsquedas: su estado y su progreso son sensores
+    que no se llaman «impresora»."""
+    IMPRESORA = ([_x("sensor.z9_nombre_de_la_impresora", "Zeta", friendly_name="Z9 Nombre de la impresora")]
+                 + [_x(f"binary_sensor.z9_aviso_{i:02}", "off", friendly_name=f"Z9 aviso {i}") for i in range(40)]
+                 + [_x("sensor.z9_progreso", "100", friendly_name="Z9 Progreso", unit_of_measurement="%"),
+                    _x("sensor.z9_estado_de_la_impresion", "finish", friendly_name="Z9 Estado de la impresión"),
+                    _x("sensor.z9_capa", "unknown", friendly_name="Z9 Capa"),
+                    _x("sensor.z9_ubicacion", "x", friendly_name="Z9 ubicación")])
+
+    @pytest.fixture
+    def taller(self, monkeypatch, mock_requests):
+        monkeypatch.setattr(main, "HA_URL", "http://ha.test:8123")
+        monkeypatch.setattr(main, "HA_TOKEN", "t")
+        mock_requests.add("GET", "/api/states", FakeResponse(ESTADOS + self.IMPRESORA))
+        return mock_requests
+
+    def _con_aparato(self, taller, status=200):
+        r = FakeResponse([x["entity_id"] for x in self.IMPRESORA] + ["person.saioa"], status_code=status)
+        r.text = main.json.dumps([x["entity_id"] for x in self.IMPRESORA] + ["person.saioa"])
+        taller.add("POST", "/api/template", r)
+
+    def test_a_la_primera_con_su_estado_y_su_progreso(self, taller):
+        self._con_aparato(taller)
+        r = main._j_casa_leer("impresora")
+        ids = [x["id"] for x in r["lecturas"]]
+        assert ids[0] == "sensor.z9_nombre_de_la_impresora"
+        assert {"sensor.z9_estado_de_la_impresion", "sensor.z9_progreso"} <= set(ids[:4])
+        assert len(ids) == 30 and r["hay_mas"] is True
+        # Ni lo que no da dato ni lo privado, aunque HA diga que es del mismo aparato.
+        assert not {"sensor.z9_capa", "sensor.z9_ubicacion", "person.saioa"} & set(ids)
+
+    def test_una_palabra_que_no_esta_en_ningun_nombre(self, taller):
+        self._con_aparato(taller)
+        r = main._j_casa_leer("impresora 3d")
+        assert r["lecturas"][0]["id"] == "sensor.z9_nombre_de_la_impresora" and "3d" in r["nota"]
+
+    def test_si_ha_no_dice_el_aparato_va_lo_encontrado(self, taller):
+        self._con_aparato(taller, status=401)
+        r = main._j_casa_leer("impresora")
+        assert r["ok"] is True and len(r["lecturas"]) == 1
+
+    def test_apagado_no_es_que_no_exista(self, taller):
+        assert "apagado o sin conexión" in main._j_casa_leer("capa")["nota"]
+        assert "No hay nada" in main._j_casa_leer("submarino")["nota"]
+
 
 class TestMapa:
     def test_trae_ids_y_temperaturas(self, ha):

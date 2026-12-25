@@ -224,6 +224,32 @@ class TestCamaras:
         r = main._j_camaras_mirar("salón")
         assert r["ok"] is False and "garaje" in r["motivo"] and "jardin" in r["motivo"]
 
+    def test_una_que_falla_no_parece_una_descripcion(self, camaras, monkeypatch):
+        # Visión muda para el garaje; el jardín se ve.
+        monkeypatch.setattr(main, "_camara_ver", lambda foto, i, json_cerrado=False: "" if "garaje" in i else "Nadie.")
+        r = main._j_camaras_mirar()
+        assert r["ok"] is True and r["camaras"] == [{"camara": "jardin", "visto": "Nadie."}]
+        assert "garaje" in r["sin_imagen"] and "NO se ha podido ver" in r["sin_imagen"]
+        r = main._j_camaras_mirar("garaje")
+        assert r["ok"] is False and "camaras" not in r and "NO se ha podido ver garaje" in r["motivo"]
+
+    def test_varias_se_miran_a_la_vez_y_en_su_orden(self, camaras, monkeypatch):
+        import threading
+        juntas = threading.Barrier(2, timeout=5)   # en serie, la primera se quedaría esperando
+
+        def _ver(foto, instruccion, json_cerrado=False):
+            juntas.wait()
+            return "Un coche." if "garaje" in instruccion else "Nadie."
+
+        monkeypatch.setattr(main, "_camara_ver", _ver)
+        r = main._j_camaras_mirar()
+        assert [c["visto"] for c in r["camaras"]] == ["Un coche.", "Nadie."] and "frase" not in r
+
+    def test_una_sola_se_contesta_sin_otra_vuelta(self, camaras, monkeypatch):
+        monkeypatch.setattr(main, "_camara_ver", lambda *a, **k: "Sí, hay una persona junto a la puerta.")
+        r = main.llamada_plus.atajo_poner("camaras_mirar", {"es_todo": True}, main._j_camaras_mirar("garaje"))
+        assert r["atajo"] == {"decir": "Señor, sí, hay una persona junto a la puerta."}
+
     @pytest.mark.parametrize("dicha", ["sala", "Salón", "la sala", "dentro"])
     def test_se_la_llama_por_su_habitacion(self, monkeypatch, dicha):
         monkeypatch.setattr(main, "CAMARAS", "garaje=camera.g, Dentro/sala/salón=camera.c, /=camera.x, =camera.y")

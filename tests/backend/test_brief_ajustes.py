@@ -8,6 +8,8 @@ dejaría el correo sin salir el día que se quite la pausa.
 """
 from datetime import datetime, timedelta
 
+import pytest
+
 import main
 from conftest import FakeResponse
 from test_brief import _SMTPFalso
@@ -270,6 +272,25 @@ class TestJarvis:
         reloj(monkeypatch, 9, 0)
 
         assert main._j_estado_resumen_diario()["activo"] is False
+
+    @pytest.mark.parametrize("ajustes, envios, hora, dice", [
+        # A las 07:12 UTC de un día de invierno son las 08:12 aquí.
+        ({}, [{"enviado_at": "2026-01-15T07:12:00+00:00"}], 9, "ha salido a las 08:12"),
+        ({}, [], 7, "aún no ha salido: sale cuando se despierte"),
+        ({}, [], 11, "así que algo ha fallado"),
+        ({}, None, 11, "no he podido comprobar"),
+        ({"activo": False}, [], 9, "está desactivado. El de hoy no ha salido"),
+        ({"activo": False}, [{"enviado_at": "raro"}], 9, "El de hoy ha salido, por correo. Ahora el resumen"),
+    ])
+    def test_dice_si_ha_salido_ya_el_de_hoy(self, mock_requests, monkeypatch, ajustes, envios, hora, dice):
+        """«¿Ha salido ya el resumen de hoy?» se contesta con esta herramienta y ninguna más."""
+        tabla_ajustes(mock_requests, **ajustes)
+        reloj(monkeypatch, hora, 0)
+        monkeypatch.setattr(main, "HORA_TOPE", (10, 0))
+        mock_requests.add("GET", "brief_envios",
+                          FakeResponse(envios if envios is not None else {}, 200 if envios is not None else 500))
+
+        assert dice in main._j_estado_resumen_diario()["frase"]
 
     def test_las_dos_estan_en_el_registro(self):
         """Si se caen del registro, Jarvis deja de saber que puede apagarlo."""

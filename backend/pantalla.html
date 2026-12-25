@@ -1,0 +1,389 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>J.A.R.V.I.S.</title>
+<!--
+  «Enséñamelo en la tele» (backend/pantalla.py). La pinta el navegador de una Samsung de
+  2020: JavaScript de los de antes (var, XHR, nada de => ni ?.) y CSS sin nada posterior a
+  2018 (ni gap en flex, ni inset, ni clamp). Los textos entran siempre como texto
+  (`textContent`), nunca como HTML. Medidas en vh: se lee a tres metros.
+-->
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #02060b; color: #d9f6ff;
+    font-family: "Segoe UI", Roboto, "Samsung One", sans-serif; overflow: hidden; cursor: none; }
+  #marco { position: absolute; top: 0; left: 0; width: 100%; height: 100%; }
+  .esq { position: absolute; width: 5vh; height: 5vh; border: 0 solid rgba(94,231,255,.35); }
+  .e1 { top: 2vh; left: 1.4vw; border-top-width: 2px; border-left-width: 2px; }
+  .e2 { top: 2vh; right: 1.4vw; border-top-width: 2px; border-right-width: 2px; }
+  .e3 { bottom: 2vh; left: 1.4vw; border-bottom-width: 2px; border-left-width: 2px; }
+  .e4 { bottom: 2vh; right: 1.4vw; border-bottom-width: 2px; border-right-width: 2px; }
+  #marca { position: absolute; top: 4.4vh; left: 4vw; font-size: 2.3vh; letter-spacing: .3em; color: #5ee7ff; }
+  #punto { display: inline-block; width: 1.2vh; height: 1.2vh; border-radius: 50%; background: #5ee7ff;
+    box-shadow: 0 0 1.5vh #5ee7ff; margin-right: 1vh; vertical-align: middle; }
+  #reloj { position: absolute; top: 3.8vh; right: 4vw; font-size: 3.2vh; color: rgba(190,235,250,.75); }
+  #titulo { position: absolute; top: 9vh; left: 4vw; right: 4vw; font-size: 5.6vh; line-height: 1.2;
+    font-weight: 600; color: #5ee7ff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #cuerpo { position: absolute; top: 18.5vh; bottom: 11vh; left: 4vw; right: 4vw; opacity: 0; transition: opacity .5s; }
+  #cuerpo.ya { opacity: 1; }
+  #pie { position: absolute; bottom: 4.6vh; left: 4vw; width: 70vw; font-size: 2.8vh; white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis; }
+  #cierre { position: absolute; bottom: 4.6vh; right: 4vw; font-size: 2.2vh; color: rgba(190,235,250,.6); }
+  #aviso { position: absolute; top: 45vh; left: 0; width: 100%; text-align: center; font-size: 3.4vh;
+    color: rgba(190,235,250,.75); }
+  .panel { border: 1px solid rgba(94,231,255,.2); border-radius: 1vh; background: rgba(94,231,255,.045);
+    box-sizing: border-box; overflow: hidden; }
+  .et { font-size: 2.4vh; letter-spacing: .16em; text-transform: uppercase; color: rgba(94,231,255,.8); }
+  .tenue { color: rgba(190,235,250,.7); }
+  .linea { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .bien { color: #3ddc84; } .mal { color: #ff7a72; } .aviso { color: #ffb547; }
+  .rejilla { display: grid; width: 100%; height: 100%; grid-gap: 1.8vh; }
+
+  .dia { padding: 1.8vh 1.1vw; }
+  .dia h2 { margin: 0 0 1.2vh 0; font-size: 3vh; font-weight: 600; color: #5ee7ff; }
+  .cita { margin-bottom: 1.5vh; }
+  .cita .hora { font-size: 2.6vh; color: #5ee7ff; }
+  .cita .que { font-size: 3.1vh; line-height: 1.22; max-height: 7.6vh; overflow: hidden;
+    display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+  .cita .donde { font-size: 2.3vh; }
+  .junta { font-size: 2.6vh; line-height: 4.4vh; }
+  .junta .hora { color: #5ee7ff; margin-right: .5vw; }
+
+  .ruta { position: absolute; top: 0; bottom: 0; }
+  .ruta .grande { font-size: 19vh; line-height: 1; font-weight: 700; color: #5ee7ff; }
+  .ruta .dato { font-size: 3.8vh; margin-top: 1.6vh; }
+  svg { display: block; width: 100%; height: 100%; }
+
+  table { width: 100%; height: 100%; border-collapse: collapse; table-layout: fixed; }
+  th, td { padding: .6vh 1vw; text-align: center; border-bottom: 1px solid rgba(94,231,255,.12); font-size: 3.2vh;
+    font-weight: normal; overflow: hidden; }
+  th { color: #5ee7ff; font-size: 3.4vh; font-weight: 600; }
+  td.crit { text-align: left; color: rgba(190,235,250,.85); font-size: 2.8vh; }
+  .gana { background: rgba(255,181,71,.1); border-left: 2px solid #ffb547; border-right: 2px solid #ffb547; }
+  th.gana { border-top: 2px solid #ffb547; color: #ffb547; }
+  tr.ult .gana { border-bottom: 2px solid #ffb547; }
+
+  .tarjeta { padding: 2.4vh 1.6vw; display: flex; flex-direction: column; justify-content: center; }
+  .tarjeta .valor { font-size: 8.4vh; line-height: 1.15; font-weight: 700; white-space: nowrap; }
+  .tarjeta .txt { font-size: 3vh; line-height: 1.3; margin-top: .8vh; }
+
+  .foto { position: relative; background: #010306; }
+  .foto img { position: absolute; top: 0; left: 0; width: 100%; height: 100%; object-fit: contain; }
+  .foto .rot { position: absolute; left: 0; bottom: 0; padding: .8vh 1.2vw; font-size: 2.8vh; background: rgba(2,6,11,.75); }
+</style>
+</head>
+<body>
+<div id="marco">
+  <div class="esq e1"></div><div class="esq e2"></div><div class="esq e3"></div><div class="esq e4"></div>
+  <div id="marca"><span id="punto"></span>J.A.R.V.I.S.</div>
+  <div id="reloj"></div>
+  <div id="titulo"></div>
+  <div id="cuerpo"></div>
+  <div id="pie"></div>
+  <div id="cierre"></div>
+  <div id="aviso"></div>
+</div>
+<script>
+(function () {
+  "use strict";
+  var pase = "", version = 0, vuelta = 0, ultima = 0, mirando = false, camaras = null, acabada = false;
+  var CIAN = "#5ee7ff", AMBAR = "#ffb547";
+
+  function $(id) { return document.getElementById(id); }
+  function el(padre, tipo, clase, texto) {
+    var e = document.createElement(tipo);
+    if (clase) e.className = clase;
+    if (texto !== undefined && texto !== null) e.textContent = String(texto);
+    if (padre) padre.appendChild(e);
+    return e;
+  }
+  function svg(padre, tipo, atributos, texto) {
+    var e = document.createElementNS("http://www.w3.org/2000/svg", tipo), k;
+    for (k in atributos) if (atributos.hasOwnProperty(k)) e.setAttribute(k, atributos[k]);
+    if (texto !== undefined) e.textContent = String(texto);
+    if (padre) padre.appendChild(e);
+    return e;
+  }
+  function vaciar(e) { while (e.firstChild) e.removeChild(e.firstChild); }
+  function rejilla(padre, columnas, filas) {
+    var g = el(padre, "div", "rejilla");
+    g.style.gridTemplateColumns = "repeat(" + columnas + ", minmax(0, 1fr))";
+    g.style.gridTemplateRows = "repeat(" + filas + ", minmax(0, 1fr))";
+    return g;
+  }
+  function numero(v) {
+    var n = Math.abs(v) >= 100 ? Math.round(v) : Math.round(v * 10) / 10;
+    return String(n).replace(".", ",").replace(/\B(?=(\d{3})+(?!\d))/g, n >= 10000 ? "." : "");
+  }
+
+  // La tele la abre dentro de su app: Atrás la atiende ella, tenga quien tenga el foco.
+  function alaApp(que) { if (window.parent !== window) window.parent.postMessage(que, "*"); }
+  document.addEventListener("keydown", function (ev) {
+    if (ev.keyCode === 10009 || ev.keyCode === 10182 || ev.keyCode === 27) alaApp("jarvis:atras");
+  });
+
+  function pedir(metodo, ruta, llave, binario, bien, mal) {
+    var x = new XMLHttpRequest();
+    x.open(metodo, ruta, true);
+    x.setRequestHeader("X-Pantalla", llave);
+    if (binario) x.responseType = "blob";
+    x.timeout = 20000;
+    x.onload = function () { if (x.status === 200) bien(binario ? x.response : JSON.parse(x.responseText)); else mal(x.status); };
+    x.onerror = x.ontimeout = function () { mal(0); };
+    x.send();
+  }
+
+  // ── Las pantallas ──
+  var PINTA = {};
+
+  PINTA.agenda = function (c, d) {
+    var n = d.dias.length, dos = n > 4, g = rejilla(c, dos ? 4 : n, dos ? 2 : 1), i, j;
+    for (i = 0; i < n; i++) {
+      var p = el(g, "div", "panel dia"), dia = d.dias[i];
+      el(p, "h2", "linea", dia.nombre);
+      if (!dia.eventos.length) el(p, "div", "junta tenue", "Libre");
+      for (j = 0; j < dia.eventos.length; j++) {
+        var e = dia.eventos[j];
+        if (dos) {
+          var f = el(p, "div", "junta linea");
+          if (e.hora) el(f, "span", "hora", e.hora);
+          el(f, "span", "", e.titulo);
+        } else {
+          var b = el(p, "div", "cita");
+          el(b, "div", "hora", e.hora || "Todo el día");
+          el(b, "div", "que", e.titulo);
+          if (e.lugar && n < 4) el(b, "div", "donde tenue linea", e.lugar);
+        }
+      }
+      if (dia.mas) el(p, "div", "junta tenue", "y " + dia.mas + " más");
+    }
+  };
+
+  function serie(caja, s, color, barras, alto) {
+    var W = 1500, H = alto, izq = 92, der = 60, arr = 40, aba = 46, i, k;
+    var g = svg(caja, "svg", { viewBox: "0 0 " + W + " " + H });
+    var v = s.puntos, n = v.length, min = v[0].v, max = v[0].v;
+    for (i = 1; i < n; i++) { min = Math.min(min, v[i].v); max = Math.max(max, v[i].v); }
+    var cima = max, suelo = barras ? 0 : min;
+    var aire = (cima - suelo) * 0.08 || Math.abs(cima) * 0.05 || 1;
+    if (!barras) suelo -= aire;
+    cima += aire;
+    var hueco = (W - izq - der) / (barras ? n : Math.max(1, n - 1));
+    function x(i) { return izq + hueco * (barras ? i + 0.5 : i); }
+    function y(q) { return arr + (H - arr - aba) * (1 - (q - suelo) / (cima - suelo)); }
+    var marcas = barras ? [0, max] : (max > min ? [min, max] : [max]);
+    for (k = 0; k < marcas.length; k++) {
+      svg(g, "line", { x1: izq, x2: W - der, y1: y(marcas[k]), y2: y(marcas[k]), stroke: "rgba(94,231,255,.22)", "stroke-width": 1.5 });
+      svg(g, "text", { x: izq - 14, y: y(marcas[k]) + 10, "text-anchor": "end", "font-size": 29, fill: "rgba(217,246,255,.8)" }, numero(marcas[k]));
+    }
+    if (barras) {
+      for (i = 0; i < n; i++) {
+        svg(g, "rect", { x: x(i) - hueco * 0.36, y: y(v[i].v), width: hueco * 0.72, height: Math.max(2, y(0) - y(v[i].v)),
+          rx: 4, fill: color, "fill-opacity": i === n - 1 ? 1 : 0.55 });
+      }
+    } else {
+      var d = "";
+      for (i = 0; i < n; i++) d += (i ? "L" : "M") + x(i).toFixed(1) + " " + y(v[i].v).toFixed(1);
+      svg(g, "path", { d: d + "L" + x(n - 1).toFixed(1) + " " + (H - aba) + "L" + x(0).toFixed(1) + " " + (H - aba) + "Z", fill: color, "fill-opacity": 0.1 });
+      svg(g, "path", { d: d, fill: "none", stroke: color, "stroke-width": 5, "stroke-linejoin": "round", "stroke-linecap": "round" });
+      svg(g, "circle", { cx: x(n - 1), cy: y(v[n - 1].v), r: 10, fill: color });
+    }
+    var fechas = n > 2 ? [0, Math.floor((n - 1) / 2), n - 1] : (n > 1 ? [0, n - 1] : [0]);
+    for (k = 0; k < fechas.length; k++) {
+      var f = v[fechas[k]].d;
+      svg(g, "text", { x: x(fechas[k]), y: H - 8, "font-size": 29, fill: "rgba(217,246,255,.8)",
+        "text-anchor": "middle" }, Number(f.slice(8, 10)) + "/" + Number(f.slice(5, 7)));
+    }
+  }
+
+  PINTA.grafica = function (c, d) {
+    var n = d.series.length, i, j, alto = n > 1 ? 34 : 70.5;
+    for (i = 0; i < n; i++) {
+      var s = d.series[i], color = i ? AMBAR : CIAN, suma = 0;
+      for (j = 0; j < s.puntos.length; j++) suma += s.puntos[j].v;
+      var caja = el(c, "div", "panel");
+      caja.style.cssText = "position:absolute;left:0;width:66vw;height:" + alto + "vh;top:" + (i * 36.5) + "vh;padding:1.5vh .6vw 1vh .4vw";
+      serie(caja, s, color, d.dibujo === "barras", n > 1 ? 390 : 850);
+      var lado = el(c, "div");
+      lado.style.cssText = "position:absolute;left:69vw;right:0;top:" + (i * 36.5 + (n > 1 ? 3 : 14)) + "vh";
+      el(lado, "div", "et linea", s.nombre);
+      var ultimo = el(lado, "div", "", numero(s.puntos[s.puntos.length - 1].v) + (s.unidad ? " " + s.unidad : ""));
+      ultimo.style.cssText = "font-size:" + (n > 1 ? 9 : 12) + "vh;line-height:1.2;font-weight:700;white-space:nowrap;color:" + color;
+      el(lado, "div", "tenue", "Media: " + numero(suma / s.puntos.length) + (s.unidad ? " " + s.unidad : "")).style.fontSize = "3.4vh";
+    }
+  };
+
+  PINTA.recorrido = function (c, d) {
+    var i, a = el(c, "div", "ruta");
+    a.style.left = "0"; a.style.width = "37vw";
+    el(a, "div", "et", d.grande.rotulo);
+    var hora = el(a, "div", "grande", d.grande.valor);
+    if (d.tarde) hora.style.color = AMBAR;
+    if (d.para) el(a, "div", "dato", d.para);
+    var m = el(a, "div", "dato", d.minutos + " min · " + String(d.km).replace(".", ",") + " km");
+    m.style.fontWeight = "600";
+    el(a, "div", "dato " + (d.retraso ? "aviso" : "bien"), d.retraso ? "+" + d.retraso + " min sobre lo normal" : "El tráfico va fluido");
+    if (d.via) el(a, "div", "dato linea", "Por " + d.via);
+    for (i = 0; i < d.otras.length; i++) {
+      el(a, "div", "dato tenue linea", "Por " + (d.otras[i].via || "otra ruta") + ", " + d.otras[i].minutos + " min").style.fontSize = "3vh";
+    }
+    var p = el(c, "div", "ruta panel");
+    p.style.left = "40vw"; p.style.right = "0";
+    if (!d.trazos.length || !d.trazos[0].length) {
+      el(p, "div", "tenue", "Sin dibujo del camino").style.cssText = "padding:32vh 0;text-align:center;font-size:3vh";
+      return;
+    }
+    var g = svg(p, "svg", { viewBox: "-70 -90 1140 820" });
+    function camino(t) { var s = "", k; for (k = 0; k < t.length; k++) s += (k ? "L" : "M") + t[k][0] + " " + t[k][1]; return s; }
+    for (i = d.trazos.length - 1; i > 0; i--) {
+      if (d.trazos[i].length) svg(g, "path", { d: camino(d.trazos[i]), fill: "none", stroke: "rgba(190,235,250,.3)", "stroke-width": 6, "stroke-linejoin": "round" });
+    }
+    var t = d.trazos[0], fin = t[t.length - 1];
+    svg(g, "path", { d: camino(t), fill: "none", stroke: "rgba(94,231,255,.22)", "stroke-width": 26, "stroke-linejoin": "round", "stroke-linecap": "round" });
+    svg(g, "path", { d: camino(t), fill: "none", stroke: d.retraso ? AMBAR : CIAN, "stroke-width": 9, "stroke-linejoin": "round", "stroke-linecap": "round" });
+    svg(g, "circle", { cx: t[0][0], cy: t[0][1], r: 15, fill: "#02060b", stroke: "#d9f6ff", "stroke-width": 7 });
+    svg(g, "circle", { cx: fin[0], cy: fin[1], r: 19, fill: AMBAR });
+    function rotulo(q, otro, texto) {
+      svg(g, "text", { x: q[0] > 800 ? 1060 : (q[0] < 200 ? -60 : q[0]), y: q[1] + (q[1] <= otro[1] ? -36 : 60), "font-size": 36, fill: "#d9f6ff",
+        stroke: "#02060b", "stroke-width": 9, "paint-order": "stroke",
+        "text-anchor": q[0] > 800 ? "end" : (q[0] < 200 ? "start" : "middle") }, texto);
+    }
+    rotulo(t[0], fin, d.desde);
+    rotulo(fin, t[0], d.a);
+  };
+
+  PINTA.comparativa = function (c, d) {
+    var t = el(c, "table"), f = el(el(t, "thead"), "tr"), b = el(t, "tbody"), i, j;
+    var letra = d.columnas.length > 3 ? 2.6 : 3.2;
+    el(f, "th").style.width = "24%";
+    for (i = 0; i < d.columnas.length; i++) el(f, "th", i === d.ganadora ? "gana" : "", d.columnas[i]).style.fontSize = (letra + 0.2) + "vh";
+    for (j = 0; j < d.filas.length; j++) {
+      var fila = d.filas[j];
+      f = el(b, "tr", j === d.filas.length - 1 ? "ult" : "");
+      el(f, "td", "crit", fila.nombre).style.fontSize = Math.min(2.8, letra) + "vh";
+      for (i = 0; i < fila.valores.length; i++) {
+        var v = fila.valores[i], bajo = v.toLowerCase(), clase = fila.tono === "normal" ? "" : fila.tono;
+        if (bajo === "sí" || bajo === "si") { v = "✓"; clase = "bien"; }
+        if (bajo === "no") { v = "✗"; clase = "mal"; }
+        el(f, "td", clase + (i === d.ganadora ? " gana" : ""), v).style.fontSize = letra + "vh";
+      }
+    }
+  };
+
+  PINTA.tarjetas = function (c, d) {
+    var n = d.tarjetas.length, col = n <= 3 ? n : (n === 4 ? 2 : (n <= 6 ? 3 : 4)), g = rejilla(c, col, Math.ceil(n / col)), i;
+    for (i = 0; i < n; i++) {
+      var t = d.tarjetas[i], p = el(g, "div", "panel tarjeta");
+      if (t.titulo) el(p, "div", "et", t.titulo);
+      if (t.valor) {
+        var v = el(p, "div", "valor " + (t.tono === "normal" ? "" : t.tono), t.valor);
+        if (t.valor.length > 8) v.style.fontSize = (col > 3 ? 4 : 5.4) + "vh";
+      }
+      if (t.texto) el(p, "div", "txt", t.texto);
+    }
+  };
+
+  function imagen(caja, n, alFallar) {
+    pedir("GET", "/pantalla/imagen/" + n, pase, true, function (blob) {
+      var url = URL.createObjectURL(blob), vieja = caja.querySelector("img"), nueva = document.createElement("img");
+      nueva.onload = function () {
+        caja.insertBefore(nueva, caja.firstChild);
+        if (vieja) { caja.removeChild(vieja); URL.revokeObjectURL(vieja.src); }
+      };
+      nueva.src = url;
+      if (alFallar) alFallar(false);
+    }, function () { if (alFallar) alFallar(true); });
+  }
+  function cuadros(c, cosas) {
+    var n = cosas.length, col = n === 1 ? 1 : (n <= 2 || n === 4 ? 2 : 3), g = rejilla(c, col, Math.ceil(n / col)), i, lista = [];
+    for (i = 0; i < n; i++) lista.push(el(g, "div", "panel foto"));
+    return lista;
+  }
+  PINTA.fotos = function (c, d) {
+    var lista = cuadros(c, d.fotos), i;
+    for (i = 0; i < lista.length; i++) imagen(lista[i], i, null);
+  };
+  PINTA.camara = function (c, d) {
+    var lista = cuadros(c, d.camaras), i;
+    function una(i) {
+      var rot = el(lista[i], "div", "rot", d.camaras[i]);
+      return function () {
+        imagen(lista[i], i, function (mal) { rot.textContent = d.camaras[i] + (mal ? " · ahora no da imagen" : ""); });
+      };
+    }
+    var rondas = [];
+    for (i = 0; i < lista.length; i++) { rondas.push(una(i)); rondas[i](); }
+    camaras = setInterval(function () { for (var k = 0; k < rondas.length; k++) rondas[k](); }, 5000);
+  };
+
+  // ── La vida de la página ──
+  function limpiar() {
+    if (camaras) { clearInterval(camaras); camaras = null; }
+    var fotos = document.getElementsByTagName("img"), i;
+    for (i = 0; i < fotos.length; i++) URL.revokeObjectURL(fotos[i].src);
+    vaciar($("cuerpo"));
+    $("cuerpo").className = "";
+    $("titulo").textContent = $("pie").textContent = $("cierre").textContent = "";
+  }
+  function pintar(r) {
+    limpiar();
+    $("aviso").textContent = "";
+    $("titulo").textContent = r.escena.titulo;
+    $("pie").textContent = r.escena.pie || "";
+    PINTA[r.escena.tipo]($("cuerpo"), r.escena.datos);
+    version = r.version;
+    alaApp("jarvis:puesta");
+    setTimeout(function () { $("cuerpo").className = "ya"; }, 30);
+  }
+  function alDia(r) {
+    $("reloj").textContent = r.hora;
+    if (r.escena) pintar(r);
+    $("cierre").textContent = "Se cierra a las " + r.cierra + " · «quítalo»";
+  }
+  function acabar(texto) {
+    acabada = true;
+    clearInterval(vuelta);
+    limpiar();
+    pase = "";
+    $("reloj").textContent = "";
+    $("aviso").textContent = texto;
+    alaApp("jarvis:fin");
+    try { window.close(); } catch (e) { /* no la abrió un script: se queda en negro */ }
+  }
+  function mirar() {
+    if (acabada) return;
+    // Un corte de red no la quita, pero sin noticias un minuto sí: lo que hay puesto es
+    // personal y nadie podría cerrarlo.
+    if (new Date().getTime() - ultima > 60000) { acabar("Cerrado"); return; }
+    if (mirando) return;
+    mirando = true;
+    pedir("GET", "/pantalla/estado?version=" + version, pase, false, function (r) {
+      mirando = false;
+      if (acabada) return;
+      ultima = new Date().getTime();
+      var cambia = !!r.escena;
+      try { alDia(r); } catch (e) { acabar("No he podido pintarlo."); return; }
+      if (cambia) mirar();      // que se sepa ya que la nueva está puesta
+    }, function (estado) {
+      mirando = false;
+      if (!acabada && estado === 401) acabar("Cerrado");      // el backend dice que ya no hay nada
+    });
+  }
+
+  var billete = window.location.hash.replace(/^#/, "");
+  // Fuera de la barra y del historial antes de nada.
+  try { window.history.replaceState(null, "", window.location.pathname); } catch (e) { /* da igual: vale una vez */ }
+  if (!billete) { $("aviso").textContent = "Aquí no hay nada que ver."; return; }
+  pedir("POST", "/pantalla/entrar", billete, false, function (r) {
+    pase = r.pase;
+    ultima = new Date().getTime();
+    try { alDia(r); } catch (e) { acabar("No he podido pintarlo."); return; }
+    mirar();
+    vuelta = setInterval(mirar, 4000);
+  }, function () { acabar("Este enlace ya no vale. Pídaselo otra vez a Jarvis."); });
+})();
+</script>
+</body>
+</html>

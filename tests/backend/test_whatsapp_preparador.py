@@ -85,7 +85,7 @@ def prep(monkeypatch, tmp_path):
     monkeypatch.setattr(main, "_wa_chat_guardado",
                         lambda c: {"chat": INIGO, "nombre": NOMBRE, "en_agenda": True} if c == INIGO else None)
     monkeypatch.setattr(main, "_eventos_con_fecha_o_none",
-                        lambda dias=2: None if estado.calendario_roto else list(estado.eventos))
+                        lambda dias=2, todos=False: None if estado.calendario_roto else list(estado.eventos))
     monkeypatch.setattr(main, "_j_crear_evento", crear)
     monkeypatch.setattr(main, "_j_borrar_evento",
                         lambda i: estado.borrados.append(i) or {"ok": True, "id": i})

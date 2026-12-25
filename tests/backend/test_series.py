@@ -4,6 +4,8 @@ Lo mismo que las pelis (`test_pelis.py`) y lo que cambia con una serie: se pide 
 por temporadas, los episodios de un pack son una sola descarga, y lo que Torrentio devuelve
 de otras series no cuenta como versión.
 """
+from datetime import datetime
+
 import pytest
 
 import main
@@ -205,6 +207,18 @@ class TestSeriesDescargas:
         # Faltan 20, 10 bajando: los otros 10 (la temporada 2) siguen sin encontrar.
         assert r["pedidas_sin_encontrar"][0]["faltan_episodios"] == 10
         assert r["libre_gb"] == 800
+
+    def test_el_proximo_episodio_va_con_el_dia_de_aqui(self, son, monkeypatch):
+        """Se emite a las 00:30 del 1 de enero, que en UTC es 31 de diciembre."""
+        monkeypatch.setattr(main, "_ahora_local",
+                            lambda: datetime(2026, 12, 31, 20, 0, tzinfo=main.LOCAL_TZ))
+        serie = _en_sonarr(bajados=1, pedidos=1, nextAiring="2026-12-31T23:30:00Z")
+        son.add("GET", _s("/queue"), FakeResponse({"records": []}))
+        son.add("GET", _s("/series"), FakeResponse([serie]))
+        son.add("GET", _s("/rootfolder"), FakeResponse([]))
+        assert main._j_series_descargas()["proximos_episodios"] == [
+            {"serie": "Game of Thrones (2011)", "fecha": "2027-01-01"}]
+        assert main._serie_estado(serie)["proximo_episodio"] == "2027-01-01"
 
     def test_episodios_dichos(self):
         assert main._episodios_dichos([(1, 3), (1, 1), (1, 2), (2, 5)]) == "1x01-1x03, 2x05"

@@ -54,12 +54,18 @@ class TestHoraDeDespertar:
 
     def test_la_alarma_menos_el_margen(self, jacobo, monkeypatch):
         monkeypatch.setattr(main, "_alarma_leer_vivas", lambda: [
-            {"cuando": "2026-11-21T07:30:00+01:00", "saltar": False},
-            {"cuando": "2026-11-21T06:00:00+01:00", "saltar": True},
-            {"cuando": "2026-11-23T06:00:00+01:00", "saltar": False}])
+            {"cuando": "2026-11-21T07:30:00+01:00", "saltar": None},
+            {"cuando": "2026-11-21T06:00:00+01:00", "saltar": "2026-11-21"},
+            {"cuando": "2026-11-23T06:00:00+01:00", "saltar": None}])
         cuando, porque = main._jacobo_hora_despertar(_noche())
         assert cuando == datetime(2026, 11, 21, 7, 15, tzinfo=TZ)
         assert porque == "la alarma de las 07:30"
+
+    def test_la_que_se_salta_otro_dia_suena_mañana(self, jacobo, monkeypatch):
+        """«La de las 7, el jueves no» no la calla mañana: jacobo tiene que estar para ella."""
+        monkeypatch.setattr(main, "_alarma_leer_vivas", lambda: [
+            {"cuando": "2026-11-21T07:00:00+01:00", "repetir": "1,2,3,4,5,6,7", "saltar": "2026-11-26"}])
+        assert main._jacobo_hora_despertar(_noche())[1] == "la alarma de las 07:00"
 
     def test_la_costumbre_de_los_dias_como_ese(self, jacobo):
         # La mañana del 21 es sábado: cuentan los fines de semana (7, 8, 14 y 15 de nov), no

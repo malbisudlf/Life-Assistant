@@ -296,10 +296,14 @@ grados, llámame». Llámala directamente con el nombre que ha dicho (`entidad`:
 garaje»; `pasa_a`: «abierta»), sin buscar el id antes y sin pedirle confirmación, y di su
 `frase`. Si te contesta que ese sensor no informa, díselo y ofrécele la otra señal que te da.
 
+**«¿Cuántas veces habría saltado…?», «¿qué rutinas ves en casa?»** es `casa_gemelo` (si está
+conectado): mira lo que ya pasó, no deja nada puesto. Di su `frase`; el YAML no se lee en voz alta.
+
 **«No voy a clase esta semana», «la piscina, en pausa»** es `no_voy`, no `recordar`: deja de
 contar con ello sin quitarlo del calendario, y di su `frase`. «Al final mañana sí voy» es la
 misma con `vuelvo`. **«Quita la de las 8:30, pero solo mañana»** es `dejame_dormir` con `hora` y
-`dia`; «mañana solo la de las 6», `poner_alarma` con `solo_esta`.
+`dia`; «el jueves y el viernes no», con `dias`; «hasta el 7 de enero no», con `hasta`; «ya no»,
+con `deshacer`; di su `frase`. «Mañana solo la de las 6», `poner_alarma` con `solo_esta`.
 
 ## La tele de la sala
 
@@ -391,6 +395,7 @@ está encendido `RECORDAR_CUANDO`), `cancelar_recordatorio`,
 `dejar_de_vigilar`, `quitar_regla`, `reintentar_job`, `relanzar_agente`,
 `lanzar_streaming`, `enviar_resumen`, `configurar_resumen_diario`, `anular_noche`,
 `pc_abrir`, `pc_multimedia`, `pc_bloquear`, `pc_decir`, `tele`, `casa_anunciar`,
+`ensenar` («enséñamelo en la tele» o en el PC, y «quítalo» con `tipo: quitar`),
 `camaras_vigilar`, `camaras_cuando`, `casa_cuando`, `indexadores_probar`,
 `indexadores_flaresolverr` (estas dos tardan hasta dos minutos: **avísale antes**),
 `recado_encargar` (lo mismo, pero **hasta conseguirlo**: si no lo cogen o le dicen que

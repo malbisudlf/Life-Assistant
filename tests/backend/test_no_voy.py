@@ -6,6 +6,7 @@ se pierdan por eso; que «mañana sí voy» funcione dentro de una pausa; y que 
 UN día no se lleve ni las otras ni las demás semanas.
 """
 from datetime import date, datetime, timedelta, timezone
+from urllib.parse import parse_qs
 
 import pytest
 
@@ -182,6 +183,20 @@ class TestNoVoy:
     def test_fechas_malas(self, agenda, d, h):
         assert main._j_no_voy("clases", desde=d, hasta=h)["ok"] is False
 
+    def test_el_preparador_sigue_viendo_lo_que_esta_en_pausa(self, agenda):
+        """Si no lo viera, volvería a apuntar una sesión que ya está en el calendario."""
+        assert main._j_no_voy("Entrenamiento gente")["hecho"]
+        assert "Entrenamiento gente" not in [e["title"] for e in main._eventos_con_fecha(dias=2)]
+        assert "Entrenamiento gente" in [e["title"] for e in main._wa_prep_calendario()]
+
+    def test_el_altavoz_no_anuncia_lo_que_esta_en_pausa(self, agenda):
+        ahora = datetime(2026, 12, 15, 7, 45, tzinfo=main.LOCAL_TZ).astimezone(timezone.utc)
+        crudo = [{"subject": "Piscina", "isAllDay": False,
+                  "start": {"dateTime": "2026-12-15T07:00:00", "timeZone": "UTC"}}]
+        assert main._evento_en_un_cuarto(crudo, ahora)["title"] == "Piscina"
+        assert main._j_no_voy("la piscina")["hecho"]
+        assert main._evento_en_un_cuarto(crudo, ahora) is None
+
     def test_sin_calendario(self, agenda, monkeypatch):
         monkeypatch.setattr(main, "get_events", lambda credentials=None: {"error": "No autenticado"})
         assert main._j_no_voy("piscina")["ok"] is False
@@ -312,7 +327,29 @@ class TestUnaAlarmaUnDia:
     def test_dos_dias_de_la_misma_no_borra_el_primero(self, mock_requests):
         _montar(mock_requests, [_alarma(OCHO, 1, "08:30", TODOS, saltar=_iso(1))])
         r = main._j_dejame_dormir(dia=_iso(2), hora="08:30")
-        assert r["hecho"] is False and _iso(1) in r["motivo"]
+        assert r["hecho"] is True and "motivo" not in r
+        assert mock_requests.called("PATCH", "/rest/v1/alarmas")[0][2]["json"] == {
+            "saltar": _iso(1), "repetir": f"{TODOS},no:{_iso(2)}"}
+
+    def _semanal_mañana(self, saltar):
+        # A ocho horas vista, para que caiga dentro de las 24 de «déjame dormir» a cualquier hora.
+        cuando = datetime.now(timezone.utc) + timedelta(hours=8)
+        dia = cuando.astimezone(main.LOCAL_TZ).date()
+        return {**_alarma(OCHO, 1, "08:30", TODOS), "cuando": cuando.isoformat(),
+                "saltar": (dia + timedelta(days=saltar)).isoformat()}
+
+    def test_dejame_dormir_no_pisa_la_de_otro_dia(self, mock_requests):
+        """«El jueves no» y luego «mañana déjame dormir»: ni mañana ni el jueves."""
+        fila = self._semanal_mañana(2)
+        _montar(mock_requests, [fila])
+        r = main._j_dejame_dormir()
+        assert r["hecho"] and "ojo" not in r
+        assert mock_requests.called("PATCH", "/rest/v1/alarmas")[0][2]["json"] == {
+            "saltar": r["dia"], "repetir": f"{TODOS},no:{fila['saltar']}"}
+
+    def test_deshacer_dejame_dormir_no_toca_la_de_otro_dia(self, mock_requests):
+        _montar(mock_requests, [self._semanal_mañana(2)])
+        assert main._j_dejame_dormir(deshacer=True)["hecho"] is False
         assert not mock_requests.called("PATCH", "/rest/v1/alarmas")
 
     @pytest.mark.parametrize("dia,hora", [("mañana", ""), ("", "a las ocho"), ("2020-01-01", "08:30")])
@@ -323,6 +360,173 @@ class TestUnaAlarmaUnDia:
     def test_mis_alarmas_dice_el_dia_que_no_suena(self):
         assert main._alarma_listar([_alarma(OCHO, 1, "08:30", TODOS, saltar=_iso(3))])[0]["no_suena_el"] == _iso(3)
         assert "no_suena_el" not in main._alarma_listar([_alarma(OCHO, 1, "08:30", TODOS)])[0]
+
+
+class _Tabla:
+    """La tabla de verdad, en pequeño: aplica los PATCH con sus filtros. `ahora` se puede mover."""
+
+    def __init__(self, monkeypatch, mock_requests, *filas, ahora=None):
+        self.filas = {f["id"]: dict(f) for f in filas}
+        mock_requests.add("GET", "/rest/v1/alarmas", lambda url, **k: FakeResponse([dict(f) for f in self.filas.values()]))
+        mock_requests.add("PATCH", "/rest/v1/alarmas", self._patch)
+        self.mp = monkeypatch
+        if ahora:
+            self.poner_reloj(ahora)
+
+    def poner_reloj(self, ahora):
+        class _Reloj(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return ahora.astimezone(tz) if tz else ahora.replace(tzinfo=None)
+        self.mp.setattr(main, "datetime", _Reloj)
+
+    def _patch(self, url, **k):
+        q = parse_qs(url.split("?", 1)[1])
+        tocan = []
+        for f in self.filas.values():
+            if f["id"] not in q["id"][0]:
+                continue
+            if f["estado"] not in q["estado"][0]:
+                continue
+            if "repetir" in q and q["repetir"][0] != f"eq.{f['repetir']}":
+                continue
+            f.update(k["json"])
+            tocan.append(dict(f))
+        return FakeResponse(tocan)
+
+
+def _navidad(hora=20, dia=25, mes=12, ano=2026):
+    return datetime(ano, mes, dia, hora, 0, tzinfo=main.LOCAL_TZ)
+
+
+def _del(rid, iso, hora, repetir=None, saltar=None, estado="armada"):
+    cuando = datetime.strptime(f"{iso} {hora}", "%Y-%m-%d %H:%M").replace(tzinfo=main.LOCAL_TZ)
+    return {"id": rid, "cuando": cuando.astimezone(timezone.utc).isoformat(), "etiqueta": "", "estado": estado,
+            "intentos": 0, "repetir": repetir, "saltar": saltar, "avisado_at": None}
+
+
+LABORABLES = "1,2,3,4,5"
+
+
+class TestVariosDias:
+    """El 25 de diciembre de 2026 es viernes; la próxima laborable es el lunes 28."""
+
+    def _una(self, monkeypatch, mock_requests, **k):
+        return _Tabla(monkeypatch, mock_requests, _del(OCHO, "2026-12-28", "08:30", LABORABLES, **k), ahora=_navidad())
+
+    def test_dos_sueltos_y_luego_manana(self, monkeypatch, mock_requests):
+        t = self._una(monkeypatch, mock_requests)
+        r = main._j_dejame_dormir(dias=["2026-12-31", "2027-01-01"])
+        assert r["dias"] == ["2026-12-31", "2027-01-01"]
+        assert r["frase"] == ("La de las 08:30 no suena el jueves 31 de diciembre y el viernes 1 de enero. "
+                              "Vuelve a sonar el lunes 4 de enero a las 08:30.")
+        t.poner_reloj(_navidad(dia=27, hora=23))
+        r = main._j_dejame_dormir()          # «déjame dormir», la noche del domingo
+        assert r["dia"] == "2026-12-28" and "martes 29" in r["frase"]
+        fila = main._alarma_listar()[0]
+        assert fila["no_suena_dias"] == ["2026-12-28", "2026-12-31", "2027-01-01"]
+        assert (fila["no_suena_el"], fila["saltada"]) == ("2026-12-28", True)
+        assert fila["suena_de_nuevo"] == "2026-12-29 08:30"
+        assert fila["repetir"] == [1, 2, 3, 4, 5]          # lo que ve la PWA cacheada
+
+    def test_hasta_cruza_el_ano_y_vuelve_sola(self, monkeypatch, mock_requests):
+        t = self._una(monkeypatch, mock_requests)
+        r = main._j_dejame_dormir(hasta="2027-01-07")
+        assert len(r["dias"]) == 9 and r["dias"][-1] == "2027-01-07"     # solo los que iba a sonar
+        assert "Vuelve a sonar el viernes 8 de enero a las 08:30." in r["frase"]
+        # Día a día por el tick de verdad: ni un aviso hasta el 8, y ahí suena.
+        avisos = []
+        monkeypatch.setattr(main, "_alarma_avisar", lambda f, ahora, **k: avisos.append(ahora.date().isoformat()))
+        for n in range(3, 15):
+            t.poner_reloj(_navidad(hora=8) + timedelta(days=n, minutes=30))
+            main._correr_alarmas()
+            if avisos:
+                break
+        assert avisos == ["2027-01-08"]
+        # Los pasados se han ido limpiando: no queda ni rastro.
+        assert (t.filas[OCHO]["saltar"], t.filas[OCHO]["repetir"]) == (None, LABORABLES)
+
+    def test_deshacer_uno_y_deshacer_todos(self, monkeypatch, mock_requests):
+        t = self._una(monkeypatch, mock_requests)
+        main._j_dejame_dormir(dias=["2026-12-28", "2026-12-30", "2026-12-31"])
+        r = main._j_dejame_dormir(deshacer=True, dia="2026-12-28")
+        assert r["frase"] == "La de las 08:30 vuelve a sonar el lunes 28 de diciembre."
+        assert main._alarma_listar()[0]["no_suena_dias"] == ["2026-12-30", "2026-12-31"]
+        r = main._j_dejame_dormir(deshacer=True, todos=True)
+        assert r["dias"] == ["2026-12-30", "2026-12-31"]
+        assert (t.filas[OCHO]["saltar"], t.filas[OCHO]["repetir"]) == (None, LABORABLES)
+        assert main._j_dejame_dormir(deshacer=True, todos=True)["hecho"] is False
+
+    def test_esta_semana_avisa_de_la_que_si_suena(self, monkeypatch, mock_requests):
+        t = self._una(monkeypatch, mock_requests)
+        t.filas[SEIS] = _del(SEIS, "2026-12-30", "06:00")
+        r = main._j_dejame_dormir(hora="08:30", dia="2026-12-28", hasta="2027-01-03")
+        assert r["siguen_sonando"] == {"2026-12-30": ["06:00"]} and "06:00" in r["frase"]
+        assert t.filas[SEIS]["saltar"] is None
+
+    @pytest.mark.parametrize("saltar,extra", [
+        ("2026-13-45", "no:ayer"), ("infinity", "no:"), ("{2026-12-28}", "no:2026-12-28T00:00"),
+        ("28/12/2026", "2026-12-28"), (20261228, "si:2026-12-28")])
+    def test_un_dato_ilegible_no_calla(self, monkeypatch, mock_requests, saltar, extra):
+        fila = _del(OCHO, "2026-12-28", "08:30", f"{LABORABLES},{extra}", saltar=saltar)
+        assert main._alarma_saltada(fila) is False
+        assert main._alarma_dias(fila["repetir"]) == [1, 2, 3, 4, 5]
+        assert main._alarma_vuelve(fila) == "2026-12-28 08:30"
+        _Tabla(monkeypatch, mock_requests, fila, ahora=_navidad(dia=28, hora=8) + timedelta(minutes=30))
+        avisos = []
+        monkeypatch.setattr(main, "_alarma_avisar", lambda f, ahora, **k: avisos.append(1))
+        main._correr_alarmas()
+        assert avisos == [1]
+
+    @pytest.mark.parametrize("ano,mes,dia,fin,vuelve", [
+        (2027, 3, 26, "2027-03-29", "2027-03-30 08:30"),       # la noche que se adelanta
+        (2026, 10, 23, "2026-10-26", "2026-10-27 08:30")])     # y la que se atrasa
+    def test_cambio_de_hora(self, monkeypatch, mock_requests, ano, mes, dia, fin, vuelve):
+        inicio = _navidad(ano=ano, mes=mes, dia=dia)
+        primero = (inicio + timedelta(days=1)).date().isoformat()
+        t = _Tabla(monkeypatch, mock_requests, _del(OCHO, primero, "08:30", TODOS), ahora=inicio)
+        assert main._j_dejame_dormir(hasta=fin)["dias"][-1] == fin
+        monkeypatch.setattr(main, "_alarma_avisar", lambda *a, **k: pytest.fail("ha sonado"))
+        for n in range(1, 4):
+            t.poner_reloj(_navidad(ano=ano, mes=mes, dia=dia, hora=8) + timedelta(days=n, minutes=30))
+            main._correr_alarmas()
+        fila = main._alarma_listar()[0]
+        assert (fila["cuando"], fila["saltada"]) == (vuelve, False)
+
+    def test_lo_de_un_solo_dia_se_escribe_como_siempre(self, monkeypatch, mock_requests):
+        """Lo que haya puesto el backend de antes (una fecha en `saltar`) vale, y un solo día se
+        guarda igual: volver atrás no deja nada raro."""
+        t = self._una(monkeypatch, mock_requests, saltar="2026-12-28")
+        assert main._alarma_saltada(t.filas[OCHO])
+        main._j_dejame_dormir(deshacer=True, dia="2026-12-28")
+        main._j_dejame_dormir(dia="2026-12-29")
+        assert (t.filas[OCHO]["saltar"], t.filas[OCHO]["repetir"]) == ("2026-12-29", LABORABLES)
+        # El backend de antes pisa `saltar`: los demás días siguen.
+        main._j_dejame_dormir(dia="2026-12-31")
+        t.filas[OCHO]["saltar"] = "2026-12-28"
+        assert main._alarma_listar()[0]["no_suena_dias"] == ["2026-12-28", "2026-12-31"]
+
+    def test_editar_la_hora_no_quita_las_vacaciones(self, monkeypatch, mock_requests):
+        t = self._una(monkeypatch, mock_requests)
+        main._j_dejame_dormir(dias=["2026-12-28", "2026-12-29"])
+        main._alarma_editar(OCHO, "", "09:00", repetir=[1, 2, 3, 4, 5])
+        assert main._alarma_saltos(t.filas[OCHO]) == {date(2026, 12, 28), date(2026, 12, 29)}
+
+    def test_si_cambian_los_dias_entretanto_no_los_pisa(self, monkeypatch, mock_requests):
+        t = self._una(monkeypatch, mock_requests)
+        vieja = dict(t.filas[OCHO])
+        t.filas[OCHO]["repetir"] = "6,7"
+        hechas, fallos = main._alarma_guardar_saltos(
+            [(vieja, {date(2026, 12, 28), date(2026, 12, 29)})], "estado=eq.armada")
+        assert (hechas, len(fallos), t.filas[OCHO]["repetir"]) == ([], 1, "6,7")
+
+    @pytest.mark.parametrize("args", [
+        {"hasta": "2027-12-07"}, {"hasta": "2026-12-01"}, {"dia": "2027-01-07", "hasta": "2027-01-02"},
+        {"dias": ["el jueves"]}, {"dia": "2028-01-07"}])
+    def test_tramos_que_no_se_tragan(self, monkeypatch, mock_requests, args):
+        self._una(monkeypatch, mock_requests)
+        assert main._j_dejame_dormir(**args)["ok"] is False
+        assert not mock_requests.called("PATCH", "/rest/v1/alarmas")
 
 
 class TestPonerSoloEsta:

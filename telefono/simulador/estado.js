@@ -188,7 +188,9 @@ function nombreDeChat(chat, mundoDelCaso) {
     if (hallado || !x || typeof x !== 'object') return;
     if (String(x.chat || '') === String(chat) && x.nombre) { hallado = x; return; }
     Object.values(x).forEach(mirar);
-  })((mundoDelCaso || {}).whatsapp_chats);
+    // También las búsquedas inventadas sobre la marcha, que van con sus argumentos en el nombre.
+  })(Object.keys(mundoDelCaso || {}).filter(function (k) { return k.split(' ')[0] === 'whatsapp_chats'; })
+    .map(function (k) { return mundoDelCaso[k]; }));
   if (!hallado) return 'al ' + chat;
   return hallado.grupo ? 'al grupo «' + String(hallado.nombre).replace(/^el grupo «|»$/g, '') + '»' : 'a ' + hallado.nombre;
 }

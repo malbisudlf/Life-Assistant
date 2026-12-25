@@ -189,13 +189,34 @@ quería (Jarvis acababa saltándolas todas y volviendo a crear una). `dejame_dor
   sea antes: dicho el martes para el jueves, el rearme del miércoles **no borra** una marca de
   más adelante (`_alarma_reprogramar`).
 - **Si a esa hora no suena ninguna, no toca nada** y devuelve las que hay ese día.
-- **Un día por alarma**: `saltar` es una fecha. Con otra ya puesta por delante, no la pisa y lo
-  dice.
+- **Un día se suma a los que ya hubiera**, no los pisa (ver abajo); deshacer «déjame dormir» no
+  toca la de otro día.
 - **Contesta con las que siguen sonando** ese día (`ese_dia_suenan`).
 - **`poner_alarma` dice qué más suena ese día** (`ese_dia_tambien_suenan`), y con `solo_esta`
   («mañana a las 6, y que no suene la de las 8:30») las salta. Por teléfono, si hay otra ese
   día no vale el atajo del parche 61: tiene que decírselo.
-- `mis_alarmas` enseña el día saltado en `no_suena_el`.
+- `mis_alarmas` enseña el día saltado en `no_suena_el` (el primero), todos en `no_suena_dias` si
+  son varios, y en `suena_de_nuevo` la próxima vez que suena de verdad.
+
+### Varios días (2026-12-25)
+
+«El jueves no» y luego «déjame dormir» mañana: la segunda pisaba la primera y el jueves le
+despertaba. `dejame_dormir` acepta `dias` (sueltos), `hasta` (el último sin alarma, incluido) y,
+al deshacer, `dia` (solo ese) o `todos`.
+
+- **Dónde se guardan, sin migración.** El primero, en `saltar`, como siempre. Es una columna
+  `date` y no le cabe otro, así que los demás van detrás de los días en `repetir`:
+  `1,2,3,4,5,no:2026-12-31`. Misma fila y mismo PATCH: no hay dos sitios que puedan
+  desacordarse. Lo lee `_alarma_saltos`; todo pasa por ella, nadie mira `saltar` a pelo.
+- **Un backend anterior lo lee bien**: `_alarma_dias` tira lo que no sea un día, así que volver
+  atrás solo pierde los días de más, o sea que suenan. La PWA cacheada tampoco nota nada: recibe
+  `repetir` ya limpio y `no_suena_el` con un solo día.
+- **Ante la duda, suena.** Una fecha ilegible no cuenta; si el PATCH no se lleva la fila lo dice
+  (`motivo`), y reescribir `repetir` exige que siga como se leyó.
+- **Topes**: `ALARMA_SALTOS_MAX_DIAS` (62) por tramo, y nada a más del doble: un año mal entendido
+  no puede dejar mudo el despertador.
+- **Los pasados se van solos** en cada rearme. Editar la hora conserva los que quedan.
+- **Contesta con `frase`**: qué días no suena, cuándo vuelve y si otra alarma sí suena.
 
 ### La que se pone sola: el entreno temprano
 

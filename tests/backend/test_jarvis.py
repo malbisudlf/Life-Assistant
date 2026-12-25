@@ -425,6 +425,8 @@ class TestJarvisDespachador:
         monkeypatch.setattr(main, "JARVIS_REPO", "usuario/Life-Assistant")
         # Y las tareas, que nacen apagadas.
         monkeypatch.setattr(main, "TAREAS_TODO", True)
+        # Y el gemelo de la casa, que sin su carpeta no tiene historia que contar.
+        monkeypatch.setattr(main, "GEMELO_DIR", "/datos-gemelo")
         # Y Moodle, que sin URL y token no tiene nada que consultar.
         monkeypatch.setattr(main, "MOODLE_URL", "https://moodle.test")
         monkeypatch.setattr(main, "MOODLE_TOKEN", "moodle-token")
@@ -434,6 +436,7 @@ class TestJarvisDespachador:
         # Y los calendarios por tipo, que también nacen apagados.
         monkeypatch.setattr(main, "CALENDARIOS_POR_TIPO", True)
         # Y Jellyfin, que sin URL, clave y usuario no tiene biblioteca que mirar.
+        monkeypatch.setattr(main, "PANTALLA", True)
         monkeypatch.setattr(main, "JELLYFIN_URL", "http://jellyfin.test:8096")
         monkeypatch.setattr(main, "JELLYFIN_API_KEY", "jellyfin-clave")
         monkeypatch.setattr(main, "JELLYFIN_USER_ID", "0" * 32)
@@ -595,10 +598,38 @@ class TestJarvisHerramientas:
         assert main._wol_pending is True
 
     def test_guardar_idea_pasa_por_la_extraccion(self, client, auth_headers, monkeypatch, mock_requests):
-        monkeypatch.setattr(main, "extract_idea_from_text", lambda t: {"key": "Comprar pan"})
-        mock_requests.add("POST", "/rest/v1/ideas", FakeResponse([{"key": "Comprar pan"}], 201))
-        r = main._j_guardar_idea("tengo que comprar pan")
-        assert r == {"ok": True, "titulo": "Comprar pan"}
+        """Se contesta con la idea ya guardada, sin esperar al modelo; el título llega después."""
+        import threading
+        sigue, titulada = threading.Event(), threading.Event()
+
+        def _extraer(_):
+            assert sigue.wait(5)
+            return {"key": "Comprar pan", "tag": None}
+
+        def _parche(url, **kw):
+            titulada.set()
+            return FakeResponse([], 204)
+
+        id_ = "11111111-2222-4333-8444-555555555555"
+        monkeypatch.setattr(main, "extract_idea_from_text", _extraer)
+        mock_requests.add("POST", "/rest/v1/ideas", FakeResponse([{"id": id_}], 201))
+        mock_requests.add("PATCH", "/rest/v1/ideas", _parche)
+        assert main._j_guardar_idea("tengo que comprar pan") == {"ok": True}
+        (_, _, kw), = mock_requests.called("POST", "/rest/v1/ideas")
+        assert kw["json"]["full_text"] == "tengo que comprar pan"
+        assert not titulada.is_set()
+        sigue.set()
+        assert titulada.wait(5)
+        (_, url, kw), = mock_requests.called("PATCH", "/rest/v1/ideas")
+        assert url.endswith(f"id=eq.{id_}") and kw["json"] == {"key": "Comprar pan"}
+
+    def test_si_el_modelo_falla_la_idea_se_queda(self, monkeypatch, mock_requests):
+        def _falla(_):
+            raise RuntimeError("sin saldo")
+
+        monkeypatch.setattr(main, "extract_idea_from_text", _falla)
+        main._idea_titular("11111111-2222-4333-8444-555555555555", "algo")
+        assert not mock_requests.called("PATCH", "/rest/v1/ideas")
 
     def test_guardar_idea_vacia_no_llama_al_modelo(self, monkeypatch):
         def _no_llamar(_):

@@ -13,6 +13,11 @@
 const SEGUNDOS_LENTO = 8;       // un turno con una herramienta ronda los 5 s (parche 34)
 const PALABRAS_LARGO = 40;      // telefono/RUNBOOK.md: «menos de 40 palabras por turno»
 const PARECIDO_REPITE = 0.6;
+// Pedir dos citas en una frase son dos `crear_evento` y está bien; buscar dos veces lo mismo, no.
+const ACCION = /^(crear|poner|pon|anadir|guardar|recorda|cancelar|borrar|quitar|editar|marcar|casa_ordenar|whatsapp_(enviar|programar))/;
+// Negar lo que se tiene, además de no poder: el 2026-12-24 una llamada se quedó sin
+// herramientas y dijo «no tengo acceso», que aquí no contaba como roce.
+const NO_PUEDE = /\bno (puedo|he podido|soy capaz|tengo forma|tengo acceso|tengo (esa|ninguna) herramienta)\b|\bherramienta no la tengo\b/i;
 
 const VACIAS = new Set(['el', 'la', 'los', 'las', 'de', 'del', 'que', 'a', 'al', 'un', 'una', 'y', 'o', 'en',
                         'por', 'para', 'me', 'te', 'se', 'lo', 'le', 'jarvis', 'favor', 'porfa']);
@@ -70,6 +75,7 @@ function separarPrompt(prompt) {
 function leerSesion(lineas, id) {
   const turnos = [];
   let actual = null;
+  const pedidas = {};             // id de la petición -> herramienta: el resultado no dice de cuál es
   (lineas || []).forEach(function (linea) {
     let d;
     try { d = typeof linea === 'string' ? JSON.parse(linea) : linea; } catch { return; }
@@ -78,7 +84,7 @@ function leerSesion(lineas, id) {
     const cuando = d.timestamp ? Date.parse(d.timestamp) : NaN;
     if (d.type === 'user' && typeof contenido === 'string') {
       const p = separarPrompt(contenido);
-      actual = p ? { cuando: cuando, dicho: p.dicho, avisos: p.avisos, voz: '', herramientas: [], llamadas: [], leer: '', errores: [], fin: cuando } : null;
+      actual = p ? { cuando: cuando, dicho: p.dicho, avisos: p.avisos, voz: '', herramientas: [], llamadas: [], leer: '', errores: [], fallidas: [], propuesta: '', fin: cuando } : null;
       if (actual) turnos.push(actual);
       return;
     }
@@ -95,10 +101,17 @@ function leerSesion(lineas, id) {
         actual.herramientas.push(nombre);
         // Con sus argumentos: lo que el repaso necesita para aprender un reflejo (aprender.js).
         actual.llamadas.push({ nombre: nombre, entrada: (b.input && typeof b.input === 'object') ? b.input : {} });
+        if (b.id) pedidas[b.id] = nombre;
       }
       if (d.type === 'user' && b.type === 'tool_result') {
         const texto = Array.isArray(b.content) ? b.content.map(function (x) { return x.text || ''; }).join(' ') : String(b.content || '');
-        if (b.is_error || /"ok":\s*false|"error":/.test(texto)) actual.errores.push(texto.replace(/\s+/g, ' ').slice(0, 160));
+        if (b.is_error || /"ok":\s*false|"error":/.test(texto)) {
+          actual.errores.push(texto.replace(/\s+/g, ' ').slice(0, 160));
+          actual.fallidas.push(pedidas[b.tool_use_id] || '?');
+        }
+        // Lo que se confirma: Claude dice «De acuerdo.» y la pregunta la hace la llamada.
+        const propuesta = texto.match(/"lo_que_se_hara":\s*"((?:[^"\\]|\\.)*)"/);
+        if (propuesta) actual.propuesta = propuesta[1].replace(/\\"/g, '"').slice(0, 200);
       }
     });
     if (!isNaN(cuando)) actual.fin = cuando;
@@ -136,11 +149,21 @@ function fricciones(sesion) {
       roces.push({ tipo: 'lento', turno: n, detalle: t.segundos.toFixed(1) + ' s' + (t.herramientas.length ? ' (' + t.herramientas.join(', ') + ')' : '') });
     }
     if (t.errores.length) {
-      roces.push({ tipo: 'herramienta_fallo', turno: n, detalle: (t.herramientas.join(', ') || '?') });
+      // Solo la que falló, y qué dijo: con todas las del turno, el repaso del 2026-12-23 creyó
+      // que una cámara había fallado dos veces y que Jarvis se había inventado lo que vio.
+      roces.push({ tipo: 'herramienta_fallo', turno: n,
+        detalle: t.errores.map(function (e, j) { return ((t.fallidas || [])[j] || '?') + ' → ' + e; }).join(' | ') });
+    }
+    const veces = {};
+    t.herramientas.forEach(function (h) { if (!ACCION.test(h)) veces[h] = (veces[h] || 0) + 1; });
+    const repetidas = Object.keys(veces).filter(function (h) { return veces[h] > 1; });
+    if (repetidas.length) {
+      roces.push({ tipo: 'repite_herramienta', turno: n,
+        detalle: repetidas.map(function (h) { return h + ' ×' + veces[h]; }).join(', ') });
     }
     const palabras = t.voz.split(/\s+/).filter(Boolean).length;
     if (palabras > PALABRAS_LARGO) roces.push({ tipo: 'largo', turno: n, detalle: palabras + ' palabras' });
-    if (/\bno (puedo|he podido|soy capaz|tengo forma)\b/i.test(t.voz)) {
+    if (NO_PUEDE.test(t.voz)) {
       roces.push({ tipo: 'no_puede', turno: n, detalle: 'dijo que no podía' });
     }
   });
@@ -165,7 +188,7 @@ function casoDe(sesion, roces) {
 
 const NOMBRES = {
   se_repite: 'tuvo que repetirse', corrige: 'le corrigió', le_corta: 'le cortó', si_no_entendido: 'no se le entendió el sí o el no',
-  lento: 'turno lento', herramienta_fallo: 'falló una herramienta', largo: 'respuesta larga', no_puede: 'dijo que no podía',
+  lento: 'turno lento', herramienta_fallo: 'falló una herramienta', repite_herramienta: 'buscó más de una vez en el mismo turno', largo: 'respuesta larga', no_puede: 'dijo que no podía',
 };
 
 /** «2 veces tuvo que repetirse, 1 turno lento», para el aviso: sin nada de lo hablado. */

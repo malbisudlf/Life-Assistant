@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo, useCallback, lazy, Suspense } from "react";
+import React, { useState, useEffect, useRef, useMemo, useCallback } from "react";
 import {
   isToday, isFuture, isPast, isActive, isoHoy, daysUntil, formatTime, formatUpcomingTime,
   eventoDelDetalle,
@@ -77,13 +77,14 @@ import { detalleAsignatura, ordenarAsignaturas, avisoIncompleto, notaUni } from 
 // en Vercel—, así que se recarga UNA vez para traer el índice nuevo. La marca evita el
 // bucle cuando lo que pasa es que no hay red, y entonces se dice en vez de romper la app.
 const RECARGA_ZONA_DEV = "la_zonadev_recarga";
-const ZonaDev = lazy(() =>
-  import("./dev/ZonaDev").then(
+const traerZonaDev = conReintento(() => import("./dev/ZonaDev"));
+const ZonaDev = perezoso(
+  () => traerZonaDev().then(
     (m) => {
       try { sessionStorage.removeItem(RECARGA_ZONA_DEV); } catch { /* sin storage */ }
-      return m;
+      return m.default;
     },
-    () => {
+    (fallo) => {
       let yaRecargada = true;
       try {
         yaRecargada = sessionStorage.getItem(RECARGA_ZONA_DEV) === "1";
@@ -93,29 +94,28 @@ const ZonaDev = lazy(() =>
         window.location.reload();
         return new Promise(() => {});
       }
-      return { default: ZonaDevSinCargar };
+      throw fallo;
     },
   ),
+  { Espera: ZonaDevCargando, SinCargar: ZonaDevSinCargar },
 );
 
-// La vista de Jarvis a pantalla completa, igual: su propio chunk, que solo se baja al
-// abrirla. Si falla la descarga no se reintenta (eso ya lo hace la zona dev con su
-// recarga): se vuelve al dashboard diciéndolo, que la tarjeta de Jarvis sigue ahí.
-const JarvisHUD = lazy(() =>
-  import("./jarvis/JarvisHUD").catch(() => ({ default: JarvisHUDSinCargar })),
-);
-
-// Jacobo (el Qwen de casa, docs/JACOBO.md): su chat a pantalla completa, también en su
-// propio chunk.
-const JacoboChat = lazy(() =>
-  import("./jacobo/JacoboChat").catch(() => ({ default: JarvisHUDSinCargar })),
-);
-
-// El router (docs/ROUTER.md): Haiku decide si lo hace Qwen o Opus de jefe con la
-// cuadrilla. A pantalla completa y en su propio chunk, como Jacobo.
-const RouterChat = lazy(() =>
-  import("./router/RouterChat").catch(() => ({ default: JarvisHUDSinCargar })),
-);
+// Las vistas a pantalla completa, igual: cada una en su propio chunk, que solo se baja al
+// abrirla. Si falla la descarga se dice y se vuelve al dashboard, que la tarjeta de Jarvis
+// sigue ahí; volver a abrirla lo reintenta. Con un `lazy` a secas el fallo se quedaba hasta
+// recargar, y la app instalada en el iPhone no tiene botón de recargar.
+const pantalla = (importar, fondo, zIndex) => {
+  const traer = conReintento(importar);
+  return perezoso(() => traer().then(m => m.default), {
+    Espera: () => <div style={{ position: "fixed", inset: 0, zIndex, background: fondo }} />,
+    SinCargar: PantallaSinCargar,
+  });
+};
+const JarvisHUD = pantalla(() => import("./jarvis/JarvisHUD"), "#02060b", 95);
+// Jacobo (el Qwen de casa, docs/JACOBO.md).
+const JacoboChat = pantalla(() => import("./jacobo/JacoboChat"), "#000", 96);
+// El router (docs/ROUTER.md): Haiku decide si lo hace Qwen o Opus de jefe con la cuadrilla.
+const RouterChat = pantalla(() => import("./router/RouterChat"), "#000", 96);
 
 // Las ventanas que se abren encima del dashboard (`src/components/ventanas/`): no se ven al
 // cargar, así que van en su propio trozo, que se baja en reposo cuando ya hay algo en
@@ -166,13 +166,22 @@ function VentanaSinCargar({ onCerrar }) {
   );
 }
 
-function JarvisHUDSinCargar({ onSalir }) {
+function PantallaSinCargar({ onSalir }) {
   return (
     <div style={{ position: "fixed", inset: 0, zIndex: 95, display: "grid", placeItems: "center", background: "#02060b", color: "#9fdcef", padding: 24, textAlign: "center" }}>
       <div>
-        <p>No se ha podido cargar la vista de Jarvis. ¿Hay conexión?</p>
+        <p>No se ha podido cargar esta pantalla. O no hay conexión, o hay una versión nueva del dashboard.</p>
         <button onClick={onSalir} style={{ marginTop: 12 }}>Volver al dashboard</button>
+        <button onClick={() => window.location.reload()} style={{ marginTop: 12, marginLeft: 10 }}>Recargar</button>
       </div>
+    </div>
+  );
+}
+
+function ZonaDevCargando() {
+  return (
+    <div style={{ minHeight: "100vh", display: "grid", placeItems: "center", background: "var(--bg)", color: "var(--muted, #94a3b8)" }}>
+      Cargando la zona dev…
     </div>
   );
 }
@@ -8899,17 +8908,11 @@ export default function Dashboard() {
 
   if (zonaDev) {
     return (
-      <Suspense fallback={
-        <div style={{ minHeight: "100vh", display: "grid", placeItems: "center", background: "var(--bg)", color: "var(--muted, #94a3b8)" }}>
-          Cargando la zona dev…
-        </div>
-      }>
-        <ZonaDev
-          onSalir={() => setZonaDev(false)}
-          agentId={AGENT_ID}
-          filasExtra={filasEstadoDelDashboard}
-        />
-      </Suspense>
+      <ZonaDev
+        onSalir={() => setZonaDev(false)}
+        agentId={AGENT_ID}
+        filasExtra={filasEstadoDelDashboard}
+      />
     );
   }
 
@@ -8918,53 +8921,43 @@ export default function Dashboard() {
       {/* La vista de Jarvis tapa el dashboard pero no lo desmonta: la conversación, la
           llamada y la voz son las de la tarjeta, y siguen vivas al salir. La pantalla de
           llamada entrante va por encima (z-index 100 frente a 95). */}
-      {jacobo && (
-        <Suspense fallback={<div style={{ position: "fixed", inset: 0, zIndex: 96, background: "#000" }} />}>
-          <JacoboChat onSalir={() => setJacobo(false)} />
-        </Suspense>
-      )}
-      {router && (
-        <Suspense fallback={<div style={{ position: "fixed", inset: 0, zIndex: 96, background: "#000" }} />}>
-          <RouterChat onSalir={() => setRouter(false)} />
-        </Suspense>
-      )}
+      {jacobo && <JacoboChat onSalir={() => setJacobo(false)} />}
+      {router && <RouterChat onSalir={() => setRouter(false)} />}
       {jarvisHud && (
-        <Suspense fallback={<div style={{ position: "fixed", inset: 0, zIndex: 95, background: "#02060b" }} />}>
-          <JarvisHUD
-            mensajes={jarvisMensajes}
-            borrador={jarvisBorrador}
-            setBorrador={setJarvisBorrador}
-            onEnviar={enviarAJarvis}
-            pensando={jarvisPensando}
-            etiquetaPendiente={jarvisEtiquetaAccion(jarvisPendiente, { eventos: [...allEvents, ...classEvents], ideas })}
-            onConfirmar={confirmarAccionJarvis}
-            onDescartar={() => setJarvisPendiente(null)}
-            confirmando={jarvisConfirmando}
-            escuchando={jarvisEscuchando}
-            onDictar={dictarAJarvis}
-            habla={jarvisHabla}
-            onHabla={alternarVozJarvis}
-            hablando={jarvisHablando}
-            enLlamada={jarvisLlamada}
-            faseLlamada={jarvisFase}
-            parcial={jarvisParcial}
-            onLlamar={() => iniciarLlamada()}
-            onColgar={() => colgarLlamada()}
-            potente={jarvisPotente}
-            onPotente={alternarPotenciaJarvis}
-            onNueva={nuevaConversacionJarvis}
-            onSalir={() => setJarvisHud(false)}
-            host={hostDeApi}
-            onCapturador={ponerCapturador}
-            briefing={{
-              frase:  momento.frase || momento.saludo,
-              clima:  weather?.temp != null
-                ? `${weather.temp}°${weather.temp_max != null ? ` · máx ${weather.temp_max}° · mín ${weather.temp_min}°` : ""}`
-                : "",
-              lineas: momento.chips.map(c => c.texto).slice(0, 5),
-            }}
-          />
-        </Suspense>
+        <JarvisHUD
+          mensajes={jarvisMensajes}
+          borrador={jarvisBorrador}
+          setBorrador={setJarvisBorrador}
+          onEnviar={enviarAJarvis}
+          pensando={jarvisPensando}
+          etiquetaPendiente={jarvisEtiquetaAccion(jarvisPendiente, { eventos: [...allEvents, ...classEvents], ideas })}
+          onConfirmar={confirmarAccionJarvis}
+          onDescartar={() => setJarvisPendiente(null)}
+          confirmando={jarvisConfirmando}
+          escuchando={jarvisEscuchando}
+          onDictar={dictarAJarvis}
+          habla={jarvisHabla}
+          onHabla={alternarVozJarvis}
+          hablando={jarvisHablando}
+          enLlamada={jarvisLlamada}
+          faseLlamada={jarvisFase}
+          parcial={jarvisParcial}
+          onLlamar={() => iniciarLlamada()}
+          onColgar={() => colgarLlamada()}
+          potente={jarvisPotente}
+          onPotente={alternarPotenciaJarvis}
+          onNueva={nuevaConversacionJarvis}
+          onSalir={() => setJarvisHud(false)}
+          host={hostDeApi}
+          onCapturador={ponerCapturador}
+          briefing={{
+            frase:  momento.frase || momento.saludo,
+            clima:  weather?.temp != null
+              ? `${weather.temp}°${weather.temp_max != null ? ` · máx ${weather.temp_max}° · mín ${weather.temp_min}°` : ""}`
+              : "",
+            lineas: momento.chips.map(c => c.texto).slice(0, 5),
+          }}
+        />
       )}
 
       {/* Va antes que el dashboard y por encima de todo: mientras la llamada dure, es lo

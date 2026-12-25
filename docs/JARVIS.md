@@ -1379,6 +1379,28 @@ en vez del dashboard cuando el fragmento empieza por `#tele`, en diferido).
   la tele apagada, una vez al día). Encenderla sola es encender la tele de todos: con su visto
   bueno y probándola con ella delante.
 
+### «Jarvis, enséñamelo en la tele» (2026-12-25)
+
+La herramienta `ensenar` pone a pantalla completa, en la tele de la sala o en el PC
+(`donde: pc`), lo que se está hablando: `recorrido` (el camino y a qué hora salir), `agenda`,
+`grafica` (salud y entreno), `comparativa`, `tarjetas`, `fotos` (por su id) y `camara`.
+`tipo: quitar` la cierra; si no, se va sola a los 10 minutos. Nace apagada: `PANTALLA=0`.
+
+- **El modelo elige piezas, no escribe la página** (`backend/pantalla.py`): ni HTML ni
+  direcciones. La agenda, la salud, el tráfico, las fotos y las cámaras las saca el backend
+  con sus filtros de siempre. `backend/pantalla.html` pinta todo como texto, con JavaScript
+  ES5 y CSS de 2018, y su CSP solo deja correr su propio script.
+- **A la tele se llega por la app del tablero**, que pregunta cada 4 s en `GET /tele/escena`
+  con su llave y abre encima la página del backend. Hace falta la 1.1.0 (`instalar.sh`). Si se
+  abrió solo para eso, al quitarlo se cierra y la tele sigue con lo suyo.
+- **El enlace vale una vez y caduca** (60 s en la tele, 180 en el PC): va en el fragmento de
+  `/pantalla#…`, que no llega a ningún registro, y se cambia por un pase que vive en la memoria
+  de esa página. Todo en memoria: un reinicio del backend lo apaga. Sin nadie mirando 90 s,
+  también se quita.
+- **«Hecho» es que la página ha dicho que lo tiene pintado.** Con la tele apagada lo dice y no
+  la enciende, salvo que lo pida (`encender`).
+- **Tras leer algo ajeno**, solo si lo pide él en ese mensaje (`_AJENO_SI_LO_PIDES`).
+
 ### Los paneles que dibuja Jarvis (2026-11-12)
 
 «Enséñame el sueño de dos semanas contra el HRV» y en la vista aparece ese panel. **No es
@@ -2239,6 +2261,9 @@ sea seguro» y «que pueda vigilar las cámaras cuando yo se lo pida».
   Mikel, a sabiendas, en esa variable. **Otros nombres, con barras**
   (`cocina/comedor=camera.x`): se pregunta por la habitación y no por la marca. Los nombres
   que hay van en la descripción de la herramienta, para no gastar una vuelta en descubrirlos.
+- **Lo que no se ha podido ver no sale en `camaras`**: va en `sin_imagen` (o en `motivo`, con
+  `ok: false`, si no se vio ninguna), también cuando la visión contesta vacío. Un fallo no puede
+  parecer una descripción.
 - La foto la da HA (`/api/camera_proxy/<entidad>`), la describe el modelo de visión
   (`PC_VISION_MODELO` o `JARVIS_MODEL`, `detail: low`) y se suelta: no se guarda ni se
   escribe en el registro.
@@ -2252,6 +2277,14 @@ sea seguro» y «que pueda vigilar las cámaras cuando yo se lo pida».
   `CAMARA_AVISO_PAUSA_SEG` entre avisos; lo que ya se veía al empezar (el coche aparcado)
   no avisa. Al acabar sin nada, «sin novedad». Cinco fallos seguidos de la cámara la paran
   y lo dice. Vive en memoria: un reinicio del backend la corta sin aviso.
+
+### `casa_leer`: de un aparato, todo a la primera (2026-12-25)
+
+«¿Ha acabado la impresora?» costó cuatro búsquedas: su estado y su progreso son sensores que no se
+llaman «impresora». Si lo buscado son tres cosas o menos, se añade lo demás que mide el mismo aparato
+(se lo pregunta a HA con `device_entities`), con el estado, el progreso y los errores delante. Sale de
+la lista ya filtrada, así que lo privado sigue fuera. Las tildes dan igual, y un aparato apagado se
+dice apagado, no inexistente.
 
 ### `camaras_detecciones` y los avisos de Frigate (2026-11-18)
 
@@ -2353,7 +2386,10 @@ el enganche en «NO VOY» de `main.py`.
   deja la pausa con esa excepción. Sin `que`, dice lo que hay.
 - **Qué cambia**: el silencio de clase (`_en_clase`), la agenda de Jarvis (salen aparte, en
   `no_va`), la de la voz y la tele, los huecos, el resumen, el pre-mortem, el parking, el «Sal
-  ya» y la alarma del entreno. El calendario **no se toca** y el dashboard lo sigue pintando.
+  ya», la alarma del entreno y el «en quince minutos» del altavoz. El calendario **no se toca** y
+  el dashboard lo sigue pintando. Quien pregunta qué hay **apuntado**, y no qué va a hacer, lo ve
+  todo (`_eventos_con_fecha_o_none(todos=True)`): sin eso, los entrenos del preparador se
+  apuntarían dos veces.
 - **Los exámenes y las entregas cuentan siempre**, salvo que nombre el examen.
 - **Si consta en la uni a la hora de una clase a la que no iba, es que ha ido**: vuelve el
   silencio. Es la red por si se olvida de decir que ya va.

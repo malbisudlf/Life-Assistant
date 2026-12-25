@@ -146,6 +146,18 @@ class TestElHueco:
         assert self._a(13, "21:00", finde=True).strftime("%d %H:%M") == "14 10:00"
         assert self._a(14, "12:00").strftime("%d %H:%M") == "16 10:00"
 
+    @pytest.mark.parametrize("desde, espera", [
+        ((2026, 12, 31, 21), "2027-01-04"),     # Año Nuevo cae en viernes
+        ((2027, 1, 5, 21), "2027-01-07"),       # Reyes
+        ((2027, 3, 24, 21), "2027-03-30"),      # de Jueves Santo a Lunes de Pascua
+    ])
+    def test_un_festivo_no_gasta_un_intento(self, monkeypatch, desde, espera):
+        monkeypatch.setattr(main, "RECADOS_DESDE", 10)
+        monkeypatch.setattr(main, "RECADOS_HASTA", 20)
+        t = datetime(*desde, tzinfo=main.LOCAL_TZ)
+        assert main._recado_hueco(t, False).strftime("%Y-%m-%d %H") == f"{espera} 10"
+        assert main._recado_hueco(t, True).date() == t.date() + main.timedelta(days=1)
+
 
 class TestTrasLaLlamada:
     def _abierto(self, recados, **extra):

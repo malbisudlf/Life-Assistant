@@ -2699,6 +2699,11 @@ adelantaron, y ninguno perdió la segunda petición. En las llamadas reales son 
 turnos: **estimado, 0,27 s de media por turno** (0,4 s con lo que tardaba la segunda vuelta en
 esas llamadas, casi todas con el modelo anterior).
 
+**Desde el 2026-12-25, también `camaras_mirar` (si se mira una sola y se ve) y `clima`**: traen
+su `frase`. En 30 días de llamadas, redactar con lo que ya decía el resultado costó 0,9 s en cada
+una. De paso, las cámaras se miran a la vez y `guardar_idea` contesta con la idea ya guardada: el
+título lo pone el modelo después (eran 2,5 s, las dos veces que se usó).
+
 **Lo que se pierde:** el comentario que solo se le ocurre al leer el resultado. En la prueba, al
 borrar una cita, sin el parche añadió que mañana había pádel; con él, no. Lo que ya sabe por el
 contexto (que el viernes es Navidad) lo sigue diciendo, dentro de la frase.
@@ -2862,6 +2867,85 @@ journalctl -u claude-phone-api --since today | grep RESPALDO
 
 Después, la foto (`telefono/claude-phone/exportar.sh`). Vuelta atrás: `RESPALDO_CODEX=0` en el
 servicio (queda solo la explicación hablada), o `patch -R -p1` del mismo `.diff` y reiniciar.
+
+## El parche 64: descolgar con el backend reiniciándose (2026-12-25)
+
+El 24 a las 16:48 Mikel llamó en pleno despliegue. Claude Code conecta su MCP al arrancar y no lo
+vuelve a intentar: la sesión nació sin herramientas ni contexto, y nueve segundos después, con el
+backend ya en pie, le contestó que no tenía acceso a la casa.
+
+**Qué hace.** Cada `system init` dice cómo están los MCP. Si alguno ha fallado, `sesion-viva.js` manda
+`mcp_reconnect` por stdin cada segundo hasta que conecta, sin cerrar la sesión. La frase siguiente
+espera como mucho `HERRAMIENTAS_ESPERA_MS` (3 s) y lleva el contexto que faltó. Si aún no hay
+herramientas, Claude sabe que es un reinicio y lo dice así, en vez de negar que las tenga.
+
+**No cubre** una sesión que se abre con la propia pregunta (sin precalentar): esa primera frase va sin
+herramientas y la siguiente ya las tiene. Tampoco las llamadas a terceros.
+
+**Tests:** `claude-api-server/test/parche64.test.js` (3; con los demás del puente, 37). Probado en caja
+con el Claude Code de verdad (2.1.358) y un MCP de prueba que nace caído y vuelve a los 5 s: reconecta
+y usa la herramienta. Falta verlo en una llamada.
+
+**SIN APLICAR.** Va encima del 63 y solo toca el puente, sin llamadas en curso:
+
+```bash
+P=~/stack/Life-Assistant/telefono      # tras el git pull
+cd ~/.claude-phone-cli && patch -p1 --dry-run < $P/parche-64.diff && patch -p1 -b -z .bak-p64 < $P/parche-64.diff
+sudo systemctl restart claude-phone-api      # o matar el PID de claude-api-server/server.js
+journalctl -u claude-phone-api --since today | grep -i herramientas
+```
+
+Después, la foto (`telefono/claude-phone/exportar.sh`). Vuelta atrás: `patch -R -p1` del mismo `.diff`
+y reiniciar.
+
+## El parche 65: el suplente, también con la API caída y al colgar (2026-12-25) — SIN APLICAR
+
+Va encima del 63 y del 64 (la reconexión del MCP), en ese orden.
+
+- **La API caída no estaba cubierta.** Con un 429, 500 o 529, Claude Code 2.1.358 reintenta diez
+  veces: a los 45 s seguía sin dar error, así que el 63 no llegaba a saltar. Ahora, al tercer aviso de
+  reintento (~2 s) se corta ese turno, si no ha usado ninguna herramienta, y con el corte confirmado
+  contesta Codex: Claude no puede revivir y hacerlo otra vez. `SESION_VIVA_REINTENTOS` cambia el 3.
+- **El proceso por turno y los trabajos aparte** también tienen suplente. Si la sesión viva murió
+  después de usar una herramienta, no se repite nada.
+- **Al colgar, Codex muere**, y si la sesión viva se cerraba a mitad ya no se lanza otro Claude para
+  una llamada que no existe.
+- **El tope cuenta desde la pregunta** (26 s, `RESPALDO_HASTA_MS`), no desde que falla Claude: la
+  voice-app se cansa a los 30. Si pasa de `fondoMs`, sigue aparte, como un turno de Claude.
+- **Lo que está haciéndose aparte y lo que no se oyó** también lo lee Codex (podía repetirlo), y
+  `sinOir` ya no pisa un aviso con otro. El aviso de una llamada saliente no gasta Codex ni el «sigo
+  con el suplente», que no lo oía nadie.
+- **`noPuede`** usa la clase que da Claude Code (`rate_limit`, `overloaded`…) y, sin ella, sus
+  mensajes: caza «Credit balance is too low», «out of usage credits», «reached your … limit» y
+  «Unable to connect to API», y no «Context limit reached». Un límite de peticiones ya no se cuenta
+  como cupo agotado.
+
+**`/ask-structured` se queda sin suplente:** no lo ha llamado nadie en los registros que hay.
+
+**Las llamadas a terceros no se quedaban mudas**, según el código: si la sesión de Claude falla, el
+backend sigue con OpenAI hasta el final (`_tercero_turno`). No se ha tocado. Si también fallara
+OpenAI, Jarvis se disculpa y cuelga.
+
+**Latencia, medida en caja** (una frase, sin herramientas, dos turnos): ~1 s de arranque de Codex y
+~3,4 s hasta la respuesta; con esfuerzo `none` en vez de `low`, casi igual. No se ha bajado. Lo siguiente por probar es `codex app-server`, un
+proceso por llamada; ojo, no tiene `--ignore-user-config`.
+
+**Probado con el Codex real** contra el mundo falso del simulador (Claude, falso y agotado).
+Antes, a «abre la puerta del garaje» contestaba «De acuerdo.» con un id inventado
+(`✅ CONFIRMAR: garaje`) sin llamar a la herramienta, 2 de 2: no se abría nada y no se oía por qué.
+Con una regla de más, solo en el prompt del suplente (`REGLA`): garaje 2 de 2, WhatsApp 2 de 2,
+borrar un evento 1 de 1 (y 2 de 2 sin la regla), con el id del backend y sin dar nada por hecho; la
+lectura, 2 de 2 sin pedir nada. De 5,4 a 8,8 s por turno. El simulador los marca en rojo solo porque al
+proponer se oye también «Claude está agotado, sigo con el suplente». Muestra pequeña, y falta oírlo en
+una llamada. La API caída, colgar a mitad, el proceso por turno y los trabajos aparte solo se han
+probado con un Codex falso (`test/parche65.test.js`); los reintentos y el corte sí se miraron en el
+Claude Code de caja contra una API de mentira.
+
+```bash
+P=~/stack/Life-Assistant/telefono      # con el 64 ya aplicado
+cd ~/.claude-phone-cli && patch -p1 --dry-run < $P/parche-65.diff && patch -p1 -b -z .bak-p65 < $P/parche-65.diff
+sudo systemctl restart claude-phone-api
+```
 
 ## Parakeet afinado solo en español: medido y DESCARTADO tal cual (2026-12-24)
 

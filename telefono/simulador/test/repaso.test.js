@@ -71,6 +71,39 @@ test('fricciones: repetirse, el fallo, lo lento, el no puedo, el corte, corregir
     jarvis(6, [{ type: 'text', text: '🗣️ VOICE_RESPONSE: Entendido, señor.' }])], 'x')), []);
 });
 
+test('fricciones: la herramienta que falló y no las del turno, y buscar dos veces lo mismo', function () {
+  const pide = function (id, nombre) { return { type: 'tool_use', id: id, name: 'mcp__life-assistant-telefono__' + nombre, input: {} }; };
+  const da = function (seg, id, texto) {
+    return JSON.stringify({ type: 'user', timestamp: new Date(T0 + seg * 1000).toISOString(),
+      message: { content: [{ type: 'tool_result', tool_use_id: id, content: [{ type: 'text', text: texto }] }] } });
+  };
+  const s = leerSesion([usuario(0, AHORA + '¿hay alguien en la cocina?'),
+    jarvis(1, [pide('a', 'camaras_mirar'), pide('b', 'agenda')]), da(2, 'b', '{"eventos": []}'),
+    da(2, 'a', '{"ok": false, "motivo": "No tengo la cámara «cocina»."}'),
+    jarvis(3, [pide('c', 'camaras_mirar')]), da(4, 'c', '{"ok": true, "camaras": []}'),
+    jarvis(5, [{ type: 'text', text: '🗣️ VOICE_RESPONSE: Nadie, señor.' }])], 'x');
+  const roces = fricciones(s);
+  assert.deepStrictEqual(roces.map(function (r) { return r.tipo; }), ['herramienta_fallo', 'repite_herramienta']);
+  assert.match(roces[0].detalle, /^camaras_mirar → .*No tengo la cámara/);
+  assert.ok(!roces[0].detalle.includes('|'));
+  assert.strictEqual(roces[1].detalle, 'camaras_mirar ×2');
+  // Dos citas en una frase no son una búsqueda repetida.
+  assert.deepStrictEqual(fricciones(leerSesion([usuario(0, AHORA + 'apunta dos cosas'),
+    jarvis(1, [pide('d', 'crear_evento'), pide('e', 'crear_evento')]),
+    jarvis(2, [{ type: 'text', text: '🗣️ VOICE_RESPONSE: Hecho, señor.' }])], 'x')), []);
+});
+
+test('fricciones: negar una herramienta es un roce; un «De acuerdo.» enseña lo que se preguntó', function () {
+  ['Ahora mismo no tengo acceso a las herramientas de la casa.', 'Esa herramienta no la tengo, señor.'].forEach(function (voz) {
+    assert.deepStrictEqual(fricciones(leerSesion([usuario(0, AHORA + 'mira la casa'),
+      jarvis(1, [{ type: 'text', text: '🗣️ VOICE_RESPONSE: ' + voz }])], 'x')).map(function (r) { return r.tipo; }), ['no_puede']);
+  });
+  const s = leerSesion([usuario(0, AHORA + 'dile a Pepa que voy'), jarvis(1, [{ type: 'tool_use', id: 'a', name: 'whatsapp_enviar', input: {} }]),
+    resultado(2, '{"ok": true, "lo_que_se_hara": "Mandar por WhatsApp a Pepa: \\"voy\\"."}'),
+    jarvis(3, [{ type: 'text', text: '🗣️ VOICE_RESPONSE: De acuerdo.' }])], 'x');
+  assert.match(escribirLlamada({ sesion: s, roces: [] }), /la llamada le preguntó: «Mandar por WhatsApp a Pepa: "voy"\.»/);
+});
+
 test('parecido: la misma petición con otras palabras se parece; otra petición, no', function () {
   assert.ok(parecido('abre la puerta del garaje', 'Jarvis, que abras la puerta del garaje') < 1);
   assert.ok(parecido('recuérdame a las ocho sacar la basura', 'que me recuerdes a las ocho sacar la basura') >= 0.6);

@@ -5,9 +5,11 @@ el festivo que contaba como clase, el informe semanal repetido letra por letra, 
 dicho dos veces, cinco notificaciones en dos segundos y la llamada que nadie sabía cómo
 había acabado. Ver «Lo que se midió» en `docs/JARVIS_PROACTIVO.md`.
 """
+import re
 from datetime import datetime, timedelta, timezone
 
 import pytest
+import requests
 
 import main
 from conftest import FakeResponse
@@ -102,6 +104,22 @@ class TestInformesQueSeRepiten:
         _, a = self._post(client, monkeypatch, workflow="Grafana · CPU frenada", aviso=True, detalle="x")
         assert a["huella"] == "Grafana · CPU frenada" and a["repetir_dias"] == 0
 
+    @pytest.mark.parametrize("workflow, detalle", [
+        ("Vigilante del monitor", "No responde: Prometheus."),
+        ("vigilante-green (2026-12-25)", "x"),
+        ("Reloj de programados", "No he podido lanzar «copia»."),
+        ("Caducidad del dominio", "ejemplo.test caduca el 2027-01-20 (en 26 días).")])
+    def test_ni_un_suceso_ni_una_cuenta_atras_son_un_informe(self, client, monkeypatch, workflow, detalle):
+        """La segunda caída en un mes dice lo mismo que la primera; y los días que faltan
+        cambian cada mañana, que no es una noticia cada mañana."""
+        _, a = self._post(client, monkeypatch, workflow=workflow, aviso=True, detalle=detalle)
+        assert a["huella"] == workflow and a["repetir_dias"] == 0
+
+    def test_el_dominio_que_no_se_puede_leer_si_lo_es(self, client, monkeypatch):
+        _, a = self._post(client, monkeypatch, workflow="Caducidad del dominio", aviso=True,
+                          detalle="No he podido leer cuándo caduca ejemplo.test.")
+        assert a["repetir_dias"] == main.PROGRAMADO_REPETIR_DIAS
+
     @pytest.mark.parametrize("caidos, avisa", [(["jacobo"], False), ([], True)])
     def test_el_medidor_mudo_solo_si_jacobo_contesta(self, client, monkeypatch, caidos, avisa):
         monkeypatch.setattr(main, "_servicios_caidos", lambda: caidos)
@@ -123,8 +141,11 @@ class TestElCorreoNoSeRepite:
         mock_requests.add("GET", "jarvis_recordatorios", FakeResponse(
             [{"texto": "Del buzón: Pagar la matrícula (2026-11-20)."}, {"texto": "otra cosa"}]))
         monkeypatch.setattr(main, "get_events", lambda credentials=None: {"events": [
-            {"title": "Comida", "start": "2026-11-21T12:00:00Z"}]})
-        assert main._correo_ya_sabido() == [("Pagar la matrícula", "2026-11-20"), ("Comida", "2026-11-21")]
+            {"title": "Comida", "start": "2026-11-21T12:00:00Z"},
+            # Las 00:30 del 1 de enero aquí: en UTC todavía es 31.
+            {"title": "Fiesta", "start": "2026-12-31T23:30:00Z"}]})
+        assert main._correo_ya_sabido() == [("Pagar la matrícula", "2026-11-20"), ("Comida", "2026-11-21"),
+                                            ("Fiesta", "2027-01-01")]
 
     def test_sin_memoria_se_avisa(self, monkeypatch):
         def _revienta(*a, **k):
@@ -135,13 +156,23 @@ class TestElCorreoNoSeRepite:
 
 class TestSesionDelGimnasio:
     @pytest.mark.parametrize("titulo, daba", [("Entrenamiento gente (Ane)", True), ("Gimnasio", False)])
-    def test_lo_dice_la_agenda(self, monkeypatch, titulo, daba):
-        monkeypatch.setattr(main, "get_events", lambda credentials=None: {"events": [
-            {"title": titulo, "start": _iso(MEDIODIA), "end": _iso(MEDIODIA + timedelta(hours=1))}]})
-        assert main._daba_sesion(MEDIODIA, MEDIODIA + timedelta(hours=1)) is daba
+    def test_lo_dice_la_agenda(self, monkeypatch, mock_requests, titulo, daba):
+        """Se pregunta al salir, cuando la sesión ya ha acabado. Graph solo da lo que toca el
+        rango pedido: mirando desde ahora no estaba nunca, y no se preguntaba nunca."""
+        fin = datetime.now(timezone.utc) - timedelta(minutes=10)
+        ini = fin - timedelta(hours=1)
+
+        def _graph_de_verdad(url, **k):
+            desde = re.search(r"startDateTime=([^&]+)", url)[1]
+            return FakeResponse({"value": [_graph(titulo, _iso(ini)[:-1], _iso(fin)[:-1])]
+                                 if desde < _iso(fin) else []})
+        monkeypatch.setattr(main, "get_valid_token", lambda: "t")
+        monkeypatch.setattr(main, "_calendarios_extra", lambda h: [])
+        mock_requests.add("GET", "/calendarView", _graph_de_verdad)
+        assert main._daba_sesion(ini, fin + timedelta(minutes=5)) is daba
 
     def test_sin_agenda_no_se_sabe(self, monkeypatch):
-        monkeypatch.setattr(main, "get_events", lambda credentials=None: {"error": "sin token"})
+        monkeypatch.setattr(main, "_eventos_entre", lambda *a: {"error": "sin token"})
         assert main._daba_sesion(MEDIODIA, MEDIODIA) is None
 
 
@@ -182,6 +213,21 @@ class TestJuntos:
         self._despachar(*[("correo", f"{i}" * 200) for i in range(4)])
         assert len(self.enviados) == 2
         assert all(len(texto) <= 600 for _, texto, _ in self.enviados)
+
+    def test_si_supabase_falla_con_el_siguiente_lo_apartado_sale(self):
+        """Ya estaba reservado: sin mandarlo se quedaba como enviado sin haber sonado."""
+        def _reserva(url, **k):
+            if "11111111-" in url:
+                raise requests.exceptions.ReadTimeout("lento")
+            return FakeResponse([{"id": "x"}])
+        ahora = datetime.now(timezone.utc).isoformat()
+        self.red.add("GET", "jarvis_recordatorios?enviado=is.false", FakeResponse([
+            {"id": f"1111111{i}-2222-3333-4444-555555555555", "texto": t, "regla": r, "cuando": ahora,
+             "prioridad": 3} for i, (r, t) in enumerate((("correo", "Uno"), ("servicios", "Caído")))]))
+        self.red.add("PATCH", "jarvis_recordatorios", _reserva)
+        with pytest.raises(requests.exceptions.ReadTimeout):
+            main._despachar_recordatorios()
+        assert [t for t, _, _ in self.enviados] == ["⏰ Uno"]
 
     def test_si_falla_se_liberan_todos(self, monkeypatch):
         def _falla(*a, **k):

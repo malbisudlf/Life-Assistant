@@ -7,11 +7,9 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "gemelo"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "backend"))
 
-import historia   # noqa: E402
-import reglas     # noqa: E402
-import rutinas    # noqa: E402
+from gemelo_casa import historia, reglas, rutinas   # noqa: E402
 
 ZONA = ZoneInfo("Europe/Madrid")
 GARAJE, MOVIL, LUZ, TEMP = "binary_sensor.puerta_garaje", "device_tracker.movil", "light.entrada", "sensor.temp"
@@ -245,3 +243,144 @@ class TestArchivo:
         db = historia.abrir(tmp_path / "h.sqlite")
         with pytest.raises(historia.HaNoContesta):
             historia.archivar(db, "http://ha", "tk", {}, pedir=lambda u, t: [], decir=lambda *_: None)
+
+
+# ── Preguntárselo a Jarvis ────────────────────────────────────────────────────
+
+import json     # noqa: E402
+
+import main     # noqa: E402
+from gemelo_casa import hablado, traducir   # noqa: E402
+
+ESTADOS = [{"entity_id": GARAJE, "state": "off", "attributes": {"friendly_name": "Puerta del garaje", "device_class": "garage_door"}},
+           {"entity_id": LUZ, "state": "off", "attributes": {"friendly_name": "Luz de la entrada"}},
+           {"entity_id": "light.cuarto", "state": "off", "attributes": {"friendly_name": "Luz del cuarto"}}]
+
+
+@pytest.fixture
+def carpeta(tmp_path):
+    db = historia.abrir(tmp_path / "historia.sqlite")
+    filas = [(LUZ, t(1, "00:00"), "off"), (MOVIL, t(1, "00:00"), "home"), ("light.cuarto", t(1, "00:00"), "off"),
+             (GARAJE, t(1, "00:00"), "off"), ("light.de_otro", t(1, "00:00"), "off")]
+    for dia in range(2, 12):
+        filas += [(MOVIL, t(dia, "08:00"), "not_home"), (MOVIL, t(dia, "19:00"), "home"),
+                  ("light.de_otro", t(dia, "19:00"), "on"), ("light.de_otro", t(dia, "19:30"), "off")]
+        if dia in (3, 5, 6):       # tres noches se queda encendida
+            filas += [("light.cuarto", t(dia, "23:00"), "on"), ("light.cuarto", t(dia + 1, "07:00"), "off")]
+    filas += [(MOVIL, t(9, "20:00"), "unavailable"), (MOVIL, t(9, "20:30"), "home"), (LUZ, t(11, "23:00"), "on")]
+    historia.guardar(db, filas)
+    db.close()
+    (tmp_path / "config.json").write_text(json.dumps({"movil": MOVIL, "excluir": ["light.de_otro"]}), encoding="utf-8")
+    return tmp_path
+
+
+@pytest.fixture
+def casa(carpeta):
+    with hablado.Casa(carpeta, ESTADOS, ahora=t(12, "09:00")) as c:
+        yield c
+
+
+LLEGAR = {"cuando": {"entidad": "mi móvil", "pasa_a": "en casa"}, "entonces": {"entidad": "luz de la entrada", "estado": "encendida"}}
+
+
+class TestHablado:
+    def test_las_luces_al_llegar_con_las_dudosas(self, casa):
+        r = casa.probar(LLEGAR)
+        assert (r["veces"], r["dudosas"], r["por_que_dudosas"]) == (11, 1, {"al_reconectarse": 1})
+        assert "habría saltado 11 veces, en 10 días distintos" in r["frase"] and "Una es dudosa" in r["frase"]
+        # Al modelo, cuentas: ni el id de su móvil ni a qué hora concreta entró cada día.
+        assert MOVIL not in json.dumps(r) and "2026-11" not in json.dumps(r)
+        assert casa.probar(r["regla"])["veces"] == 11      # y la regla se puede repetir tal cual
+
+    def test_cuantas_noches_se_queda_encendida(self, casa):
+        r = casa.probar({"cuando": {"a_las": "03:00"}, "si": [{"entidad": "la luz del cuarto", "es": "encendida"}]})
+        assert (r["veces"], r["dudosas"]) == (3, 0) and "se ha dado 3 veces" in r["frase"]
+
+    def test_lo_que_no_encaja_vuelve_con_que_corregirlo(self, casa):
+        with pytest.raises(hablado.NoEncaja) as e:
+            casa.probar({"cuando": {"entidad": "luz", "pasa_a": "encendida"}})
+        assert {c["id"] for c in e.value.datos["candidatos"]} == {LUZ, "light.cuarto"}
+        for mala in (None, "{", {"cuando": {"entidad": LUZ, "pasa_a": "on"}, "o": []},
+                     {"cuando": {"entidad": LUZ, "pasa_a": "on", "hasta": 3}}, {"cuando": {"a_las": "25:00"}},
+                     {"cuando": {"entidad": LUZ, "pasa_a": "abierta"}}):
+            with pytest.raises(hablado.NoEncaja):
+                casa.probar(mala)
+
+    def test_lo_de_otros_no_existe_aunque_siga_en_el_archivo(self, casa, carpeta):
+        assert "light.de_otro" not in casa.vistos
+        with pytest.raises(hablado.NoEncaja) as e:
+            casa.probar({"cuando": {"entidad": "light.de_otro", "pasa_a": "on"}})
+        assert "light.de_otro" not in json.dumps(e.value.datos)
+        assert "de_otro" not in json.dumps(casa.rutinas())
+        # Sin la configuración no se sabe qué es de otros: no se cuenta nada.
+        (carpeta / "config.json").unlink()
+        with pytest.raises(hablado.SinArchivo):
+            hablado.Casa(carpeta)
+
+    def test_el_archivo_se_abre_sin_poder_escribir_y_no_es_wal(self, casa):
+        import sqlite3
+        assert casa.db.execute("pragma journal_mode").fetchone()[0] == "delete"
+        with pytest.raises(sqlite3.OperationalError):
+            casa.db.execute("delete from cambios")
+
+    def test_el_yaml_es_un_texto_y_no_abre_la_casa(self, casa):
+        r = casa.escribir({**LLEGAR, "si": [{"entre": ["22:00", "07:00"]}], "espera_min": 30})
+        assert r["instalada"] is False and "SIN instalar" in r["yaml"]
+        for trozo in (f"entity_id: {MOVIL}", "to: home", 'after: "22:00:00"', "action: light.turn_on", ">= 1800"):
+            assert trozo in r["yaml"]
+        with pytest.raises(hablado.NoEncaja, match="se confirma siempre"):
+            casa.escribir(LLEGAR, rechazo=lambda s, e: "Eso se confirma siempre")
+
+    def test_las_automatizaciones_que_ya_hay(self, casa):
+        def auto(nombre, disparador, **mas):
+            return {"nombre": nombre, "activa": True, "conf": {"alias": nombre, "triggers": [disparador], "actions": [], **mas}}
+        r = casa.automatizaciones([
+            auto("Llegar", {"trigger": "state", "entity_id": MOVIL, "to": "home", "from": "not_home"}),
+            auto("Plantilla", {"trigger": "time", "at": "07:00:00"}, conditions=[{"condition": "template", "value_template": "x"}]),
+            auto("De otro", {"trigger": "state", "entity_id": "light.de_otro", "to": "on"}),
+            {"nombre": "A mano", "activa": True, "conf": None}])
+        assert [(u["nombre"], u["veces"]) for u in r["repasadas"]] == [("Llegar", 10)]
+        assert {n["motivo"] for n in r["no_se_pueden"]} == {
+            "decide con una plantilla", "mira algo que el gemelo no guarda", "Home Assistant no me deja leerla (está escrita a mano)"}
+
+
+class TestTraducir:
+    def test_ida_y_vuelta(self):
+        r = {"cuando": {"entidad": GARAJE, "pasa_a": ["on"], "de": ["off"], "durante_min": 10.0},
+             "si": [{"entidad": MOVIL, "es": ["not_home"]}, {"entidad": LUZ, "no_es": ["on"]},
+                    {"entre": ["22:00", "07:00"]}, {"dias": ["lun", "dom"]}]}
+        (vuelta,), _ = traducir.de_automatizacion(traducir.a_automatizacion(r))
+        assert {k: vuelta[k] for k in r} == r
+
+    def test_on_y_las_horas_van_entre_comillas(self):
+        texto = traducir.yaml(traducir.a_automatizacion({"cuando": {"entidad": GARAJE, "pasa_a": "on", "durante_min": 5}}))
+        assert 'to: "on"' in texto and 'for: "00:05:00"' in texto and "\n  - trigger: state\n    entity_id:" in texto
+
+    @pytest.mark.parametrize("disparador", [
+        {"trigger": "state", "entity_id": LUZ}, {"trigger": "webhook"}, {"trigger": "sun", "event": "sunset", "offset": "-00:30:00"},
+        {"trigger": "state", "entity_id": LUZ, "to": "on", "attribute": "brightness"}])
+    def test_lo_que_no_sale_exacto_se_dice(self, disparador):
+        with pytest.raises(traducir.NoSeTraduce):
+            traducir.de_automatizacion({"triggers": [disparador]})
+
+
+class TestHerramienta:
+    def test_nace_apagada_y_sin_datos_lo_dice(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(main, "GEMELO_DIR", "")
+        assert "casa_gemelo" not in {h["function"]["name"] for h in main._jarvis_esquema()}
+        assert "casa_gemelo" not in {h["name"] for h in main._mcp_servidor_tools_list(sin_shell=True)}
+        assert main._j_casa_gemelo("rutinas")["ok"] is False
+        monkeypatch.setattr(main, "GEMELO_DIR", str(tmp_path))
+        assert "casa_gemelo" in {h["function"]["name"] for h in main._jarvis_esquema()}
+        assert "casa_gemelo" in {h["name"] for h in main._mcp_servidor_tools_list(sin_shell=True)}
+        monkeypatch.setattr(main, "_gemelo_estados", lambda: [])
+        assert "config.json" in main._j_casa_gemelo("rutinas")["motivo"]
+
+    def test_se_usa_por_el_despachador_y_solo_lee(self, monkeypatch, carpeta, mock_requests):
+        monkeypatch.setattr(main, "GEMELO_DIR", str(carpeta))
+        monkeypatch.setattr(main, "_gemelo_estados", lambda: ESTADOS)
+        r = main._jarvis_despachar_sin_apunte("casa_gemelo", {"que": "probar", "regla": json.dumps(LLEGAR)})
+        assert r["ok"] and r["veces"] == 11
+        assert not [c for c in mock_requests.calls if "/api/services" in c[1]]
+        malo = main._j_casa_gemelo("probar", {"cuando": {"entidad": "nada de nada", "pasa_a": "on"}})
+        assert malo["ok"] is False and "no le des ninguna cifra" in malo["nota"]

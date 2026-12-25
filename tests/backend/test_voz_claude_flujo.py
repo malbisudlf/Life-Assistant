@@ -50,7 +50,9 @@ def _sse(texto: str) -> list:
 
 
 class TestElBackend:
-    def test_retransmite_con_los_eventos_de_siempre(self, client, auth_headers, voz_claude):
+    def test_retransmite_con_los_eventos_de_siempre(self, client, auth_headers, voz_claude,
+                                                    reloj_parado):
+        reloj_parado()
         voz_claude.add("POST", "/turno/flujo", lambda url, **kw: _Flujo([
             {"tipo": "mensaje"}, {"tipo": "delta", "texto": "Déjeme mirar. "},
             {"tipo": "herramienta", "nombre": "mcp__jarvis__agenda"},
