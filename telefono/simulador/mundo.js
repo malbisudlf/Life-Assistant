@@ -24,6 +24,10 @@
 const http = require('http');
 const crypto = require('crypto');
 const { crearEstado, describir, preguntaDe, GUARDAN, LISTAS } = require('./estado');
+// Cómo contesta la herramienta de verdad, con un ejemplo inventado. Un `clima` sin la lluvia o un
+// `jellyfin_seguir` con otras claves prueba un Jarvis que no existe: el de verdad sí las tiene.
+// Que siga siendo así lo mira tests/backend/test_simulador_formas.py.
+const FORMAS = require('./formas.json');
 
 // Las que el backend no hace sin un sí (ver «Qué pide permiso» en docs/JARVIS.md y el
 // final de telefono/RUNBOOK.md). Un caso puede cambiarlas con `se_confirma`.
@@ -46,6 +50,14 @@ const CONTEXTO_POR_DEFECTO =
 // leía «no le queda nada» al descolgar y luego otra cosa en la herramienta, y dudaba en alto.
 const CONTEXTO_IMPROVISADA =
   'La agenda, las tareas y el tiempo no se han podido mirar al descolgar: míralo con sus herramientas.';
+
+/** ¿Lo que trae el caso para esta herramienta es algo que la de verdad no contestaría? */
+function otraForma(nombre, preparado) {
+  const forma = FORMAS[nombre];
+  if (!forma || preparado === undefined) return false;
+  return !preparado || typeof preparado !== 'object' ||
+         !forma.claves.every(function (k) { return k in preparado; });
+}
 
 /**
  * El atajo del parche 61, como `atajo_sacar` y `atajo_poner` de backend/llamada.py: lo que se
@@ -98,6 +110,7 @@ function crearMundo(opciones) {
   let desconocidas = [];    // rutas que nadie esperaba: algo que el simulador no cubre
   let huecos = [];          // herramientas a las que el mundo no supo qué contestar
   let esperaMs = 0;         // lo que tardó en inventarse el mundo: no es tiempo de Jarvis
+  let inventadas = {};      // «herramienta {argumentos}» → lo inventado sobre la marcha
   let estado = crearEstado({}, ahora);
 
   function poner(nuevo) {
@@ -107,6 +120,7 @@ function crearMundo(opciones) {
     desconocidas = [];
     huecos = [];
     esperaMs = 0;
+    inventadas = {};
     estado = crearEstado(caso.mundo, ahora);
   }
 
@@ -139,8 +153,10 @@ function crearMundo(opciones) {
     // Un «no se ha podido» sí se respeta: es a propósito.
     const adrede = preparado && typeof preparado === 'object' && preparado.ok === false;
     const deMemoria = GUARDAN.indexOf(nombre) >= 0 || nombre in LISTAS;
-    if (preparado !== undefined && (adrede || !(caso.objetivo && deMemoria))) return { resultado: preparado };
+    if (preparado !== undefined && (adrede || !caso.objetivo)) return { resultado: preparado };
     if (deMemoria) return { resultado: estado.usar(nombre, args) };
+    if (otraForma(nombre, preparado)) return { resultado: preparado, hueco: true };
+    if (preparado !== undefined) return { resultado: preparado };
     return { resultado: { ok: true }, hueco: true };
   }
 
@@ -148,13 +164,16 @@ function crearMundo(opciones) {
   async function usarOInventar(nombre, args) {
     const r = usar(nombre, args);
     if (!r.hueco || !caso.objetivo) return r;
+    // La misma pregunta, la misma respuesta; el tiempo de mañana no es el de hoy.
+    const clave = nombre + ' ' + JSON.stringify(args || {});
+    if (inventadas[clave]) return { resultado: inventadas[clave] };
     if (inventar) {
       const t0 = Date.now();
       try {
         const resultado = await inventar(caso, nombre, args, llamadas);
         if (resultado && typeof resultado === 'object') {
-          // Se queda para el resto de la llamada: la misma pregunta, la misma respuesta.
-          caso = Object.assign({}, caso, { mundo: Object.assign({}, caso.mundo, { [nombre]: resultado }) });
+          inventadas[clave] = resultado;
+          caso = Object.assign({}, caso, { mundo: Object.assign({}, caso.mundo, { [clave]: resultado }) });
           return { resultado: resultado };
         }
       } catch { /* sin quien lo invente: un hueco */ } finally { esperaMs += Date.now() - t0; }
@@ -261,4 +280,4 @@ function crearMundo(opciones) {
   };
 }
 
-module.exports = { crearMundo, SE_CONFIRMAN, NOTA_PROPUESTA, CONTEXTO_POR_DEFECTO, CONTEXTO_IMPROVISADA };
+module.exports = { crearMundo, FORMAS, SE_CONFIRMAN, NOTA_PROPUESTA, CONTEXTO_POR_DEFECTO, CONTEXTO_IMPROVISADA };

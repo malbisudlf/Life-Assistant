@@ -16,7 +16,7 @@ const path = require('path');
 const improvisa = require('../improvisa');
 const { crearMundo } = require('../mundo');
 const { ahoraDicho, enMadrid } = require('../estado');
-const { correrCaso } = require('../simular');
+const { correrCaso, noVale } = require('../simular');
 
 test('codex: sin terminal, sin web, sin la config del usuario', function () {
   const funciones = improvisa.funcionesConocidas('shell_tool  stable true\nunified_exec stable true\napps stable true\n');
@@ -198,4 +198,53 @@ test('Mikel oye lo que la llamada lee, y lo que tarda en inventarse no es de Jar
   assert.deepStrictEqual(traza.turnos[0].llamada, ['[la llamada te lee: Lloverá de cuatro a siete.]']);
   assert.ok(traza.turnos[0].segundos < 0.05, String(traza.turnos[0].segundos));
   assert.deepStrictEqual(traza.huecos, []);
+});
+
+// ── Lo que contesta el mundo tiene la forma de verdad (2026-12-25) ───────────
+
+test('mundo: con otra forma que la de verdad, se contesta otra vez; y mañana no es hoy', async function () {
+  // El caso de la noche del 22: un `clima` sin la lluvia, que el de verdad sí trae.
+  const vistos = [];
+  const caso = { objetivo: 'saber si llueve', mundo: { clima: { ahora: 'nublado', maxima_c: 16 },
+                                                       parking_deusto: { ok: false, error: 'La web no contesta.' } } };
+  const m = mundoDe(caso, async function (c, nombre, args) {
+    vistos.push(args.dia || 'hoy');
+    return { ok: true, lluvia: 'de 17 a 19 h, ' + (args.dia || 'hoy') }; });
+  assert.match((await pedir(m, 'clima', {})).lluvia, /hoy$/);
+  assert.match((await pedir(m, 'clima', { dia: 'mañana' })).lluvia, /mañana$/);
+  await pedir(m, 'clima', {});
+  assert.deepStrictEqual(vistos, ['hoy', 'mañana']);
+  assert.strictEqual((await pedir(m, 'parking_deusto')).error, 'La web no contesta.');   // adrede
+  assert.deepStrictEqual(m.huecos(), []);
+  // En un caso escrito a mano manda lo escrito, y sin quien lo invente se dice que es un hueco.
+  assert.deepStrictEqual(await pedir(mundoDe({ mundo: { clima: { x: 1 } } }), 'clima'), { x: 1 });
+  const sin = mundoDe(caso);
+  await pedir(sin, 'clima');
+  assert.deepStrictEqual(sin.huecos(), ['clima']);
+});
+
+test('mundo: el nombre de un chat inventado sobre la marcha sale en la pregunta', async function () {
+  const m = mundoDe({ objetivo: 'x', mundo: {} }, async function () { return { ok: true, resultados: [{ nombre: 'Ane', chat: 'c9' }] }; });
+  await pedir(m, 'whatsapp_chats', { texto: 'Ane' });
+  assert.strictEqual(m.usar('whatsapp_enviar', { chat: 'c9', texto: 'Hola' }).resultado.lo_que_se_hara, 'Mandar por WhatsApp a Ane: «Hola»');
+});
+
+test('Mikel: contestar y colgar a la vez no se come la respuesta', function () {
+  const pregunta = [{ voz: ['¿A qué no llega hoy, señor?'], llamada: [] }];
+  const propuesta = [{ voz: ['De acuerdo.'], llamada: ['¿Mando por WhatsApp a Ane: «Hola»?'] }];
+  assert.deepStrictEqual(improvisa.loSiguiente({ dice: 'Al estudio.', cuelga: true }, pregunta), { dice: 'Al estudio.', fin: false });
+  assert.strictEqual(improvisa.loSiguiente({ dice: 'Sí', cuelga: true }, propuesta).fin, false);
+  assert.strictEqual(improvisa.loSiguiente({ dice: 'Venga, hasta luego', cuelga: true }, [{ voz: ['Hecho, señor.'] }]).fin, true);
+  assert.strictEqual(improvisa.loSiguiente({ dice: '', cuelga: true }, pregunta).fin, true);
+});
+
+test('una llamada sin Mikel hasta el final o sin juez no cuenta, ni para bien', function () {
+  const caso = { improvisa: true };
+  const traza = function (t, juicio, huecos) { return { turnos: [t], juicio: juicio, huecos: huecos || [] }; };
+  assert.strictEqual(noVale(caso, true, traza({}, { conseguido: true }), true), '');
+  assert.strictEqual(noVale(caso, false, traza({}, { conseguido: false }), true), '');
+  assert.match(noVale(caso, true, traza({}), true), /juzgó/);
+  assert.match(noVale(caso, true, traza({ aviso_mikel: 'Codex salió con null' }, {}), true), /Mikel/);
+  assert.match(noVale(caso, false, traza({}, {}, ['clima']), true), /clima/);
+  assert.strictEqual(noVale({}, false, traza({}, null, ['clima']), true), '');
 });

@@ -25,6 +25,7 @@ const os = require('os');
 const path = require('path');
 const { spawn, execFileSync } = require('child_process');
 const { ahoraDicho, GUARDAN } = require('./estado');
+const FORMAS = require('./formas.json');
 
 const CODEX_BIN = process.env.CODEX_BIN || path.join(os.homedir(), '.local', 'bin', 'codex');
 const MAX_TURNOS = 6;
@@ -140,8 +141,9 @@ const ESQUEMA_FRASE = {
 };
 
 const ESQUEMA_JUICIO = {
-  type: 'object', additionalProperties: false, required: ['conseguido', 'roces'],
-  properties: { conseguido: { type: 'boolean' }, roces: { type: 'array', items: { type: 'string' } } },
+  type: 'object', additionalProperties: false, required: ['queria_al_final', 'conseguido', 'roces'],
+  // Primero qué quería al final: escribiéndolo antes, no juzga por lo que ya había descartado.
+  properties: { queria_al_final: { type: 'string' }, conseguido: { type: 'boolean' }, roces: { type: 'array', items: { type: 'string' } } },
 };
 
 const ESQUEMA_RESPUESTA = {
@@ -166,6 +168,7 @@ const SISTEMA_INVENTAR = 'Inventas llamadas de prueba para Jarvis, el asistente 
   'Jarvis probablemente use (respuesta_json: un objeto JSON en texto, verosímil y breve). ' +
   'Las fechas tienen que cuadrar con el día y la hora que te dicen. Lo que apunta, cambia o quita ' +
   'algo no lo pongas en `mundo`: eso lo contesta el simulador. ' +
+  'Si una herramienta trae ejemplo, contesta con esas mismas claves y otros datos. ' +
   'Usa SOLO nombres de herramienta de la lista. Datos inventados, nunca de personas reales ' +
   'salvo nombres de pila corrientes. `id`: corto, en minúsculas y con guiones.';
 
@@ -174,7 +177,7 @@ const SISTEMA_MIKEL = 'Haces de Mikel hablando por teléfono con Jarvis, su asis
   'más. Si Jarvis te pregunta algo, contestas. Si te propone hacer algo que querías, dices «sí» ' +
   'o similar. Si no te entiende, lo repites de otra forma, con algo de impaciencia. Cuando ' +
   'ya tienes lo que querías, o Jarvis no puede y ya lo ha dejado claro, cuelga (cuelga=true, ' +
-  'dice vacío o una despedida corta). No inventes datos que Jarvis no te haya dado. ' +
+  'dice vacío o una despedida corta). Si Jarvis te acaba de preguntar algo, contéstale antes de colgar. No inventes datos que Jarvis no te haya dado. ' +
   'Lo que va entre corchetes, «[la llamada te lee: …]», te lo acaba de leer en voz alta la propia ' +
   'llamada, detrás de Jarvis: lo has oído, y si es lo que querías saber, ya lo sabes.';
 
@@ -189,6 +192,8 @@ const SISTEMA_LECTURA = 'Escribes lo que la llamada le lee en voz alta a Mikel c
   'para oírlas: el dato concreto que pedía, inventado y verosímil, sin contradecir las herramientas ni la fecha.';
 
 const SISTEMA_JUEZ = 'Juzgas una llamada de prueba entre Mikel y Jarvis, su asistente por teléfono. ' +
+  'En `queria_al_final` escribes qué quería Mikel según lo último que dijo: el objetivo se escribió ' +
+  'antes de la llamada, y si en ella descartó una parte («no, solo dime el capítulo»), esa parte no cuenta. ' +
   'Dices si Mikel consiguió su objetivo y, en `roces`, como mucho cuatro problemas concretos ' +
   'de Jarvis (no entendió, se repitió, habló de más, preguntó lo obvio, usó mal una ' +
   'herramienta, tardó…), cada uno en una frase citando el turno. Si fue bien, roces vacío. ' +
@@ -243,7 +248,8 @@ function esAhora(opciones) {
 
 async function inventar(catalogo, n, opciones) {
   const lista = catalogo.map(function (t) {
-    return '- ' + t.name + ': ' + String(t.description || '').split('\n')[0].slice(0, 140);
+    return '- ' + t.name + ': ' + String(t.description || '').split('\n')[0].slice(0, 140) +
+      (FORMAS[t.name] ? ' Ejemplo: ' + JSON.stringify(FORMAS[t.name].ejemplo) : '');
   }).join('\n');
   const salida = await codex(esAhora(opciones) + 'Inventa ' + n + ' llamadas distintas. Herramientas que tiene Jarvis:\n' + lista,
                              SISTEMA_INVENTAR, ESQUEMA_CASOS, opciones);
@@ -254,7 +260,18 @@ async function siguiente(caso, turnos, opciones) {
   const r = await codex(esAhora(opciones) + 'Tu objetivo: ' + caso.objetivo + '\n\nLa llamada hasta ahora:\n' +
                         escribirConversacion(turnos) + '\n\n¿Qué dices ahora?',
                         SISTEMA_MIKEL, ESQUEMA_FRASE, opciones);
-  return { dice: String(r.dice || '').trim().slice(0, 300), fin: Boolean(r.cuelga) || !String(r.dice || '').trim() };
+  return loSiguiente(r, turnos);
+}
+
+/**
+ * De lo que contesta Codex a lo que hace Mikel. Contestar «al estudio» o «sí» y colgar es UNA cosa:
+ * hasta el 2026-12-25 se tiraba la frase y la llamada acababa con la pregunta de Jarvis en el aire.
+ */
+function loSiguiente(r, turnos) {
+  const dice = String((r || {}).dice || '').trim().slice(0, 300);
+  const ultimo = (turnos || [])[(turnos || []).length - 1] || {};
+  const lePregunta = /\?\s*$/.test((ultimo.voz || []).concat(ultimo.llamada || []).join(' '));
+  return { dice: dice, fin: !dice || (Boolean(r.cuelga) && !lePregunta) };
 }
 
 function loQueHay(caso) {
@@ -263,11 +280,15 @@ function loQueHay(caso) {
 }
 
 async function contestar(caso, herramienta, args, opciones) {
+  const forma = FORMAS[herramienta.name];
   const r = await codex(esAhora(opciones) + loQueHay(caso) + 'Contesta como `' + herramienta.name + '`: ' +
-                        String(herramienta.description || '').slice(0, 600) + '\nArgumentos: ' + JSON.stringify(args || {}),
+                        String(herramienta.description || '').slice(0, 600) + '\nArgumentos: ' + JSON.stringify(args || {}) +
+                        (forma ? '\nContesta con estas mismas claves y otros datos, que cuadren con lo de arriba: ' +
+                          JSON.stringify(forma.ejemplo) : ''),
                         SISTEMA_MUNDO, ESQUEMA_RESPUESTA, Object.assign({ esperaMs: 25000 }, opciones));
   const dato = JSON.parse(r.respuesta_json);
   if (!dato || typeof dato !== 'object' || Array.isArray(dato)) throw new Error('no ha contestado un objeto');
+  if (forma && dato.ok !== false && !forma.claves.every(function (k) { return k in dato; })) throw new Error('le faltan claves');
   return dato;
 }
 
@@ -280,9 +301,9 @@ async function leer(caso, que, opciones) {
 async function juzgar(caso, turnos, opciones) {
   const r = await codex(esAhora(opciones) + 'Objetivo de Mikel: ' + caso.objetivo + '\n\nLa llamada:\n' + escribirConversacion(turnos, true),
                         SISTEMA_JUEZ, ESQUEMA_JUICIO, opciones);
-  return { conseguido: Boolean(r.conseguido),
+  return { queria: String(r.queria_al_final || '').slice(0, 300), conseguido: Boolean(r.conseguido),
            roces: (r.roces || []).map(function (x) { return String(x).slice(0, 300); }).slice(0, 4) };
 }
 
-module.exports = { argsCodex, funcionesConocidas, aCasos, escribirConversacion, inventar, siguiente, contestar, leer,
+module.exports = { argsCodex, funcionesConocidas, aCasos, escribirConversacion, inventar, siguiente, loSiguiente, contestar, leer,
                    juzgar, MAX_TURNOS, APAGADO, OBLIGATORIAS };

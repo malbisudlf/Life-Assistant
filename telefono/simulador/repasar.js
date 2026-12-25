@@ -213,7 +213,7 @@ function simulacionDeAnoche(dir, ahora) {
   }
   const mal = (r.mal || []).length;
   let informe = '## El simulador de anoche (Mikel improvisado)\n\n' + r.bien + ' de ' + r.total + ' llamadas bien' +
-    (r.no_valen ? ' (' + r.no_valen + ' más no valen: el mundo falso se quedó corto)' : '') + '.\n';
+    (r.no_valen ? ' (' + r.no_valen + ' más no valen: falló el simulador, no Jarvis)' : '') + '.\n';
   (r.mal || []).forEach(function (m) {
     informe += '\n- **' + m.id + '** — ' + m.objetivo + '\n' +
                (m.fallos || []).map(function (f) { return '  - ' + f; }).join('\n') + '\n';
