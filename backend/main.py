@@ -63,6 +63,7 @@ import ausencias
 import anticipa
 import limpieza
 import jacobo
+import pantalla
 import parking
 # La constelación de la vista J.A.R.V.I.S.: de lo que dice Prometheus a nodos y enlaces.
 import constelacion
@@ -206,12 +207,14 @@ app.add_middleware(
 
 
 # El tablero de la tele lo pide la app «Jarvis» de la tele (tele/tablero-tizen/), que no es
-# ninguno de CORS_ORIGINS (es una app empaquetada; su origen ni siquiera es una web). Solo esa
-# ruta contesta a cualquier origen: se autentica con una llave de solo lectura en cabecera y sin
+# ninguno de CORS_ORIGINS (es una app empaquetada; su origen ni siquiera es una web). Solo sus
+# rutas contestan a cualquier origen: se autentica con una llave de solo lectura en cabecera y sin
 # cookies, así que abrirla no le da a nadie nada que no tuviera ya con la llave. Va por fuera del
 # CORSMiddleware (registrada después = envuelve a las anteriores) para atender su preflight.
 _TABLERO_CORS = {"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET, OPTIONS",
                  "Access-Control-Allow-Headers": "X-Auth-Token", "Access-Control-Max-Age": "600"}
+# `/tele/escena` (2026-12-25): la misma app, con la misma llave de solo lectura.
+_TABLERO_RUTAS = frozenset({"/tele/tablero", "/tele/escena"})
 
 
 class _CorsDelTablero:
@@ -222,7 +225,7 @@ class _CorsDelTablero:
         self.app = app_
 
     async def __call__(self, scope, receive, send):
-        if scope.get("type") != "http" or scope.get("path") != "/tele/tablero":
+        if scope.get("type") != "http" or scope.get("path") not in _TABLERO_RUTAS:
             return await self.app(scope, receive, send)
         if scope.get("method") == "OPTIONS":
             return await Response(status_code=204, headers=_TABLERO_CORS)(scope, receive, send)
@@ -28681,7 +28684,10 @@ def _trafico_rutas(origen: str, destino: str, espera: float = 8.0) -> list:
         via = re.sub(r"[^\w\s/.,ñÑáéíóúÁÉÍÓÚüÜ-]", "", str(ruta.get("summary") or ""))[:60].strip()
         rutas.append({"via": via, "minutos": round(ahora / 60), "normal_min": round(normal / 60),
                       "retraso_min": max(0, round((ahora - normal) / 60)),
-                      "km": round(metros / 1000, 1)})
+                      "km": round(metros / 1000, 1),
+                      # La forma del camino, solo para «Enséñamelo en la tele»: la quita
+                      # `_j_trafico`, que esto son coordenadas y al modelo no le sirven.
+                      "trazo": str((ruta.get("overview_polyline") or {}).get("points") or "")})
     rutas.sort(key=lambda x: x["minutos"])
     with _trafico_lock:
         ahora_s = time.time()
@@ -29101,7 +29107,8 @@ def _brief_parking(eventos: list, clases: list) -> dict:
     return {"para": proxima.strftime("%H:%M"), "frase": frase}
 
 
-def _j_trafico(destino: str = "", origen: str = "", preguntar: bool = True) -> dict:
+def _j_trafico(destino: str = "", origen: str = "", preguntar: bool = True,
+               con_trazo: bool = False) -> dict:
     if not GOOGLE_MAPS_API_KEY:
         return {"ok": False, "error": "No hay clave de Google Maps configurada."}
     cita = None
@@ -29137,7 +29144,8 @@ def _j_trafico(destino: str = "", origen: str = "", preguntar: bool = True) -> d
     if not rutas:
         return {"ok": False, "error": f"Google no encuentra una ruta en coche a «{a_donde[:60]}»."}
     salida = {"ok": True, "a": a_donde[:80], "desde": desde[:80],
-              "rutas": rutas[:3], "frase": _trafico_frase(a_donde[:80], rutas)}
+              "rutas": [{k: v for k, v in r.items() if con_trazo or k != "trazo"} for r in rutas[:3]],
+              "frase": _trafico_frase(a_donde[:80], rutas)}
     if desde.startswith("donde estabas"):
         salida["frase"] += f" Contando desde {desde}: el móvil no me ha contestado."
     if cita:
@@ -41308,6 +41316,330 @@ def _j_tele(accion: str, valor: str = "") -> dict:
     return datos
 
 
+# ── «Jarvis, enséñamelo en la tele» (2026-12-25) ──────────────────────────────
+# Una pantalla hecha al momento con lo que se está hablando, en la tele de la sala o en el
+# PC: el camino y a qué hora salir, la semana, su sueño contra el HRV, una comparativa, unas
+# fotos, la cámara de fuera. El esquema y quién puede verla, en `pantalla.py`; lo que se ve,
+# en `pantalla.html`; aquí, de dónde salen los datos y cómo llega a cada sitio.
+#
+# A la tele se llega por lo que ya había: esa Samsung ignora «abre esta URL» y obedece «abre
+# esta app», así que va dentro de la app «Jarvis» del tablero (`tele/tablero-tizen/`), que
+# pregunta en `/tele/escena` con su llave de siempre si hay algo que enseñar. Al PC, por su
+# MCP. Y «hecho» solo se dice cuando la página ha contestado que lo tiene PINTADO.
+#
+# El modelo pone el tipo y las opciones; los datos personales (agenda, salud, tráfico, fotos,
+# cámaras) los saca el backend de donde salen siempre, con sus mismos filtros.
+PANTALLA         = _flag("PANTALLA", "0")
+PANTALLA_MINUTOS = 10
+_PANTALLA_DONDE  = {"tele": "la tele de la sala", "pc": "el ordenador"}
+_PANTALLA_CAMARA_S = 3      # dos páginas, o una impaciente, no le piden dos fotos seguidas a HA
+_PANTALLA_FOTO_MAX = 4 * 1024 * 1024
+_pantallas       = pantalla.Pantallas()
+_pantalla_camaras: dict = {}
+
+
+def _pantalla_foto(ident: str) -> dict:
+    """{datos, mime} de una foto suya, por el id que dieron `vida_buscar` o
+    `buscar_documentos`, o {error}. De OneDrive se baja la miniatura grande y no el original:
+    pesa poco y sale en JPEG aunque la foto sea HEIC, que la tele no sabe pintar."""
+    ident = str(ident or "").strip()[:300]
+    if ident.startswith("aj:"):
+        f = _archivo_bajar(ident)
+        if f.get("error"):
+            return {"error": f["error"]}
+        datos = f["datos"]
+    else:
+        ident = ident[3:] if ident.startswith("od:") else ident
+        if not _DRIVE_ID_RE.match(ident):
+            return {"error": "Ese id no es de una foto; búscala antes con vida_buscar."}
+        try:
+            cabeceras = {"Authorization": f"Bearer {_drive_token()}"}
+            base = f"{DRIVE_URL}/items/{quote(ident, safe='!')}"
+            r = http.get(f"{base}?$select=id,name,file,parentReference", headers=cabeceras)
+            motivo = _drive_fallo(r, "foto")
+            if motivo:
+                return {"error": motivo}
+            item = r.json() or {}
+            if _es_secreto(_drive_carpeta(item), str(item.get("name") or "")):
+                return {"error": "Ese fichero guarda claves o contraseñas: no lo enseño."}
+            r = http.get(f"{base}/thumbnails/0/c1920x1080/content", headers=cabeceras, stream=True)
+            if r.status_code >= 300:
+                r.close()
+                return {"error": "OneDrive no da esa imagen."}
+            datos = _descarga_acotada(r, _PANTALLA_FOTO_MAX)
+        except DocumentosApagados as e:
+            return {"error": str(e)}
+        except requests.RequestException as e:
+            logger.warning("Pantalla: OneDrive no contestó (%s)", type(e).__name__)
+            return {"error": "OneDrive no contestó."}
+    mime = pantalla.tipo_de_imagen(datos or b"")
+    if not mime or len(datos) > _PANTALLA_FOTO_MAX:
+        return {"error": "Eso no es una imagen que se pueda enseñar, o pesa demasiado."}
+    return {"datos": datos, "mime": mime}
+
+
+def _pantalla_recorrido(destino: str, origen: str, llegar: str) -> tuple:
+    llegar = str(llegar or "").strip()
+    if llegar and not re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d", llegar):
+        return None, "`llegar_a_las` tiene que ser HH:MM."
+    r = _j_trafico(destino, origen, con_trazo=True)
+    if not r.get("ok"):
+        return None, r.get("error") or "Google Maps no contesta ahora mismo."
+    ahora, mejor = _ahora_local(), r["rutas"][0]
+    hora = llegar or (r.get("cita") or {}).get("hora") or ""
+    datos = {"a": pantalla.texto(r["a"], 40), "desde": pantalla.texto(r["desde"], 30),
+             "minutos": mejor["minutos"], "km": mejor["km"], "via": pantalla.texto(mejor["via"], 40),
+             "retraso": mejor["retraso_min"] if mejor["retraso_min"] >= TRAFICO_RETRASO_MIN else 0,
+             "otras": [{"via": pantalla.texto(x["via"], 30), "minutos": x["minutos"]} for x in r["rutas"][1:3]],
+             "trazos": pantalla.trazos([x.get("trazo") for x in r["rutas"]]), "tarde": False, "para": ""}
+    en_ruta = timedelta(minutes=mejor["minutos"])
+    if hora:
+        h, m = map(int, hora.split(":"))
+        meta = ahora.replace(hour=h, minute=m, second=0, microsecond=0)
+        if meta <= ahora:
+            meta += timedelta(days=1)
+        salir = meta - en_ruta
+        datos["tarde"] = salir < ahora
+        datos["grande"] = {"rotulo": "Salga ya" if datos["tarde"] else "Salir a las",
+                           "valor": ahora.strftime("%H:%M") if datos["tarde"] else salir.strftime("%H:%M")}
+        datos["para"] = (f"Llegaría a las {(ahora + en_ruta).strftime('%H:%M')}, y es a las {meta.strftime('%H:%M')}"
+                         if datos["tarde"] else f"Para llegar a las {meta.strftime('%H:%M')}")
+        resumen = f"{datos['grande']['rotulo']} {datos['grande']['valor']}. {datos['para']}. {r['frase']}"
+    else:
+        datos["grande"] = {"rotulo": "Saliendo ahora, llega a las", "valor": (ahora + en_ruta).strftime("%H:%M")}
+        resumen = r["frase"]
+    return {"titulo": f"A {r['a']}", "datos": datos, "resumen": resumen,
+            "pie": f"Tráfico medido a las {ahora.strftime('%H:%M')}"}, ""
+
+
+def _pantalla_agenda(dias) -> tuple:
+    dias = _entero(dias, 7, 1, pantalla.AGENDA_DIAS_MAX)
+    eventos = _j_agenda(dias).get("eventos") or []
+    datos = pantalla.agenda(eventos, _ahora_local().date(), dias)
+    return {"titulo": {1: "Hoy", 2: "Hoy y mañana"}.get(dias, "La agenda" if dias < 7 else "Su semana"),
+            "datos": datos, "resumen": f"{len(eventos)} citas en {dias} días."}, ""
+
+
+def _pantalla_grafica(fuentes, dias, dibujo: str) -> tuple:
+    receta, error = _hud_receta("", dibujo, fuentes, dias)
+    if error or not all(HUD_FUENTES[f][2] for f in receta["fuentes"]):
+        # Las otras fuentes del HUD tienen aquí su propio tipo de pantalla.
+        return None, ("Las `fuentes` de una gráfica son: " + ", ".join(f for f, v in HUD_FUENTES.items() if v[2])
+                      + " (una, o dos separadas por coma).")
+    series = [s for s in (_hud_datos(f, receta["dias"]) for f in receta["fuentes"]) if s["puntos"]]
+    if not series:
+        return None, "No hay datos de eso en esos días."
+    return {"titulo": " y ".join(s["nombre"] for s in series) + f", {receta['dias']} días",
+            "datos": {"dibujo": "barras" if receta["tipo"] == "barras" else "linea",
+                      "series": [{k: s[k] for k in ("nombre", "unidad", "puntos")} for s in series]},
+            "resumen": "; ".join(f"{s['nombre']}: último {s['puntos'][-1]['v']} {s['unidad']}".strip()
+                                 for s in series)}, ""
+
+
+def _pantalla_fotos(ids) -> tuple:
+    ids = [i for i in (ids if isinstance(ids, list) else [ids]) if isinstance(i, str) and i.strip()]
+    ids = list(dict.fromkeys(ids))[:pantalla.FOTOS_MAX]
+    if not ids:
+        return None, "Faltan las `fotos`: los ids que dio `vida_buscar` o `buscar_documentos`."
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        bajadas = list(pool.map(_pantalla_foto, ids))
+    buenas = [f for f in bajadas if not f.get("error")]
+    if not buenas:
+        return None, bajadas[0]["error"]
+    faltan = len(bajadas) - len(buenas)
+    return {"titulo": "La foto" if len(buenas) == 1 else "Las fotos", "datos": {"fotos": [""] * len(buenas)},
+            "imagenes": buenas,
+            "resumen": f"{len(buenas)} fotos" + (f"; {faltan} no se han podido traer." if faltan else ".")}, ""
+
+
+def _pantalla_camara(camara: str) -> tuple:
+    if not _ha_directo():
+        return None, "Sin conexión directa con Home Assistant."
+    elegidas, error = _camaras_elegir(camara)
+    if error:
+        return None, error
+    elegidas = elegidas[:pantalla.CAMARAS_MAX]
+    nombres = [n[:1].upper() + n[1:] for n, _ in elegidas]
+    return {"titulo": nombres[0] if len(nombres) == 1 else "Las cámaras", "datos": {"camaras": nombres},
+            "imagenes": [{"camara": e} for _, e in elegidas], "resumen": "En directo: " + ", ".join(nombres)}, ""
+
+
+def _entero(valor, defecto: int, minimo: int, maximo: int) -> int:
+    try:
+        return max(minimo, min(int(valor or defecto), maximo))
+    except (TypeError, ValueError):
+        return defecto
+
+
+def _pantalla_a_la_tele(version: int, encender: bool) -> str:
+    """La lleva a la tele. "" si ha salido, o por qué no."""
+    # Con la app delante basta con esperar a que pregunte: ni se toca la tele.
+    if _pantallas.app_delante() and _pantallas.esperar_pintada("tele", version, 2.5 * pantalla.CADA_S):
+        return ""
+    if not encender:
+        como = _j_tele("estado")
+        if not como.get("ok"):
+            return como.get("motivo") or como.get("frase") or "La tele no contesta."
+        if como.get("estado") != "on":
+            return ("La tele está apagada. No la he encendido: si quiere que la encienda para verlo, "
+                    "repite con `encender` a true.")
+    r = _j_tele("abrir", "tablero")
+    if not r.get("ok"):
+        return r.get("motivo") or r.get("frase") or "La tele no ha abierto la app."
+    if _pantallas.esperar_pintada("tele", version, 20):
+        return ""
+    return ("La app «Jarvis» está abierta en la tele, pero no ha llegado a pintarlo. Si pasa siempre, "
+            "hay que reinstalarla (`tele/tablero-tizen/instalar.sh`): la de antes no sabe enseñar esto.")
+
+
+def _pantalla_al_pc(version: int) -> str:
+    if _pantallas.delante("pc") and _pantallas.esperar_pintada("pc", version, 2.5 * pantalla.CADA_S):
+        return ""
+    if not _pc_mcp_configurado():
+        return "El PC no está conectado con Jarvis."
+    if not BACKEND_URL.startswith("https://"):
+        return "Falta BACKEND_URL (https) para abrirlo en el PC."
+    # El billete va en el fragmento: no llega a ningún servidor, y lo que conteste el PC, que
+    # repite la dirección, no se le pasa a nadie.
+    r = _pc_hacer("abrir", {"que": f"{BACKEND_URL.rstrip('/')}/pantalla#{_pantallas.billete('pc')}"})
+    if not r.get("ok"):
+        return r.get("error") or "El PC no ha abierto el navegador."
+    return "" if _pantallas.esperar_pintada("pc", version, 25) else \
+        "He abierto el navegador del PC, pero no me confirma que lo tenga en pantalla."
+
+
+def _j_ensenar(tipo: str, donde: str = "", titulo: str = "", minutos: int = PANTALLA_MINUTOS,
+               encender: bool = False, destino: str = "", origen: str = "", llegar_a_las: str = "",
+               dias: int = 0, fuentes: str = "", dibujo: str = "linea", columnas: Optional[list] = None,
+               filas: Optional[list] = None, ganadora: str = "", nota: str = "",
+               tarjetas: Optional[list] = None, fotos: Optional[list] = None, camara: str = "") -> dict:
+    if not PANTALLA:
+        return {"ok": False, "motivo": "Enseñar cosas en la tele está apagado (PANTALLA)."}
+    tipo = str(tipo or "").strip().lower()
+    donde = {"tele": "tele", "television": "tele", "sala": "tele", "pc": "pc", "ordenador": "pc"}.get(
+        _sin_acentos(donde), "")
+    if tipo == "quitar":
+        quitadas = _pantallas.quitar(donde)
+        return {"ok": True, "quitado_de": [_PANTALLA_DONDE[s] for s in quitadas]} if quitadas else \
+            {"ok": False, "motivo": "No hay nada puesto en pantalla."}
+    donde = donde or "tele"
+    if donde == "tele" and not (_tele_configurada() and TELE_TABLERO_TOKEN):
+        return {"ok": False, "motivo": "La tele no está conectada con Jarvis para enseñar cosas."}
+    if tipo == "recorrido":
+        hecha, error = _pantalla_recorrido(destino, origen, llegar_a_las)
+    elif tipo == "agenda":
+        hecha, error = _pantalla_agenda(dias)
+    elif tipo == "grafica":
+        hecha, error = _pantalla_grafica(fuentes, dias, dibujo)
+    elif tipo == "fotos":
+        hecha, error = _pantalla_fotos(fotos)
+    elif tipo == "camara":
+        hecha, error = _pantalla_camara(camara)
+    elif tipo == "comparativa":
+        datos, error = pantalla.comparativa(columnas, filas, ganadora, nota)
+        hecha = datos and {"titulo": "Comparativa", "datos": datos, "pie": datos.pop("nota")}
+    elif tipo == "tarjetas":
+        datos, error = pantalla.tarjetas(tarjetas)
+        hecha = datos and {"titulo": "Jarvis", "datos": datos}
+    else:
+        hecha, error = None, f"Ese tipo no existe. Son: {', '.join(pantalla.TIPOS)} o quitar."
+    if error:
+        return {"ok": False, "motivo": error}
+    escena = {"tipo": tipo, "titulo": pantalla.texto(titulo, 60) or pantalla.texto(hecha["titulo"], 60),
+              "pie": pantalla.texto(hecha.get("pie") or nota, 160), "datos": hecha["datos"]}
+    minutos = _entero(minutos, PANTALLA_MINUTOS, 1, 60)
+    version = _pantallas.poner(donde, escena, hecha.get("imagenes") or [], minutos)
+    motivo = _pantalla_a_la_tele(version, encender is True) if donde == "tele" else _pantalla_al_pc(version)
+    if motivo:
+        # Que no aparezca sola dentro de un rato, cuando ya nadie la espera.
+        _pantallas.quitar(donde)
+        return {"ok": False, "motivo": motivo}
+    logger.info("Pantalla: %s puesta en %s", tipo, donde)
+    return {"ok": True, "en": _PANTALLA_DONDE[donde], "resumen": hecha.get("resumen", ""),
+            "nota": f"Ya lo está viendo; se quita solo en {minutos} min. No le recites lo que pone: una "
+                    "frase con lo importante, y si dice «quítalo», tipo=quitar."}
+
+
+def _pantalla_exigida() -> None:
+    if not PANTALLA:
+        raise HTTPException(status_code=404, detail="No encontrado")
+
+
+@app.get("/pantalla", response_class=HTMLResponse)
+def pantalla_pagina():
+    """La página, sin un solo dato: los pide ella con el billete de su fragmento."""
+    _pantalla_exigida()
+    html, cabeceras = pantalla.pagina()
+    return HTMLResponse(html, headers=cabeceras)
+
+
+def _pantalla_estado(p: dict) -> dict:
+    cierra = datetime.fromtimestamp(p.pop("caduca"), LOCAL_TZ)
+    return {**p, "hora": _ahora_local().strftime("%H:%M"), "cierra": cierra.strftime("%H:%M")}
+
+
+@app.post("/pantalla/entrar")
+def pantalla_entrar(request: Request, response: Response):
+    """Canjea el billete de un solo uso (en `X-Pantalla`) por el pase de esa página."""
+    _pantalla_exigida()
+    _check_rate("pantalla", _client_ip(request), 30, 60)
+    p = _pantallas.entrar(request.headers.get("x-pantalla", "")[:100])
+    if p is None:
+        raise HTTPException(status_code=401, detail="Ese enlace ya no vale")
+    response.headers["Cache-Control"] = "no-store"
+    return _pantalla_estado(p)
+
+
+@app.get("/pantalla/estado")
+def pantalla_estado(request: Request, response: Response, version: int = Query(0, ge=0)):
+    """Si lo suyo sigue puesto y, si ha cambiado, lo nuevo. 401 = ya no hay nada: se cierra."""
+    _pantalla_exigida()
+    p = _pantallas.estado(request.headers.get("x-pantalla", "")[:100], version)
+    if p is None:
+        raise HTTPException(status_code=401, detail="Cerrada")
+    response.headers["Cache-Control"] = "no-store"
+    return _pantalla_estado(p)
+
+
+@app.get("/pantalla/imagen/{n}")
+def pantalla_imagen(request: Request, n: int = Path(..., ge=0, le=9)):
+    """Una foto o una cámara de la pantalla puesta, solo con su pase."""
+    _pantalla_exigida()
+    imagen = _pantallas.imagen(request.headers.get("x-pantalla", "")[:100], n)
+    if imagen is None:
+        raise HTTPException(status_code=401, detail="Cerrada")
+    datos, mime = imagen.get("datos"), imagen.get("mime")
+    if imagen.get("camara"):
+        entidad = imagen["camara"]
+        cuando, datos = _pantalla_camaras.get(entidad, (0.0, b""))
+        if time.time() - cuando > _PANTALLA_CAMARA_S:
+            try:
+                datos = _camara_foto(entidad)
+            except Exception as e:   # noqa: BLE001 — la página dice que no da imagen
+                logger.warning("Pantalla: la cámara no da imagen (%s)", type(e).__name__)
+                raise HTTPException(status_code=503, detail="La cámara no da imagen")
+            _pantalla_camaras[entidad] = (time.time(), datos)
+        mime = pantalla.tipo_de_imagen(datos)
+        if not mime:
+            raise HTTPException(status_code=503, detail="La cámara no da imagen")
+    return Response(content=datos, media_type=mime,
+                    headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+
+
+@app.get("/tele/escena")
+def tele_escena(request: Request, response: Response, dentro: bool = False):
+    """Lo que pregunta la app de la tele cada pocos segundos: si hay algo que enseñar y, si no
+    lo tiene ya `dentro`, el billete con el que abrirlo. Con la llave del tablero."""
+    if not _token_ok(_extract_service_token(request), TELE_TABLERO_TOKEN):
+        raise HTTPException(status_code=401, detail="Token inválido")
+    response.headers["Cache-Control"] = "no-store"
+    if not PANTALLA:
+        return {"hay": False, "billete": ""}
+    _pantallas.app_pregunta()
+    hay = _pantallas.hay("tele")
+    return {"hay": hay, "billete": _pantallas.billete("tele") if hay and not dentro else ""}
+
+
 # ── Spotify: la música, en cualquier dispositivo ──────────────────────────────
 # Las teclas multimedia del PC (pc_multimedia) solo saben pausar y saltar: no eligen qué
 # suena ni saben qué está sonando, y «pausa» y «play» son la misma tecla. Con la API de
@@ -49196,6 +49528,67 @@ _JARVIS_HERRAMIENTAS = {
         "obligatorios":  ["accion"],
         "requiere_tele": True,
     },
+    "ensenar": {
+        # Ver «Jarvis, enséñamelo en la tele»: solo pinta en su tele o en su PC, y se quita solo.
+        "confirmar":     False,
+        "fn":            _j_ensenar,
+        "descripcion":   "Le ENSEÑA algo a pantalla completa en la tele de la sala (o en el PC). "
+                         "Para «enséñamelo en la tele», «ponlo en la pantalla», «sácame la semana "
+                         "en la tele» y, con tipo=quitar, «quítalo». Solo cuando pida VERLO: la "
+                         "tele la ve toda la casa. Elige el `tipo` y pasa solo lo suyo; la agenda, "
+                         "la salud, el tráfico, las fotos y las cámaras los pone el backend, no "
+                         "los copies tú. Si `ok` es false no se ha visto nada: di el motivo. "
+                         "Puede tardar unos segundos.",
+        "parametros":    {
+            "tipo":     {"type": "string", "enum": [*pantalla.TIPOS, "quitar"],
+                         "description": "recorrido (el camino en coche y a qué hora salir), agenda, "
+                                        "grafica (series de salud y entreno), comparativa (tabla), "
+                                        "tarjetas (datos sueltos en grande: lo que no sea lo demás), "
+                                        "fotos, camara, o quitar."},
+            "donde":    {"type": "string", "enum": ["tele", "pc"], "description": "tele por defecto."},
+            "titulo":   {"type": "string", "description": "Corto; vacío = uno solo."},
+            "minutos":  {"type": "integer", "description": "Cuánto se queda (1-60), por defecto 10."},
+            "encender": {"type": "boolean", "description": "true solo si pide encender la tele para "
+                                                           "verlo. Si no, y está apagada, se le dice."},
+            "destino":  {"type": "string", "description": "recorrido: a dónde («uni», un sitio); vacío = "
+                                                          "su próxima cita con sitio."},
+            "origen":   {"type": "string", "description": "recorrido: solo si no sale de donde está."},
+            "llegar_a_las": {"type": "string", "description": "recorrido: HH:MM a la que quiere llegar, "
+                                                              "si la dice."},
+            "dias":     {"type": "integer", "description": "agenda: 1-7 desde hoy (por defecto 7). "
+                                                           "grafica: 1-90 atrás (por defecto 14)."},
+            "fuentes":  {"type": "string", "description": "grafica: sueno, pasos, hrv, fc_reposo, energia, "
+                                                          "ejercicio, peso. Una, o dos separadas por coma."},
+            "dibujo":   {"type": "string", "enum": ["linea", "barras"], "description": "grafica."},
+            "columnas": {"type": "array", "maxItems": 5, "items": {"type": "string"},
+                         "description": "comparativa: lo que se compara."},
+            "filas":    {"type": "array", "maxItems": 8, "items": {
+                "type": "object",
+                "properties": {
+                    "nombre":  {"type": "string", "description": "El criterio."},
+                    "valores": {"type": "array", "items": {"type": "string"},
+                                "description": "Uno por columna, cortos («sí», «no», «12 €»)."},
+                    "tono":    {"type": "string", "enum": list(pantalla.TONOS)}},
+                "required": ["nombre", "valores"]},
+                         "description": "comparativa."},
+            "ganadora": {"type": "string", "description": "comparativa: la columna que gana, si alguna."},
+            "nota":     {"type": "string", "description": "La conclusión, una frase al pie."},
+            "tarjetas": {"type": "array", "maxItems": 8, "items": {
+                "type": "object",
+                "properties": {
+                    "titulo": {"type": "string"},
+                    "valor":  {"type": "string", "description": "El dato, muy corto («42 €», «7 h 20»)."},
+                    "texto":  {"type": "string", "description": "Una frase."},
+                    "tono":   {"type": "string", "enum": list(pantalla.TONOS)}}},
+                         "description": "tarjetas."},
+            "fotos":    {"type": "array", "maxItems": pantalla.FOTOS_MAX, "items": {"type": "string"},
+                         "description": "fotos: los `id_para_leer` de vida_buscar o los id de "
+                                        "buscar_documentos."},
+            "camara":   {"type": "string", "description": "camara: " + _CAMARA_PARAMETRO},
+        },
+        "obligatorios":  ["tipo"],
+        "requiere_pantalla": True,
+    },
     "musica_poner": {
         "confirmar":     False,
         "fn":            _j_musica_poner,
@@ -51368,6 +51761,10 @@ _AJENO_SI_LO_PIDES = {
                                          r"(a la|en) venta)\b"),
     "actualizar_venta":       re.compile(r"\b(vend(i|ido|ida|idos|idas|io)|ya no (lo|la|los|las) vendo|"
                                          r"(baja|sube|pon|deja)(lo|la|los|las|melo|mela)? a \d+)\b"),
+    # 2026-12-25: tras encontrar sus fotos (`vida_buscar`), a la tele solo si lo dice él.
+    "ensenar":                re.compile(r"\b(ensen\w+|muestr\w+|mostr\w+|pon(me|l[oa]s?|mel[oa]s?)?|sac\w+|proyect\w+|"
+                                         r"quit\w+|cierr\w+)\b[^.?!]{0,60}\b(tele|television|pantalla|pc|"
+                                         r"ordenador)\b|^\W*(jarvis\W+)?(quit|cierr)a(l[oa]s?|me(l[oa]s?)?)?\W*$"),
     # Tachar de su lista lo que él dice que ya hizo. Solo toca la lista, no ningún mensaje.
     "whatsapp_pendiente_hecho": re.compile(r"\b(hecho|hecha|hechos|hechas|ya (lo|la|los|las) "
                                            r"(hice|he hecho|tengo)|tacha\w*|quita\w*|borra\w*|"
@@ -51584,7 +51981,8 @@ def _jarvis_esquema() -> list:
         and (_investigar_configurado() or not h.get("requiere_investigar"))
         and (_misiones_configurado() or not h.get("requiere_misiones"))
         and (RECORDAR_CUANDO or not h.get("requiere_recordar_cuando"))
-        and (VENTAS or not h.get("requiere_ventas"))]
+        and (VENTAS or not h.get("requiere_ventas"))
+        and (PANTALLA or not h.get("requiere_pantalla"))]
 
 
 def _jarvis_confirma(herramienta: dict, argumentos: dict) -> bool:
@@ -51780,6 +52178,8 @@ _MCP_SERVIDOR_ACCIONES = {
     "pc_abrir", "pc_multimedia", "pc_bloquear", "pc_decir",
     # 2026-11-04: la tele. Reversible y sin datos de nadie: como las de arriba.
     "tele", "casa_anunciar",
+    # 2026-12-25: «enséñamelo en la tele». Pinta y quita; solo vuelve si ha salido.
+    "ensenar",
     # 2026-10-28: poner y controlar la música. Reversibles como las teclas multimedia.
     "musica_poner", "musica_control",
     # 2026-11-12: dibujar o quitar un panel del HUD. Piezas de un catálogo cerrado y un
@@ -51883,6 +52283,8 @@ TELEFONO_ATAJO = _flag("TELEFONO_ATAJO", "1")
 
 def _mcp_telefono_nombres(sin_shell: bool) -> frozenset:
     nombres = frozenset(_MCP_SERVIDOR_HERRAMIENTAS)
+    if not PANTALLA:
+        nombres -= {"ensenar"}
     if sin_shell:
         nombres |= {n for n in _MCP_TELEFONO_LEER if n in _JARVIS_HERRAMIENTAS}
     return nombres
@@ -54594,6 +54996,7 @@ _JARVIS_RELLENOS = {
     "poner_alarma":       "Te pongo la alarma.",
     "mis_alarmas":        "Miro qué alarmas tienes.",
     "tele":               "Voy con la tele.",
+    "ensenar":            "Se lo pongo en pantalla.",
     "cine_proponer":      "Miro qué tiene sin ver.",
     "cine_empezar":       "Preparo la sala.",
     "vida_buscar":        "Lo busco en su memoria.",
