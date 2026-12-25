@@ -16,6 +16,9 @@
  *    mata el proceso, y lo que esperaba falla (quien llama cae al camino viejo).
  *  - **Nada vivo al colgar**: se cierra en /end-session, y si nadie lo cierra (la
  *    voice-app reiniciada a media llamada), por inactividad.
+ *  - **Una sesión que nace sin herramientas no se queda sin ellas** (parche 64): Claude Code
+ *    conecta su MCP al arrancar y no lo vuelve a intentar. Si el backend se estaba
+ *    reiniciando, la llamada entera iba sin herramientas; aquí se le manda reconectar.
  */
 
 const { spawn } = require('child_process');
@@ -23,6 +26,9 @@ const { spawn } = require('child_process');
 const TURNO_MS    = parseInt(process.env.SESION_VIVA_TURNO_MS) || 120 * 1000;
 const INACTIVA_MS = parseInt(process.env.SESION_VIVA_INACTIVA_MS) || 10 * 60 * 1000;
 const CIERRE_MS   = 5000;
+const REINTENTOS  = parseInt(process.env.SESION_VIVA_REINTENTOS) || 3;
+const RECONECTAR_MS      = parseInt(process.env.MCP_RECONECTAR_MS) || 1000;
+const RECONECTAR_VECES   = 180;
 
 function crear({ args, env, cwd, bin }) {
   const inicio = Date.now();
@@ -36,15 +42,66 @@ function crear({ args, env, cwd, bin }) {
   let viva = true;
   let inactividad = null;
 
+  // Parche 64: los servidores MCP que no han conectado, y quien espera a que lo hagan.
+  const caidos = new Map();       // nombre -> intentos
+  let relojMcp = null;
+  let esperanMcp = [];
+
+  function avisarMcp() {
+    const estan = esperanMcp;
+    esperanMcp = [];
+    for (const fn of estan) fn();
+  }
+
+  function reconectar() {
+    clearTimeout(relojMcp);
+    if (!viva || !caidos.size) return;
+    for (const [nombre, veces] of caidos) {
+      if (veces >= RECONECTAR_VECES) { caidos.delete(nombre); continue; }
+      caidos.set(nombre, veces + 1);
+      proc.stdin.write(JSON.stringify({
+        type: 'control_request', request_id: 'mcp-' + nombre, request: { subtype: 'mcp_reconnect', serverName: nombre },
+      }) + '\n');
+    }
+    relojMcp = setTimeout(reconectar, RECONECTAR_MS);
+    if (relojMcp.unref) relojMcp.unref();
+  }
+
+  /** Lo que dice cada `system init` de sus servidores: si alguno ha fallado, a por él. */
+  function mirarMcp(servidores) {
+    let nuevo = false;
+    for (const m of Array.isArray(servidores) ? servidores : []) {
+      if (!m || !m.name) continue;
+      if (m.status !== 'failed') caidos.delete(m.name);
+      else if (!caidos.has(m.name)) { caidos.set(m.name, 0); nuevo = true; }
+    }
+    if (nuevo) {
+      console.warn('[SESION-VIVA] Sin herramientas (' + [...caidos.keys()].join(', ') + ' no conecta): se reintenta');
+      reconectar();
+    }
+    if (!caidos.size) avisarMcp();
+  }
+
+  /** Espera como mucho `ms` a que las herramientas conecten. Dice si están. */
+  function esperarHerramientas(ms) {
+    if (!viva || !caidos.size) return Promise.resolve(!caidos.size);
+    return new Promise(function (resolve) {
+      const reloj = setTimeout(function () { resolve(!caidos.size); }, ms);
+      esperanMcp.push(function () { clearTimeout(reloj); resolve(!caidos.size); });
+    });
+  }
+
   function morir(motivo) {
     if (!viva) return;
     viva = false;
     clearTimeout(inactividad);
+    clearTimeout(relojMcp);
+    avisarMcp();
     const error = new Error(motivo + (stderr ? ': ' + stderr.slice(-500) : ''));
     while (pendientes.length) {
       const p = pendientes.shift();
       clearTimeout(p.reloj);
-      p.reject(error);
+      p.reject(Object.assign(new Error(error.message), { usadas: Boolean(p.usadas) }));
     }
     for (const fn of alMorir) {
       try { fn(); } catch { /* quien escucha no puede tumbar a los demás */ }
@@ -117,10 +174,19 @@ function crear({ args, env, cwd, bin }) {
       // Parche 28: Claude Code suelta un `system init` al empezar cada turno. Así se
       // sabe cuál está en marcha, que es el único que una interrupción puede cortar.
       if (evento.type === 'system' && evento.subtype === 'init') {
+        mirarMcp(evento.mcp_servers);
         const p = pendientes.find(function (x) { return !x.empezado; });
         if (p) {
           p.empezado = true;
           if (p.cortar) enviarInterrupcion();
+        }
+        continue;
+      }
+      // Parche 64: lo que contesta a una reconexión; si no ha podido, ya va el siguiente intento.
+      if (evento.type === 'control_response' && evento.response && String(evento.response.request_id).indexOf('mcp-') === 0) {
+        if (evento.response.subtype === 'success' && caidos.delete(evento.response.request_id.slice(4))) {
+          console.log('[SESION-VIVA] Herramientas conectadas (' + evento.response.request_id.slice(4) + ')');
+          if (!caidos.size) avisarMcp();
         }
         continue;
       }
@@ -131,7 +197,20 @@ function crear({ args, env, cwd, bin }) {
                      String(evento.response.error || '').slice(0, 200));
         continue;
       }
+      // Parche 65: con la API caída, Claude Code reintenta diez veces durante minutos y no da
+      // ningún error. Al tercer aviso (~2 s) se corta ese turno, si no ha tocado nada, para que
+      // conteste el suplente. Se espera a su `result`: así no puede revivir después y hacerlo dos veces.
+      if (evento.type === 'system' && evento.subtype === 'api_retry') {
+        const p = pendientes[0];
+        if (p && p.rendirse && !p.rendido && !p.usadas && !p.adelantado && !p.cortar && evento.attempt >= REINTENTOS) {
+          p.rendido = 'API Error: ' + (evento.error_status || 'sin conexión');
+          p.clase = evento.error && evento.error !== 'unknown' ? evento.error : 'server_error';
+          enviarInterrupcion();
+        }
+        continue;
+      }
       if (evento.type !== 'result') {
+        if (pendientes.length && evento.type === 'assistant' && evento.error) pendientes[0].clase = evento.error;
         // Parche 63: si ya ha tocado algo, nadie puede repetir el turno por él.
         if (pendientes.length && evento.type === 'assistant' && evento.message && Array.isArray(evento.message.content)
             && evento.message.content.some(function (c) { return c.type === 'tool_use'; })) pendientes[0].usadas = true;
@@ -150,7 +229,8 @@ function crear({ args, env, cwd, bin }) {
         continue;
       }
       p.resolve({
-        response: String(evento.result || ''),
+        response: String((evento.is_error && p.rendido) || evento.result || ''),
+        clase: evento.is_error ? p.clase : undefined,
         sessionId: evento.session_id || null,
         isError: Boolean(evento.is_error),
         cortado: Boolean(p.cortar),
@@ -175,7 +255,7 @@ function crear({ args, env, cwd, bin }) {
     if (!viva) return Promise.reject(new Error('la sesión viva ya no está'));
     reiniciarInactividad();
     return new Promise(function (resolve, reject) {
-      const p = { resolve, reject, enviado: Date.now(), atajo: o && o.atajo, alAcabar: o && o.alAcabar, 
+      const p = { resolve, reject, enviado: Date.now(), atajo: o && o.atajo, alAcabar: o && o.alAcabar, rendirse: Boolean(o && o.rendirse),
         pedidas: 0, faltan: 0, despues: 0 };
       p.reloj = setTimeout(function () {
         console.warn('[SESION-VIVA] Turno sin respuesta en ' + tope + ' ms: se mata');
@@ -235,6 +315,7 @@ function crear({ args, env, cwd, bin }) {
     interrumpir,
     fijarModelo,
     fijarEsfuerzo,
+    esperarHerramientas,
     cerrar,
     alMorir: function (fn) { alMorir.push(fn); },
     get viva() { return viva; },

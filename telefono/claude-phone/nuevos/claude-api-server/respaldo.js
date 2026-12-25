@@ -35,12 +35,17 @@ const APAGAR = [...OBLIGATORIAS, 'apps', 'plugins', 'browser_use', 'browser_use_
 const PERMITIDOS = new Set(['agent_message', 'assistant_message', 'reasoning', 'mcp_tool_call', 'error', 'todo_list']);
 
 /** Si el error es de que Claude no puede, y no de lo que se le ha pedido. */
-function noPuede(error) {
-  return /hit your .{0,30}limit|usage limit|limit reached|rate.?limit|overloaded|authenticat|oauth|\/login|API Error: 5\d\d/i
-    .test(String(error || ''));
+function noPuede(error, clase) {
+  // Parche 65: Claude Code clasifica sus errores; el texto solo decide cuando no lo hace.
+  if (clase && clase !== 'unknown') {
+    return /^(rate_limit|authentication_failed|billing_error|server_error|overloaded|oauth_org_not_allowed)$/.test(clase);
+  }
+  return new RegExp("(?:hit|reached) your .{0,40}limit|usage limit|out of (?:extra usage|usage credits)|credit balance"
+    + "|temporarily limiting|rate.?limit|overloaded|high demand|authenticat|oauth (?:session|token)|not logged in|\\/login"
+    + "|unable to connect to (?:api|anthropic)|^connection error|^request timed out|API Error: 5\\d\\d", 'i').test(String(error || '').trim());
 }
 
-/** «resets 3pm», «resets 3:30pm» → «15:00», «15:30»; null si no lo dice. */
+/** «resets 3pm», «resets 3:30pm» → «15:00», «15:30»; null si no lo dice (o es otro día). */
 function vuelveA(error) {
   const m = /resets\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*([ap])m/i.exec(String(error || ''));
   if (!m) return null;
@@ -51,10 +56,10 @@ function vuelveA(error) {
 /** Lo que se oye cuando tampoco hay suplente: qué pasa y hasta cuándo. */
 function excusa(error) {
   let porque = 'Claude no me contesta ahora mismo. Pruebe en unos minutos';
-  if (/limit/i.test(error)) {
+  if (/(?:hit|reached) your .{0,40}limit|usage limit reached|out of (?:extra usage|usage credits)|credit balance/i.test(error)) {
     const hora = vuelveA(error);
     porque = 'He agotado el cupo de Claude' + (hora ? ' y no vuelve hasta las ' + hora : ' por ahora');
-  } else if (/authenticat|oauth|login/i.test(error)) {
+  } else if (/authenticat|oauth|login|logged in/i.test(error)) {
     porque = 'La sesión de Claude en caja ha caducado; hay que entrar y hacer login';
   }
   return '🗣️ VOICE_RESPONSE: ' + porque + ', señor.';
@@ -65,7 +70,12 @@ function paraVoz(texto, primera) {
   const aviso = primera ? 'Claude está agotado, sigo con el suplente. ' : '';
   const t = String(texto || '').trim();
   if (/VOICE_RESPONSE:/.test(t)) return t.replace(/VOICE_RESPONSE:\s*/, () => 'VOICE_RESPONSE: ' + aviso);
-  return '🗣️ VOICE_RESPONSE: ' + aviso + t.replace(/\s+/g, ' ').slice(0, 400);
+  // Parche 65: sin la línea de voz, las demás marcas (✅ CONFIRMAR…) siguen en la suya: ni se
+  // leen en alto ni se pierden.
+  const marca = /^\s*(?:✅|📖|🎙|🔊|⏳|🎭|📞|🎯)/u;
+  const lineas = t.split('\n');
+  const dicho = lineas.filter((l) => !marca.test(l)).join(' ').replace(/\s+/g, ' ').trim().slice(0, 400);
+  return ['🗣️ VOICE_RESPONSE: ' + aviso + (dicho || 'De acuerdo.'), ...lineas.filter((l) => marca.test(l)).map((l) => l.trim())].join('\n');
 }
 
 /** El MCP del teléfono, del fichero que ya usa Claude en esta llamada; null si no está. */
@@ -120,11 +130,12 @@ function cupoLibre() {
 }
 
 /** Un turno de Codex: su texto, o lanza. */
-async function correr(prompt, { sistema, ficheroMcp, topeMs = TOPE_MS }) {
+async function correr(prompt, { sistema, ficheroMcp, topeMs = TOPE_MS, signal }) {
   const lista = await conocidas();
   const faltan = OBLIGATORIAS.filter((f) => !lista.has(f));
   if (faltan.length) throw new Error('no hay forma de quitarle la terminal a Codex (' + faltan.join(', ') + ')');
   if (!cupoLibre()) throw new Error('Codex ya ha hecho sus ' + MAX_DIA + ' turnos de hoy');
+  if (signal && signal.aborted) throw new Error('ya ha colgado');
   const mcp = mcpDe(ficheroMcp);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'respaldo-'));
   try {
@@ -138,6 +149,8 @@ async function correr(prompt, { sistema, ficheroMcp, topeMs = TOPE_MS }) {
         try { p.kill('SIGKILL'); } catch { /* ya muerto */ }
         if (error) mal(error); else bien(ultimo);
       }
+      // Parche 65: si cuelga, Codex no puede seguir y hacer algo que ya nadie espera.
+      if (signal) signal.addEventListener('abort', () => acabar(new Error('ha colgado')), { once: true });
       p.on('error', acabar);
       p.on('close', () => acabar(new Error('Codex salió sin terminar')));
       p.stdin.on('error', () => { /* lo cuenta el close */ });
@@ -169,10 +182,17 @@ async function correr(prompt, { sistema, ficheroMcp, topeMs = TOPE_MS }) {
 // Lo hablado en cada llamada (el suplente no tiene la sesión de Claude) y lo que ha
 // contestado él, que hay que contarle a Claude cuando vuelva.
 const llamadas = new Map();
+const MAX_LLAMADAS = 20;      // si nadie avisa de que ha colgado, se olvidan las más viejas
 const de = (callId) => {
+  while (!llamadas.has(callId) && llamadas.size >= MAX_LLAMADAS) llamadas.delete(llamadas.keys().next().value);
   if (!llamadas.has(callId)) llamadas.set(callId, { turnos: [], suplidos: [] });
   return llamadas.get(callId);
 };
+// Parche 65: visto con el Codex real: a «abre el garaje» contestaba «De acuerdo.» con un id inventado
+// («CONFIRMAR: garaje»), sin llamar a la herramienta, y no pasaba nada.
+const REGLA = '[Para hacer o proponer algo, llama SIEMPRE antes a su herramienta, también si hay que confirmarlo: '
+  + 'es ella quien lo propone. La línea ✅ CONFIRMAR se copia del `linea_para_la_llamada` que devuelva en este turno; '
+  + 'sin ese resultado, ni la pongas ni digas «De acuerdo.».]\n';
 const limpio = (t) => String(t || '').replace(/[[\]«»]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300);
 
 /** Claude ha contestado: se apunta, y lo suplido ya lo sabe. */
@@ -185,32 +205,50 @@ function apuntar(callId, dicho, respuesta) {
 
 function olvidar(callId) { llamadas.delete(callId); }
 
+// Parche 65: el Codex en marcha de cada sesión, para matarlo al colgar.
+const enMarcha = new Map();
+function cancelar(sid) {
+  const c = enMarcha.get(sid);
+  if (c) c.abort();
+}
+
+/** Lo que atendió el suplente y Claude aún no sabe, o ''. Se vacía cuando Claude contesta. */
+function contar(callId) {
+  const l = llamadas.get(callId);
+  if (!l || !l.suplidos.length) return '';
+  return '[Mientras no podías contestar, otro asistente atendió esto por ti: '
+    + l.suplidos.map((t) => '«' + t.dicho + '» → «' + t.respuesta + '»').join('; ')
+    + '. Ya está dicho y hecho: no lo repitas.]\n';
+}
+
 /**
  * El turno que Claude no ha podido contestar. Nunca lanza: sin suplente, dice qué pasa.
- * @returns {Promise<{response: string, contar: string|null}>} `contar`: lo que hay que decirle
- *   a Claude en su próximo turno, o null si no ha contestado nadie.
+ * `hasta`: la hora límite (la voice-app cuenta desde que preguntó, no desde que falla Claude).
+ * @returns {Promise<{response: string, hecho: boolean}>}
  */
-async function suplir({ callId, dicho, contexto = '', error, sistema, ficheroMcp }) {
-  if (!ACTIVO) return { response: excusa(error), contar: null };
+async function suplir({ callId, sid = callId, dicho, contexto = '', error, sistema, ficheroMcp, hasta }) {
+  if (!ACTIVO) return { response: excusa(error), hecho: false };
+  const control = new AbortController();
+  enMarcha.set(sid, control);
   const l = de(callId);
   const antes = l.turnos.map((t) => 'Él: ' + t.dicho + '\nTú: ' + t.respuesta).join('\n');
   try {
-    const texto = await correr(contexto + (antes ? '[Lo hablado en esta llamada]\n' + antes + '\n[Fin]\n\n' : '') + dicho,
-      { sistema, ficheroMcp });
+    const texto = await correr(contexto + (antes ? '[Lo hablado en esta llamada]\n' + antes + '\n[Fin]\n\n' : '') + REGLA + dicho,
+      { sistema, ficheroMcp, signal: control.signal, topeMs: hasta ? Math.max(1000, hasta - Date.now()) : TOPE_MS });
     const response = paraVoz(texto, !l.avisado);
     l.avisado = true;
     const turno = { dicho: limpio(dicho), respuesta: limpio(texto) };
     l.turnos = [...l.turnos, turno].slice(-MAX_TURNOS);
     l.suplidos = [...l.suplidos, turno].slice(-MAX_TURNOS);
-    return { response, contar: '[Mientras no podías contestar, otro asistente atendió esto por ti: '
-      + l.suplidos.map((t) => '«' + t.dicho + '» → «' + t.respuesta + '»').join('; ')
-      + '. Ya está dicho y hecho: no lo repitas.]\n' };
+    return { response, hecho: true };
   } catch (e) {
     console.warn('[RESPALDO] ' + e.message);
-    return { response: excusa(error), contar: null };
+    return { response: excusa(error), hecho: false };
+  } finally {
+    if (enMarcha.get(sid) === control) enMarcha.delete(sid);
   }
 }
 
 if (ACTIVO) conocidas();
 
-module.exports = { noPuede, vuelveA, excusa, paraVoz, argumentos, suplir, apuntar, olvidar, ACTIVO };
+module.exports = { noPuede, vuelveA, excusa, paraVoz, argumentos, suplir, apuntar, olvidar, contar, cancelar, ACTIVO };

@@ -1,5 +1,5 @@
 diff --git a/claude-api-server/server.js b/claude-api-server/server.js
-index c895444..f1dc6dc 100644
+index c895444..4a7069d 100644
 --- a/claude-api-server/server.js
 +++ b/claude-api-server/server.js
 @@ -24,6 +24,19 @@ const {
@@ -113,7 +113,17 @@ index c895444..f1dc6dc 100644
  
  function parseClaudeStdout(stdout) {
    // Claude Code CLI may output JSONL; when it does, extract the `result` message.
-@@ -144,13 +232,15 @@ function parseClaudeStdout(stdout) {
+@@ -136,7 +224,8 @@ function parseClaudeStdout(stdout) {
+       }
+     }
+ 
+-    if (!response) response = String(stdout || '').trim();
++    // Parche 65: con stream-json, sin `result` no hay nada que decir en voz alta.
++    if (!response && !/^\s*\{"type":/.test(String(stdout || ''))) response = String(stdout || '').trim();
+   } catch {
+     response = String(stdout || '').trim();
+   }
+@@ -144,13 +233,17 @@ function parseClaudeStdout(stdout) {
    return { response, sessionId };
  }
  
@@ -125,13 +135,24 @@ index c895444..f1dc6dc 100644
      '--dangerously-skip-permissions',
      '-p', fullPrompt,
 -    '--model', CLAUDE_MODEL
++    // Parche 65: así se sabe si ha usado una herramienta y por qué ha fallado.
++    '--output-format', 'stream-json', '--verbose',
 +    '--model', modelo || CLAUDE_MODEL,
 +    ...(flaca ? argsFlacos(callId) : []),
 +    ...(flaca ? argsEsfuerzo(modelo === CLAUDE_MODEL_PESADO ? CLAUDE_ESFUERZO_PESADO : CLAUDE_ESFUERZO) : [])
    ];
  
    if (callId) {
-@@ -189,6 +279,165 @@ function runClaudeOnce({ fullPrompt, callId, timestamp }) {
+@@ -168,7 +261,7 @@ function runClaudeOnce({ fullPrompt, callId, timestamp }) {
+     const claude = spawn('claude', args, {
+       stdio: ['pipe', 'pipe', 'pipe'],
+       shell: false,
+-      env: claudeEnv
++      env: { ...claudeEnv, CLAUDE_CODE_MAX_RETRIES: process.env.CLAUDE_CODE_MAX_RETRIES || '3' }
+     });
+ 
+     let stdout = '';
+@@ -189,6 +282,174 @@ function runClaudeOnce({ fullPrompt, callId, timestamp }) {
    });
  }
  
@@ -242,6 +263,15 @@ index c895444..f1dc6dc 100644
 +// Parche 61: sesión -> lo que Claude escribió después de un atajo y Mikel no oyó.
 +const sinOir = new Map();
 +
++// Parche 65: las que ya han colgado (las últimas): su turno a medias no se vuelve a pensar.
++const colgadas = new Set();
++function apuntarColgada(callId) {
++  colgadas.add(callId);
++  if (colgadas.size > 50) colgadas.delete(colgadas.values().next().value);
++}
++// La voice-app se cansa a los 30 s de haber preguntado.
++const SUPLENTE_HASTA_MS = parseInt(process.env.RESPALDO_HASTA_MS) || 26 * 1000;
++
 +function sesionDe(callId) { return conversa.get(callId) || callId; }
 +
 +async function contarPorTelefono(texto) {
@@ -297,7 +327,7 @@ index c895444..f1dc6dc 100644
  /**
   * Voice Context - Prepended to all voice queries
   *
-@@ -197,6 +446,18 @@ function runClaudeOnce({ fullPrompt, callId, timestamp }) {
+@@ -197,6 +458,18 @@ function runClaudeOnce({ fullPrompt, callId, timestamp }) {
   * - Output COMPLETED for status logging (12 words max)
   * - For Slack delivery requests: do the work, send to Slack, then acknowledge
   */
@@ -316,7 +346,7 @@ index c895444..f1dc6dc 100644
  const VOICE_CONTEXT = `[VOICE CALL CONTEXT]
  This query comes via voice call. You MUST include BOTH of these lines in your response:
  
-@@ -221,6 +482,24 @@ Example response:
+@@ -221,6 +494,39 @@ Example response:
  
  `;
  
@@ -338,10 +368,25 @@ index c895444..f1dc6dc 100644
 +// callId -> promesa que se cumple cuando el turno de precalentar ya está mandado.
 +const precalentando = new Map();
 +
++// Parche 64: descolgar con el backend reiniciándose. La sesión nacía sin herramientas ni
++// contexto y así seguía toda la llamada: el 2026-12-24 a las 16:48 le dijo a Mikel que no
++// tenía acceso a la casa, con el backend ya en pie desde hacía unos segundos. La sesión reconecta sola
++// (sesion-viva.js); aquí se la espera un poco y se le trae el contexto que le faltó.
++const HERRAMIENTAS_ESPERA_MS = parseInt(process.env.HERRAMIENTAS_ESPERA_MS) || 3000;
++const AVISO_SIN_HERRAMIENTAS = '[Tus herramientas no contestan ahora mismo: el servidor se está reiniciando. Si para esto te hacen falta, dile eso y que se lo mira en un minuto si se lo repite; no digas que no las tienes ni que lo haga él.] ';
++const sinContexto = new Set();
++
++/** Lo que va delante de la frase si la sesión nació coja; '' casi siempre. */
++async function ponerAlDia(viva, callId) {
++  if (!viva) return '';
++  if (!await viva.esperarHerramientas(HERRAMIENTAS_ESPERA_MS)) return AVISO_SIN_HERRAMIENTAS;
++  return sinContexto.delete(callId) ? contexto.pedir() : '';
++}
++
  // Middleware
  app.use(express.json());
  
-@@ -265,8 +544,11 @@ app.post('/ask', async (req, res) => {
+@@ -265,8 +571,11 @@ app.post('/ask', async (req, res) => {
      });
    }
  
@@ -354,7 +399,7 @@ index c895444..f1dc6dc 100644
  
    console.log(`[${timestamp}] QUERY: "${prompt.substring(0, 100)}..."`);
    console.log(`[${timestamp}] MODEL: ${CLAUDE_MODEL}`);
-@@ -280,33 +562,134 @@ app.post('/ask', async (req, res) => {
+@@ -280,33 +589,141 @@ app.post('/ask', async (req, res) => {
       * 2. VOICE_CONTEXT - general voice call instructions
       * 3. User's prompt - what they actually said
       */
@@ -403,15 +448,13 @@ index c895444..f1dc6dc 100644
 +      }
 +    }
 +    if (nueva) fullPrompt += await contexto.pedir();
-+    if (alEstrenar.has(sid)) {
-+      fullPrompt += alEstrenar.get(sid);
-+      alEstrenar.delete(sid);
-+    }
-+    if (sinOir.has(sid)) {
-+      fullPrompt += sinOir.get(sid);
-+      sinOir.delete(sid);
-+    }
-+    fullPrompt += horaAhora() + prompt;
++    else if (callId) fullPrompt += await ponerAlDia(viva, callId);
++    // Lo que no puede repetir (se está haciendo aparte) o no se oyó. Parche 65: el suplente
++    // también lo lee, y si Claude no puede, se le guarda para cuando vuelva.
++    const avisos = (alEstrenar.get(sid) || '') + (sinOir.get(sid) || '');
++    alEstrenar.delete(sid);
++    sinOir.delete(sid);
++    fullPrompt += avisos + respaldo.contar(callId) + horaAhora() + prompt;
 +    // Parche 57: la frase, al backend, antes de que Claude pueda usar nada con ella.
 +    if (callId) await avisarTurno(sid, prompt);
 +    // Parche 34: «piénsalo bien» va con Sonnet solo ese turno.
@@ -419,7 +462,25 @@ index c895444..f1dc6dc 100644
 +    const esAvisoSaliente = bitacora.apuntarConsulta(callId, prompt);
 +
 +    let response, sessionId, duration_ms;
++    let yaUsadas = false;      // si la sesión viva murió después de usar una herramienta
 +    let respondida = false;
++    let suplido = null;
++    // Parche 65: el turno que Claude no ha podido contestar, venga de la sesión viva o del
++    // proceso por turno. Si ya había usado una herramienta no se repite: se dice qué pasa.
++    const conSuplente = async (r) => {
++      if (!callId || !r.isError || r.cortado || !respaldo.noPuede(r.response, r.clase)) return r;
++      if (avisos && !colgadas.has(callId)) sinOir.set(sid, avisos + (sinOir.get(sid) || ''));
++      // El aviso de una llamada saliente no lo oye nadie: ni gasta un turno ni el «sigo con el suplente».
++      const s = r.usadas || esAvisoSaliente || colgadas.has(callId) ? { response: respaldo.excusa(r.response), hecho: false }
++        : await respaldo.suplir({
++          callId, sid, dicho: horaAhora() + prompt, error: r.response, sistema: FICHERO_SISTEMA, ficheroMcp: ficheroMcpLocal(sid),
++          contexto: cabecera(devicePrompt) + bitacora.contexto(callId) + await contexto.pedir() + avisos,
++          hasta: startTime + SUPLENTE_HASTA_MS,
++        });
++      suplido = s.hecho ? 'codex' : 'nadie';
++      console.warn(`[${new Date().toISOString()}] RESPALDO: ${s.hecho ? 'contesta Codex' : 'sin suplente'} (${Date.now() - startTime}ms)`);
++      return { response: s.response, sessionId: null, isError: false, duration_ms: Date.now() - startTime };
++    };
 +    if (viva) {
 +      try {
 +        if (pesado) {
@@ -434,12 +495,12 @@ index c895444..f1dc6dc 100644
 +            console.log(`[${new Date().toISOString()}] ATAJO: la vuelta entera habría sido ${entera}ms`);
 +            const falta = atajo.loQueFalta(dicho, final, despues);
 +            if (falta && sessions.has(sid)) {
-+              sinOir.set(sid, falta);
++              sinOir.set(sid, (sinOir.get(sid) || '') + falta);
 +              console.warn(`[${new Date().toISOString()}] ATAJO: Claude siguió con ${despues} herramientas más; se le dice en la frase siguiente`);
 +            }
 +          },
 +        } : {};
-+        const turno = viva.preguntar(fullPrompt, { ...(fondoMs ? { topeMs: TRABAJO_TOPE_MS } : {}), ...conAtajo });
++        const turno = viva.preguntar(fullPrompt, { rendirse: true, ...(fondoMs ? { topeMs: TRABAJO_TOPE_MS } : {}), ...conAtajo }).then(conSuplente);
 +        // Parche 59: si tarda, sigue aparte y se contesta ya.
 +        if (fondoMs && callId && !esAvisoSaliente && !await acabaAntes(turno, fondoMs)) {
 +          const trabajo = dejarAparte(callId, sid, turno, req.body.frase || prompt, timestamp);
@@ -456,25 +517,14 @@ index c895444..f1dc6dc 100644
 +        if (r.adelantada) console.log(`[${new Date().toISOString()}] ATAJO: contestado al acabar la herramienta (${duration_ms}ms)`);
 +        if (r.isError) {
 +          console.error(`[${new Date().toISOString()}] ERROR (sesión viva): ${r.response.substring(0, 500)}`);
-+          // Parche 63: que Claude no pueda no deja la llamada muda. Si ya había usado alguna
-+          // herramienta no se repite el turno: se dice qué pasa y ya.
-+          if (!r.cortado && respaldo.noPuede(r.response)) {
-+            const s = r.usadas ? { response: respaldo.excusa(r.response), contar: null } : await respaldo.suplir({
-+              callId, dicho: horaAhora() + prompt, error: r.response, sistema: FICHERO_SISTEMA, ficheroMcp: ficheroMcpLocal(sid),
-+              contexto: cabecera(devicePrompt) + bitacora.contexto(callId) + await contexto.pedir(),
-+            });
-+            if (s.contar) {
-+              sinOir.set(sid, s.contar);
-+              if (!esAvisoSaliente) bitacora.apuntarTurno(callId, prompt, s.response);
-+            }
-+            console.warn(`[${new Date().toISOString()}] RESPALDO: ${s.contar ? 'contesta Codex' : 'sin suplente'} (${Date.now() - startTime}ms)`);
-+            return res.json({ success: true, response: s.response, sessionId: null, duration_ms: Date.now() - startTime });
-+          }
 +          return res.json({ success: false, error: `Claude CLI failed: ${r.response}`, duration_ms });
 +        }
 +        ({ response, sessionId } = r);
 +        respondida = true;
 +      } catch (e) {
++        // Parche 65: si ha colgado, otro proceso haría lo que ya nadie espera.
++        if (colgadas.has(callId)) return res.json({ success: false, error: 'ya ha colgado', duration_ms: Date.now() - startTime });
++        yaUsadas = Boolean(e.usadas);
 +        // La sesión está en disco: el camino viejo la retoma con --resume.
 +        console.warn(`[${new Date().toISOString()}] SESION-VIVA: falló (${e.message}); vuelvo a un proceso por turno`);
 +      }
@@ -488,10 +538,12 @@ index c895444..f1dc6dc 100644
 +        console.error(`[${new Date().toISOString()}] ERROR: Claude CLI exited with code ${r.code}`);
 +        console.error(`STDERR: ${r.stderr}`);
 +        console.error(`STDOUT: ${r.stdout.substring(0, 500)}`);
-+        const errorMsg = r.stderr || r.stdout || `Exit code ${r.code}`;
-+        return res.json({ success: false, error: `Claude CLI failed: ${errorMsg}`, duration_ms });
-+      }
-+      ({ response, sessionId } = parseClaudeStdout(r.stdout));
++        const errorMsg = parseClaudeStdout(r.stdout).response || r.stderr || `Exit code ${r.code}`;
++        const s = await conSuplente({ isError: true, response: errorMsg, usadas: yaUsadas || /"type":"tool_use"/.test(r.stdout),
++          clase: (/"error":"([a-z_]+)"/.exec(r.stdout) || [])[1] });
++        if (s.isError) return res.json({ success: false, error: `Claude CLI failed: ${errorMsg}`, duration_ms });
++        ({ response, sessionId, duration_ms } = s);
++      } else ({ response, sessionId } = parseClaudeStdout(r.stdout));
 +    }
  
      if (sessionId && callId) {
@@ -502,12 +554,12 @@ index c895444..f1dc6dc 100644
      }
  
      console.log(`[${new Date().toISOString()}] RESPONSE (${duration_ms}ms): "${response.substring(0, 100)}..."`);
-+    if (callId && !esAvisoSaliente) bitacora.apuntarTurno(callId, prompt, response);
-+    respaldo.apuntar(callId, prompt, response);
++    if (callId && !esAvisoSaliente && suplido !== 'nadie') bitacora.apuntarTurno(callId, prompt, response);
++    if (!suplido && !colgadas.has(callId)) respaldo.apuntar(callId, prompt, response);
  
      res.json({ success: true, response, sessionId, duration_ms });
  
-@@ -389,7 +772,7 @@ app.post('/ask-structured', async (req, res) => {
+@@ -389,7 +806,7 @@ app.post('/ask-structured', async (req, res) => {
  
      for (let attempt = 0; attempt <= retries; attempt++) {
        attemptsMade = attempt + 1;
@@ -516,13 +568,15 @@ index c895444..f1dc6dc 100644
        totalDuration += duration_ms;
  
        if (code !== 0) {
-@@ -472,11 +855,146 @@ app.post('/end-session', (req, res) => {
+@@ -472,14 +889,160 @@ app.post('/end-session', (req, res) => {
    const { callId } = req.body;
    const timestamp = new Date().toISOString();
  
 +  // Parche 59: lo que siga en marcha acaba, y se lo cuenta el backend. La sesión original
 +  // puede ser justo la que está trabajando: esa se cierra sola al terminar.
 +  if (callId) {
++    apuntarColgada(callId);
++    respaldo.cancelar(sesionDe(callId));
 +    respaldo.olvidar(callId);
 +    const mudada = conversa.get(callId);
 +    conversa.delete(callId);
@@ -537,6 +591,7 @@ index c895444..f1dc6dc 100644
 +  }
 +
 +  sinOir.delete(callId);
++  sinContexto.delete(callId);
    if (callId && sessions.has(callId)) {
      sessions.delete(callId);
      console.log(`[${timestamp}] SESSION ENDED: ${callId}`);
@@ -548,9 +603,9 @@ index c895444..f1dc6dc 100644
 +    console.log(`[${timestamp}] SESION-VIVA cerrada: ${callId}`);
 +  }
 +  borrarMcpLlamada(callId);
-+
-+  res.json({ success: true });
-+});
+ 
+   res.json({ success: true });
+ });
  
 +/**
 + * POST /precalentar (parche 27)
@@ -583,7 +638,9 @@ index c895444..f1dc6dc 100644
 +  const t0 = Date.now();
 +  let turno = null;
 +  const enviado = (async () => {
-+    const fullPrompt = cabecera(devicePrompt) + bitacora.contexto(callId) + (await contexto.pedir()) + AVISO_PRECALENTAR;
++    const mirado = await contexto.pedir();
++    if (!mirado) sinContexto.add(callId);
++    const fullPrompt = cabecera(devicePrompt) + bitacora.contexto(callId) + mirado + AVISO_PRECALENTAR;
 +    turno = viva.preguntar(fullPrompt);
 +  })();
 +  const estado = { enviado, hecho: false, cortado: false };
@@ -634,7 +691,13 @@ index c895444..f1dc6dc 100644
 +    'Él sigue hablando con otra copia de ti; cuando acabes se lo diremos de viva voz. Contesta con una sola línea ' +
 +    'VOICE_RESPONSE con el resultado, en menos de 50 palabras y sin «señor, ya lo tengo» delante. No pongas ' +
 +    '⏳ APARTE.] ' + String(encargo).slice(0, 1500);
-+  const trabajo = trabajos.nuevo(callId, viva.preguntar(texto, { topeMs: TRABAJO_TOPE_MS }).then((r) => {
++  const trabajo = trabajos.nuevo(callId, viva.preguntar(texto, { topeMs: TRABAJO_TOPE_MS, rendirse: true }).then(async (r) => {
++    // Parche 65: lo que se hace aparte también tiene suplente, si Claude no había empezado.
++    if (r.isError && !r.usadas && respaldo.noPuede(r.response, r.clase)) {
++      const s = await respaldo.suplir({ callId, sid: id, dicho: texto, error: r.response, sistema: FICHERO_SISTEMA,
++        ficheroMcp: ficheroMcpLocal(id), contexto: await contexto.pedir(), hasta: Date.now() + 120000 });
++      if (s.hecho) r = { ...r, isError: false, response: s.response };
++    }
 +    if (r.isError) throw new Error(r.response.slice(0, 200));
 +    bitacora.apuntarTurno(callId, '(aparte) ' + encargo, r.response);
 +    return r.response;
@@ -660,10 +723,13 @@ index c895444..f1dc6dc 100644
 + */
 +app.post('/bitacora', (req, res) => {
 +  bitacora.apuntarSaliente(req.body);
-   res.json({ success: true });
- });
- 
-@@ -503,17 +1021,22 @@ app.get('/', (req, res) => {
++  res.json({ success: true });
++});
++
+ /**
+  * GET /health
+  * Health check endpoint
+@@ -503,17 +1066,22 @@ app.get('/', (req, res) => {
      endpoints: {
        'POST /ask': 'Send a prompt to Claude',
        'POST /ask-structured': 'Send a prompt and return validated JSON (n8n)',

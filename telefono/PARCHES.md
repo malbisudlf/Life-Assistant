@@ -2886,7 +2886,7 @@ herramientas y la siguiente ya las tiene. Tampoco las llamadas a terceros.
 con el Claude Code de verdad (2.1.358) y un MCP de prueba que nace caído y vuelve a los 5 s: reconecta
 y usa la herramienta. Falta verlo en una llamada.
 
-**SIN APLICAR.** Va encima del 63 y solo toca el puente, sin llamadas en curso:
+**Aplicado en caja el 2026-12-25** (`.bak-p64`). Va encima del 63 y solo toca el puente, sin llamadas en curso:
 
 ```bash
 P=~/stack/Life-Assistant/telefono      # tras el git pull
@@ -2898,9 +2898,9 @@ journalctl -u claude-phone-api --since today | grep -i herramientas
 Después, la foto (`telefono/claude-phone/exportar.sh`). Vuelta atrás: `patch -R -p1` del mismo `.diff`
 y reiniciar.
 
-## El parche 65: el suplente, también con la API caída y al colgar (2026-12-25) — SIN APLICAR
+## El parche 65: el suplente, también con la API caída y al colgar (2026-12-25)
 
-Va encima del 63 y del 64 (la reconexión del MCP), en ese orden.
+**Aplicado en caja el 2026-12-25** (`.bak-p65`), encima del 63 y del 64 (la reconexión del MCP), en ese orden.
 
 - **La API caída no estaba cubierta.** Con un 429, 500 o 529, Claude Code 2.1.358 reintenta diez
   veces: a los 45 s seguía sin dar error, así que el 63 no llegaba a saltar. Ahora, al tercer aviso de
