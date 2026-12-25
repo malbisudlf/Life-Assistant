@@ -35192,8 +35192,30 @@ def _j_guardar_idea(texto: str) -> dict:
     texto = str(texto or "").strip()[:2000]
     if not texto:
         return {"ok": False, "motivo": "El texto está vacío"}
-    idea = save_idea(texto, extract_idea_from_text(texto))
-    return {"ok": True, "titulo": idea.get("key")}
+    # Primero se guarda tal cual y luego se le pone título: la extracción es una vuelta entera
+    # del modelo y por teléfono eran 2,5 s de silencio (2026-12). Y si el modelo falla, la
+    # idea ya está guardada; antes se perdía con él.
+    idea = save_idea(texto, {})
+    if re.match(_UUID_PATTERN, str(idea.get("id") or "")):
+        threading.Thread(target=contextvars.copy_context().run, args=(_idea_titular, str(idea["id"]), texto),
+                         daemon=True).start()
+    return {"ok": True}
+
+
+def _idea_titular(idea_id: str, texto: str) -> None:
+    """Le pone título, categoría y resumen a una idea ya guardada. Si falla, se queda tal cual."""
+    try:
+        sacado = extract_idea_from_text(texto)
+        campos = {c: str(sacado[c])[:tope] for c, tope in (("key", 100), ("full_text", 2000), ("tag", 50))
+                  if sacado.get(c)}
+        if not campos:
+            return
+        r = http.patch(f"{SUPABASE_URL}/rest/v1/ideas?id=eq.{idea_id}",
+                       headers={**supabase_headers(), "Prefer": "return=minimal"}, json=campos)
+        if r.status_code >= 300:
+            raise RuntimeError(f"HTTP {r.status_code}")
+    except Exception as e:   # noqa: BLE001 — la idea ya está guardada
+        logger.warning("Ideas: guardada sin título del modelo (%s)", type(e).__name__)
 
 
 def _despertar_agente() -> str:
