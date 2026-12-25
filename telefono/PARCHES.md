@@ -2825,6 +2825,44 @@ Vuelta atrás: `docker tag claude-phone-voice-app:antes-p62 claude-phone-voice-a
 `~/.claude-phone` `docker compose up -d --no-build voice-app`; y `patch -R -p1` del mismo `.diff`
 en `~/.claude-phone-cli`, para que la siguiente reconstrucción no lo devuelva.
 
+## El parche 63: el suplente, con Claude agotado (2026-12-25)
+
+El 24 a las 12:57 el puente recibió «You've hit your 5-hour limit · resets 3pm», y lo que oyó Mikel
+fue «me ha fallado algo al pensar la respuesta». El chat escrito tiene a Codex de respaldo desde
+noviembre; la llamada no tenía a nadie.
+
+**Qué hace** (`claude-api-server/respaldo.js`). Si Claude contesta que no puede (cupo agotado,
+sesión caducada, API caída), ese turno lo piensa Codex con la suscripción de ChatGPT, y la primera
+vez lo avisa: «Claude está agotado, sigo con el suplente». Si tampoco puede, se oye qué pasa y hasta
+cuándo («no vuelve hasta las 15:00»). Cada turno prueba antes con Claude, que falla al momento: en
+cuanto vuelve, contesta él, y se le cuenta lo que atendió el otro.
+
+**Los mismos frenos.** El mismo MCP del teléfono con su `?llamada=`, así que el «sí» y la frontera de
+lo ajeno los sigue poniendo el backend. Codex va sin terminal ni web; si su versión no deja quitarle
+la terminal, no hay suplente, y algo fuera de la lista blanca corta el turno. Si Claude ya había
+usado una herramienta en ese turno, no se repite: solo se dice qué pasa.
+
+**Medido en caja** con el Codex de verdad (`gpt-6-luna`), una vez cada una: una frase suelta, 3,8 s;
+preguntando la agenda, 6,7 s. Tope 24 s. Falta oírlo en una llamada real, y no se ha probado con el
+Codex real una acción que pida confirmación.
+
+**No cubre** el camino viejo (`claude -p` por turno, cuando la sesión viva ha muerto) ni las
+llamadas a terceros.
+
+**Tests:** `claude-api-server/test/parche63.test.js` (5; con los demás del puente, 34).
+
+**Aplicado en caja el 2026-12-25** (`.bak-p63`). Solo toca el puente, sin llamadas en curso:
+
+```bash
+P=~/stack/Life-Assistant/telefono      # tras el git pull
+cd ~/.claude-phone-cli && patch -p1 --dry-run < $P/parche-63.diff && patch -p1 -b -z .bak-p63 < $P/parche-63.diff
+sudo systemctl restart claude-phone-api      # o matar el PID de claude-api-server/server.js
+journalctl -u claude-phone-api --since today | grep RESPALDO
+```
+
+Después, la foto (`telefono/claude-phone/exportar.sh`). Vuelta atrás: `RESPALDO_CODEX=0` en el
+servicio (queda solo la explicación hablada), o `patch -R -p1` del mismo `.diff` y reiniciar.
+
 ## Parakeet afinado solo en español: medido y DESCARTADO tal cual (2026-12-24)
 
 **Veredicto del banco, a 4 bits y con el código de `veloz`: no se pone.** Oye muchos más síes, pero también

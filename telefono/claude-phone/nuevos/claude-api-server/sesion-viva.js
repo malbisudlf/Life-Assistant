@@ -132,6 +132,9 @@ function crear({ args, env, cwd, bin }) {
         continue;
       }
       if (evento.type !== 'result') {
+        // Parche 63: si ya ha tocado algo, nadie puede repetir el turno por él.
+        if (pendientes.length && evento.type === 'assistant' && evento.message && Array.isArray(evento.message.content)
+            && evento.message.content.some(function (c) { return c.type === 'tool_use'; })) pendientes[0].usadas = true;
         if (pendientes.length) mirarAtajo(pendientes[0], evento);
         continue;
       }
@@ -151,6 +154,7 @@ function crear({ args, env, cwd, bin }) {
         sessionId: evento.session_id || null,
         isError: Boolean(evento.is_error),
         cortado: Boolean(p.cortar),
+        usadas: Boolean(p.usadas),
         duration_ms: Date.now() - p.enviado,
       });
     }

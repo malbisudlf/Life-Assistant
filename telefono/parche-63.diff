@@ -1,0 +1,429 @@
+diff --git a/claude-api-server/respaldo.js b/claude-api-server/respaldo.js
+new file mode 100644
+index 0000000..ee664a0
+--- /dev/null
++++ b/claude-api-server/respaldo.js
+@@ -0,0 +1,216 @@
++/**
++ * Parche 63: el suplente. Si Claude no puede pensar (se acabó el cupo de 5 horas, la sesión
++ * caducó, la API está caída), el turno de la llamada lo piensa Codex con la suscripción de
++ * ChatGPT, como ya hacía el chat escrito (chat/jarvis_claude.py, «El respaldo»).
++ *
++ * Visto el 2026-12-24 a las 12:57: «You've hit your 5-hour limit · resets 3pm», y lo único que
++ * oyó Mikel fue «me ha fallado algo al pensar la respuesta».
++ *
++ * Las reglas son las de la llamada, no otras: el MISMO MCP del teléfono con su `?llamada=`, así
++ * que el backend aplica los mismos frenos y el mismo «sí»; sin terminal (si esta versión de
++ * Codex no sabe quitársela, no hay suplente), y cualquier cosa fuera de la lista blanca corta
++ * el turno. Se apaga con RESPALDO_CODEX=0.
++ */
++'use strict';
++
++const { spawn, execFile } = require('child_process');
++const fs = require('fs');
++const os = require('os');
++const path = require('path');
++
++const ACTIVO = process.env.RESPALDO_CODEX !== '0';
++const BIN = process.env.CODEX_BIN || path.join(os.homedir(), '.local', 'bin', 'codex');
++const MODELO = process.env.RESPALDO_CODEX_MODELO ?? 'gpt-6-luna';      // el del chat (JARVIS_CODEX_MODELO)
++// La voice-app se cansa a los 30 s: antes de eso hay que haber dicho algo.
++const TOPE_MS = parseInt(process.env.RESPALDO_TOPE_MS) || 24 * 1000;
++const MAX_DIA = parseInt(process.env.RESPALDO_MAX_DIA) || 60;
++const MAX_TURNOS = 8;
++
++const OBLIGATORIAS = ['shell_tool', 'unified_exec'];
++// Las mismas que apaga el chat. `code_mode_host` se queda: sin él, el MCP es inalcanzable.
++const APAGAR = [...OBLIGATORIAS, 'apps', 'plugins', 'browser_use', 'browser_use_external', 'computer_use',
++  'image_generation', 'view_image', 'multi_agent', 'multi_agent_v2', 'hooks', 'goals', 'memories',
++  'skill_search', 'tool_suggest', 'in_app_browser', 'in_app_local_automation',
++  'skill_mcp_dependency_install', 'remote_plugin', 'sleep_tool'];
++const PERMITIDOS = new Set(['agent_message', 'assistant_message', 'reasoning', 'mcp_tool_call', 'error', 'todo_list']);
++
++/** Si el error es de que Claude no puede, y no de lo que se le ha pedido. */
++function noPuede(error) {
++  return /hit your .{0,30}limit|usage limit|limit reached|rate.?limit|overloaded|authenticat|oauth|\/login|API Error: 5\d\d/i
++    .test(String(error || ''));
++}
++
++/** «resets 3pm», «resets 3:30pm» → «15:00», «15:30»; null si no lo dice. */
++function vuelveA(error) {
++  const m = /resets\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*([ap])m/i.exec(String(error || ''));
++  if (!m) return null;
++  const h = (parseInt(m[1]) % 12) + (m[3].toLowerCase() === 'p' ? 12 : 0);
++  return h + ':' + (m[2] || '00');
++}
++
++/** Lo que se oye cuando tampoco hay suplente: qué pasa y hasta cuándo. */
++function excusa(error) {
++  let porque = 'Claude no me contesta ahora mismo. Pruebe en unos minutos';
++  if (/limit/i.test(error)) {
++    const hora = vuelveA(error);
++    porque = 'He agotado el cupo de Claude' + (hora ? ' y no vuelve hasta las ' + hora : ' por ahora');
++  } else if (/authenticat|oauth|login/i.test(error)) {
++    porque = 'La sesión de Claude en caja ha caducado; hay que entrar y hacer login';
++  }
++  return '🗣️ VOICE_RESPONSE: ' + porque + ', señor.';
++}
++
++/** La respuesta de Codex, con la línea que se oye; la primera vez avisa de quién contesta. */
++function paraVoz(texto, primera) {
++  const aviso = primera ? 'Claude está agotado, sigo con el suplente. ' : '';
++  const t = String(texto || '').trim();
++  if (/VOICE_RESPONSE:/.test(t)) return t.replace(/VOICE_RESPONSE:\s*/, () => 'VOICE_RESPONSE: ' + aviso);
++  return '🗣️ VOICE_RESPONSE: ' + aviso + t.replace(/\s+/g, ' ').slice(0, 400);
++}
++
++/** El MCP del teléfono, del fichero que ya usa Claude en esta llamada; null si no está. */
++function mcpDe(fichero) {
++  try {
++    for (const s of Object.values(JSON.parse(fs.readFileSync(fichero, 'utf8')).mcpServers || {})) {
++      const auth = (s.headers || {}).Authorization || '';
++      if (/\/mcp\/telefono/.test(s.url || '') && auth.startsWith('Bearer ')) return { url: s.url, token: auth.slice(7) };
++    }
++  } catch { /* sin él, sin herramientas */ }
++  return null;
++}
++
++function argumentos({ sistema, dir, mcp, conocidas }) {
++  const args = ['exec', '--json', '--ephemeral', '--skip-git-repo-check', '--ignore-user-config', '--ignore-rules',
++    '--sandbox', 'read-only', '-C', dir,
++    '-c', 'approval_policy="never"', '-c', `model_instructions_file=${JSON.stringify(sistema)}`,
++    '-c', 'project_doc_max_bytes=0', '-c', 'history.persistence="none"', '-c', 'web_search="disabled"',
++    '-c', 'model_reasoning_effort="low"'];
++  for (const f of mcp ? APAGAR : [...APAGAR, 'code_mode_host']) {
++    if (OBLIGATORIAS.includes(f) || conocidas.has(f)) args.push('--disable', f);
++  }
++  if (mcp) {
++    args.push('-c', `mcp_servers.jarvis.url=${JSON.stringify(mcp.url)}`,
++      '-c', 'mcp_servers.jarvis.bearer_token_env_var="RESPALDO_MCP_TOKEN"',
++      '-c', 'mcp_servers.jarvis.default_tools_approval_mode="approve"',
++      '-c', 'mcp_servers.jarvis.tool_timeout_sec=20');
++  }
++  if (MODELO) args.push('-m', MODELO);
++  return [...args, '-'];
++}
++
++let funciones = null;
++function conocidas() {
++  if (!funciones) {
++    funciones = new Promise((bien) => {
++      execFile(BIN, ['features', 'list'], { timeout: 15000 }, (e, salida) => {
++        const s = new Set(String(salida || '').split('\n').map((l) => l.trim().split(/\s+/)[0]).filter(Boolean));
++        if (e) funciones = null;       // que un tropiezo al arrancar no lo deje fuera para siempre
++        bien(s);
++      });
++    });
++  }
++  return funciones;
++}
++
++let dia = '', usados = 0;
++function cupoLibre() {
++  const hoy = new Date().toDateString();
++  if (hoy !== dia) { dia = hoy; usados = 0; }
++  return ++usados <= MAX_DIA;
++}
++
++/** Un turno de Codex: su texto, o lanza. */
++async function correr(prompt, { sistema, ficheroMcp, topeMs = TOPE_MS }) {
++  const lista = await conocidas();
++  const faltan = OBLIGATORIAS.filter((f) => !lista.has(f));
++  if (faltan.length) throw new Error('no hay forma de quitarle la terminal a Codex (' + faltan.join(', ') + ')');
++  if (!cupoLibre()) throw new Error('Codex ya ha hecho sus ' + MAX_DIA + ' turnos de hoy');
++  const mcp = mcpDe(ficheroMcp);
++  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'respaldo-'));
++  try {
++    return await new Promise((bien, mal) => {
++      const env = { ...process.env, CODEX_DISABLE_TELEMETRY: '1', NO_COLOR: '1', ...(mcp ? { RESPALDO_MCP_TOKEN: mcp.token } : {}) };
++      const p = spawn(BIN, argumentos({ sistema, dir, mcp, conocidas: lista }), { stdio: ['pipe', 'pipe', 'ignore'], env, cwd: dir });
++      let buffer = '', ultimo = '';
++      const reloj = setTimeout(() => acabar(new Error('Codex no contestó en ' + topeMs + ' ms')), topeMs);
++      function acabar(error) {
++        clearTimeout(reloj);
++        try { p.kill('SIGKILL'); } catch { /* ya muerto */ }
++        if (error) mal(error); else bien(ultimo);
++      }
++      p.on('error', acabar);
++      p.on('close', () => acabar(new Error('Codex salió sin terminar')));
++      p.stdin.on('error', () => { /* lo cuenta el close */ });
++      p.stdout.on('data', (trozo) => {
++        buffer += trozo;
++        let i;
++        while ((i = buffer.indexOf('\n')) >= 0) {
++          const linea = buffer.slice(0, i);
++          buffer = buffer.slice(i + 1);
++          let d;
++          try { d = JSON.parse(linea); } catch { continue; }
++          const item = (d && d.item) || {};
++          const clase = item.type || item.item_type;
++          if (clase && !PERMITIDOS.has(clase)) return acabar(new Error('Codex intentó usar ' + clase));
++          if (d.type === 'item.completed' && /^(agent|assistant)_message$/.test(clase)) ultimo = String(item.text || '').trim() || ultimo;
++          else if (d.type === 'turn.completed') return acabar(ultimo ? null : new Error('Codex no dijo nada'));
++          else if (d.type === 'turn.failed' || d.type === 'error') {
++            return acabar(new Error(String((d.error && d.error.message) || d.message || 'Codex falló').slice(0, 300)));
++          }
++        }
++      });
++      p.stdin.end(prompt);
++    });
++  } finally {
++    fs.rmSync(dir, { recursive: true, force: true });
++  }
++}
++
++// Lo hablado en cada llamada (el suplente no tiene la sesión de Claude) y lo que ha
++// contestado él, que hay que contarle a Claude cuando vuelva.
++const llamadas = new Map();
++const de = (callId) => {
++  if (!llamadas.has(callId)) llamadas.set(callId, { turnos: [], suplidos: [] });
++  return llamadas.get(callId);
++};
++const limpio = (t) => String(t || '').replace(/[[\]«»]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300);
++
++/** Claude ha contestado: se apunta, y lo suplido ya lo sabe. */
++function apuntar(callId, dicho, respuesta) {
++  if (!ACTIVO || !callId) return;
++  const l = de(callId);
++  l.turnos = [...l.turnos, { dicho: limpio(dicho), respuesta: limpio(respuesta) }].slice(-MAX_TURNOS);
++  l.suplidos = [];
++}
++
++function olvidar(callId) { llamadas.delete(callId); }
++
++/**
++ * El turno que Claude no ha podido contestar. Nunca lanza: sin suplente, dice qué pasa.
++ * @returns {Promise<{response: string, contar: string|null}>} `contar`: lo que hay que decirle
++ *   a Claude en su próximo turno, o null si no ha contestado nadie.
++ */
++async function suplir({ callId, dicho, contexto = '', error, sistema, ficheroMcp }) {
++  if (!ACTIVO) return { response: excusa(error), contar: null };
++  const l = de(callId);
++  const antes = l.turnos.map((t) => 'Él: ' + t.dicho + '\nTú: ' + t.respuesta).join('\n');
++  try {
++    const texto = await correr(contexto + (antes ? '[Lo hablado en esta llamada]\n' + antes + '\n[Fin]\n\n' : '') + dicho,
++      { sistema, ficheroMcp });
++    const response = paraVoz(texto, !l.avisado);
++    l.avisado = true;
++    const turno = { dicho: limpio(dicho), respuesta: limpio(texto) };
++    l.turnos = [...l.turnos, turno].slice(-MAX_TURNOS);
++    l.suplidos = [...l.suplidos, turno].slice(-MAX_TURNOS);
++    return { response, contar: '[Mientras no podías contestar, otro asistente atendió esto por ti: '
++      + l.suplidos.map((t) => '«' + t.dicho + '» → «' + t.respuesta + '»').join('; ')
++      + '. Ya está dicho y hecho: no lo repitas.]\n' };
++  } catch (e) {
++    console.warn('[RESPALDO] ' + e.message);
++    return { response: excusa(error), contar: null };
++  }
++}
++
++if (ACTIVO) conocidas();
++
++module.exports = { noPuede, vuelveA, excusa, paraVoz, argumentos, suplir, apuntar, olvidar, ACTIVO };
+diff --git a/claude-api-server/server.js b/claude-api-server/server.js
+index 112f0ba..f1dc6dc 100644
+--- a/claude-api-server/server.js
++++ b/claude-api-server/server.js
+@@ -32,6 +32,8 @@ const contexto = require('./contexto');
+ const { Trabajos } = require('./trabajos');
+ // Parche 61: contestar al acabar la herramienta, sin la segunda vuelta de Claude.
+ const atajo = require('./atajo');
++// Parche 63: quién contesta si Claude no puede (el cupo agotado, la sesión caducada).
++const respaldo = require('./respaldo');
+ const { randomUUID } = require('crypto');
+ const SESION_VIVA = process.env.SESION_VIVA !== '0';
+ const SESION_VIVA_MAX = parseInt(process.env.SESION_VIVA_MAX) || 6;
+@@ -643,6 +645,20 @@ app.post('/ask', async (req, res) => {
+         if (r.adelantada) console.log(`[${new Date().toISOString()}] ATAJO: contestado al acabar la herramienta (${duration_ms}ms)`);
+         if (r.isError) {
+           console.error(`[${new Date().toISOString()}] ERROR (sesión viva): ${r.response.substring(0, 500)}`);
++          // Parche 63: que Claude no pueda no deja la llamada muda. Si ya había usado alguna
++          // herramienta no se repite el turno: se dice qué pasa y ya.
++          if (!r.cortado && respaldo.noPuede(r.response)) {
++            const s = r.usadas ? { response: respaldo.excusa(r.response), contar: null } : await respaldo.suplir({
++              callId, dicho: horaAhora() + prompt, error: r.response, sistema: FICHERO_SISTEMA, ficheroMcp: ficheroMcpLocal(sid),
++              contexto: cabecera(devicePrompt) + bitacora.contexto(callId) + await contexto.pedir(),
++            });
++            if (s.contar) {
++              sinOir.set(sid, s.contar);
++              if (!esAvisoSaliente) bitacora.apuntarTurno(callId, prompt, s.response);
++            }
++            console.warn(`[${new Date().toISOString()}] RESPALDO: ${s.contar ? 'contesta Codex' : 'sin suplente'} (${Date.now() - startTime}ms)`);
++            return res.json({ success: true, response: s.response, sessionId: null, duration_ms: Date.now() - startTime });
++          }
+           return res.json({ success: false, error: `Claude CLI failed: ${r.response}`, duration_ms });
+         }
+         ({ response, sessionId } = r);
+@@ -673,6 +689,7 @@ app.post('/ask', async (req, res) => {
+ 
+     console.log(`[${new Date().toISOString()}] RESPONSE (${duration_ms}ms): "${response.substring(0, 100)}..."`);
+     if (callId && !esAvisoSaliente) bitacora.apuntarTurno(callId, prompt, response);
++    respaldo.apuntar(callId, prompt, response);
+ 
+     res.json({ success: true, response, sessionId, duration_ms });
+ 
+@@ -841,6 +858,7 @@ app.post('/end-session', (req, res) => {
+   // Parche 59: lo que siga en marcha acaba, y se lo cuenta el backend. La sesión original
+   // puede ser justo la que está trabajando: esa se cierra sola al terminar.
+   if (callId) {
++    respaldo.olvidar(callId);
+     const mudada = conversa.get(callId);
+     conversa.delete(callId);
+     if (mudada) {
+diff --git a/claude-api-server/sesion-viva.js b/claude-api-server/sesion-viva.js
+index c6fba7e..53b2d21 100644
+--- a/claude-api-server/sesion-viva.js
++++ b/claude-api-server/sesion-viva.js
+@@ -132,6 +132,9 @@ function crear({ args, env, cwd, bin }) {
+         continue;
+       }
+       if (evento.type !== 'result') {
++        // Parche 63: si ya ha tocado algo, nadie puede repetir el turno por él.
++        if (pendientes.length && evento.type === 'assistant' && evento.message && Array.isArray(evento.message.content)
++            && evento.message.content.some(function (c) { return c.type === 'tool_use'; })) pendientes[0].usadas = true;
+         if (pendientes.length) mirarAtajo(pendientes[0], evento);
+         continue;
+       }
+@@ -151,6 +154,7 @@ function crear({ args, env, cwd, bin }) {
+         sessionId: evento.session_id || null,
+         isError: Boolean(evento.is_error),
+         cortado: Boolean(p.cortar),
++        usadas: Boolean(p.usadas),
+         duration_ms: Date.now() - p.enviado,
+       });
+     }
+diff --git a/claude-api-server/test/parche63.test.js b/claude-api-server/test/parche63.test.js
+new file mode 100644
+index 0000000..97bfa21
+--- /dev/null
++++ b/claude-api-server/test/parche63.test.js
+@@ -0,0 +1,129 @@
++/**
++ * Parche 63: con Claude agotado, el turno lo contesta Codex con el MCP de la llamada; sin él,
++ * se oye qué pasa y hasta cuándo. `node --test test/parche63.test.js` desde claude-api-server/,
++ * en Linux y sin red: Claude y Codex son falsos.
++ */
++'use strict';
++
++const test = require('node:test');
++const assert = require('node:assert');
++const fs = require('node:fs');
++const net = require('node:net');
++const os = require('node:os');
++const path = require('node:path');
++const { spawn } = require('node:child_process');
++const respaldo = require('../respaldo');
++
++const RAIZ = path.join(__dirname, '..');
++const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'parche63-'));
++test.after(() => fs.rmSync(dir, { recursive: true, force: true }));
++const LIMITE = "You've hit your 5-hour limit · resets 3pm (Europe/Madrid)";
++
++test('noPuede, vuelveA, excusa y paraVoz', () => {
++  assert.ok(respaldo.noPuede(LIMITE));
++  assert.ok(respaldo.noPuede('API Error: 529 overloaded_error'));
++  assert.ok(!respaldo.noPuede('No conversation found with session ID'));
++  assert.strictEqual(respaldo.vuelveA(LIMITE), '15:00');
++  assert.strictEqual(respaldo.vuelveA('resets 12:30am'), '0:30');
++  assert.strictEqual(respaldo.vuelveA('resets 12pm'), '12:00');
++  assert.strictEqual(respaldo.vuelveA('nada'), null);
++  assert.match(respaldo.excusa(LIMITE), /VOICE_RESPONSE: He agotado el cupo de Claude y no vuelve hasta las 15:00, señor\./);
++  assert.strictEqual(respaldo.paraVoz('🗣️ VOICE_RESPONSE: Son $& las tres.\n✅ CONFIRMAR: x', false), '🗣️ VOICE_RESPONSE: Son $& las tres.\n✅ CONFIRMAR: x');
++  assert.match(respaldo.paraVoz('hola\nseñor', true), /^🗣️ VOICE_RESPONSE: Claude está agotado, .*hola señor$/);
++});
++
++test('Codex va sin terminal, sin web y con el MCP que se le da', () => {
++  const a = respaldo.argumentos({ sistema: '/s.md', dir: '/d', mcp: { url: 'http://x/mcp/telefono?llamada=c1' }, conocidas: new Set(['apps']) });
++  for (const f of ['shell_tool', 'unified_exec', 'apps']) assert.strictEqual(a[a.indexOf(f) - 1], '--disable');
++  assert.ok(!a.includes('goals'), 'una función que no conoce no lo deja arrancar');
++  assert.ok(!a.includes('code_mode_host'));
++  assert.ok(a.includes('web_search="disabled"') && a.includes('read-only'));
++  assert.ok(a.includes('mcp_servers.jarvis.url="http://x/mcp/telefono?llamada=c1"'));
++});
++
++// El Claude falso falla con el límite cuando la frase lleva <limite>; con <usada>, después de
++// haber usado una herramienta. El Codex falso guarda lo que recibe.
++async function conPuente(nombre, entorno, codex, hacer) {
++  const casa = path.join(dir, nombre), bin = path.join(casa, '.local', 'bin'), cwd = path.join(casa, 'trabajo');
++  fs.mkdirSync(bin, { recursive: true });
++  fs.mkdirSync(cwd);
++  const visto = path.join(casa, 'visto.jsonl');
++  fs.writeFileSync(visto, '');
++  const guion = (cuerpo) => `#!${process.execPath}\nconst fs = require('fs');
++const apuntar = (x) => fs.appendFileSync(${JSON.stringify(visto)}, JSON.stringify(x) + '\\n');
++const di = (x) => console.log(JSON.stringify(x));\n${cuerpo}`;
++  fs.writeFileSync(path.join(bin, 'claude'), guion(`let buf = '';
++process.stdin.on('data', (d) => { buf += d; let i;
++  while ((i = buf.indexOf('\\n')) >= 0) {
++    const l = JSON.parse(buf.slice(0, i)); buf = buf.slice(i + 1);
++    if (l.type === 'control_request') continue;
++    const dicho = String(l.message.content); apuntar({ claude: dicho });
++    di({ type: 'system', subtype: 'init' });
++    if (dicho.includes('<usada>')) di({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'a', name: 'garaje', input: {} }] } });
++    const mal = /<limite>|<usada>/.test(dicho.split('[Ahora:').pop());   // no lo que se le cuenta
++    di({ type: 'result', is_error: mal, session_id: 's1', result: mal ? ${JSON.stringify(LIMITE)} : '🗣️ VOICE_RESPONSE: Soy Claude.' });
++  } });
++process.stdin.on('end', () => process.exit(0));`), { mode: 0o755 });
++  const codexBin = path.join(bin, 'codex');
++  fs.writeFileSync(codexBin, guion(`if (process.argv[2] === 'features') { console.log(${JSON.stringify(codex.funciones)}); process.exit(0); }
++let e = ''; process.stdin.on('data', (d) => { e += d; }).on('end', () => {
++  apuntar({ codex: e, args: process.argv.slice(2), token: process.env.RESPALDO_MCP_TOKEN });
++  ${codex.hace} });`), { mode: 0o755 });
++  fs.writeFileSync(path.join(cwd, 'CLAUDE.md'), 'runbook');
++  fs.writeFileSync(path.join(cwd, '.mcp.json'), JSON.stringify({ mcpServers: { j: { type: 'http', url: 'https://x/mcp/telefono', headers: { Authorization: 'Bearer de-mentira' } } } }));
++  const puerto = await new Promise((r) => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
++  const p = spawn(process.execPath, [path.join(RAIZ, 'server.js')], { cwd, stdio: 'ignore', env: { ...process.env, HOME: casa, PORT: String(puerto),
++    HOST: '127.0.0.1', CONTEXTO_URL: 'http://127.0.0.1:9', CONTEXTO_TOKEN: '', BITACORA_PATH: path.join(cwd, 'b.json'), CODEX_BIN: codexBin, ...entorno } });
++  const url = 'http://127.0.0.1:' + puerto;
++  try {
++    for (let i = 0; i < 80; i++) {
++      try { if ((await fetch(url + '/health')).ok) break; } catch { /* aún no */ }
++      await new Promise((r) => setTimeout(r, 50));
++    }
++    await hacer(async (prompt) => (await fetch(url + '/ask', { method: 'POST', headers: { 'Content-Type': 'application/json' },
++      body: JSON.stringify({ prompt, callId: 'c1' }) })).json());
++  } finally { p.kill('SIGTERM'); }
++  return fs.readFileSync(visto, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
++}
++
++const BIEN = { funciones: 'shell_tool stable true\nunified_exec stable true',
++  hace: `di({ type: 'item.completed', item: { type: 'agent_message', text: '🗣️ VOICE_RESPONSE: Soy Codex.' } }); di({ type: 'turn.completed' });` };
++
++test('con Claude agotado contesta Codex, sabe lo hablado, y Claude se entera al volver', async () => {
++  const visto = await conPuente('bien', { RESPALDO_CODEX: '1' }, BIEN, async (decir) => {
++    assert.match((await decir('buenas')).response, /Soy Claude/);
++    const r = await decir('<limite> ¿qué tengo hoy?');
++    assert.strictEqual(r.success, true);
++    assert.strictEqual(r.response, '🗣️ VOICE_RESPONSE: Claude está agotado, sigo con el suplente. Soy Codex.');
++    assert.strictEqual((await decir('<limite> ¿y mañana?')).response, '🗣️ VOICE_RESPONSE: Soy Codex.');
++    assert.match((await decir('gracias')).response, /Soy Claude/);
++    await decir('otra cosa');
++  });
++  const codex = visto.filter((x) => x.codex);
++  assert.strictEqual(codex.length, 2);
++  assert.match(codex[0].codex, /Él: buenas\nTú: .*Soy Claude/);
++  assert.strictEqual(codex[0].token, 'de-mentira');
++  assert.ok(!codex[0].args.join(' ').includes('de-mentira'), 'el token, nunca en los argumentos');
++  assert.ok(codex[0].args.some((a) => a.includes('/mcp/telefono?llamada=c1')));
++  const claude = visto.filter((x) => x.claude);
++  assert.match(claude[3].claude, /otro asistente atendió.*qué tengo hoy.*y mañana/);
++  assert.ok(!/otro asistente/.test(claude[4].claude));
++});
++
++test('si Claude ya había usado una herramienta, nadie la repite', async () => {
++  const visto = await conPuente('usada', { RESPALDO_CODEX: '1' }, BIEN, async (decir) => {
++    assert.match((await decir('<usada> abre el garaje')).response, /hasta las 15:00/);
++  });
++  assert.ok(!visto.some((x) => x.codex));
++});
++
++test('sin terminal que quitarle, si se sale de la lista o si está apagado: se dice qué pasa', async () => {
++  const dice = async (decir) => {
++    const r = await decir('<limite> hola');
++    assert.strictEqual(r.response, '🗣️ VOICE_RESPONSE: He agotado el cupo de Claude y no vuelve hasta las 15:00, señor.');
++  };
++  const raro = { ...BIEN, hace: `di({ type: 'item.started', item: { type: 'command_execution' } }); setTimeout(() => {}, 5000);` };
++  assert.ok(!(await conPuente('sin', { RESPALDO_CODEX: '1' }, { ...BIEN, funciones: 'apps stable true' }, dice)).some((x) => x.codex));
++  await conPuente('raro', { RESPALDO_CODEX: '1' }, raro, dice);
++  assert.ok(!(await conPuente('apagado', { RESPALDO_CODEX: '0' }, BIEN, dice)).some((x) => x.codex));
++});
