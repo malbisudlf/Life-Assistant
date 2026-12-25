@@ -5,6 +5,8 @@ el mismo «¿y si…?» dé siempre el mismo abanico, que con y sin el gasto se 
 mismos sorteos, que el coste incluya lo que el dinero habría rentado, que los supuestos raros
 se rechacen y que el panel guarde la simulación que se hizo.
 """
+from datetime import datetime
+
 import pytest
 
 import main
@@ -80,6 +82,13 @@ class TestLaHerramienta:
         datos = main._hud_datos("simulacion", param=panel["param"])
         assert datos["clase"] == "abanico" and len(datos["puntos"]) == 6
         assert all(p["base"] is not None for p in datos["puntos"])
+
+    def test_en_ano_nuevo_el_abanico_empieza_en_el_ano_nuevo(self, dinero, monkeypatch):
+        s = main._sim_param("i=1000;e=0;n=1;s=normal")
+        for dia, anos in ((datetime(2026, 12, 31, 23, 50), [2026, 2027]),
+                          (datetime(2027, 1, 1, 0, 10), [2027, 2028])):
+            monkeypatch.setattr(main, "_ahora_local", lambda d=dia: d.replace(tzinfo=main.LOCAL_TZ))
+            assert [p["ano"] for p in main._sim_resultado(s)["con"]] == anos
 
     def test_sin_dinero_que_leer_lo_dice(self, monkeypatch):
         monkeypatch.setattr(main, "get_finanzas", lambda credentials=None: {"configurado": False})

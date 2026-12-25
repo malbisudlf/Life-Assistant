@@ -268,6 +268,16 @@ class TestConstruirBrief:
         assert [e["titulo"] for e in d["entregas"]] == ["Memoria", "Práctica 3"]
         assert [e["dias"] for e in d["entregas"]] == [1, 3]
 
+    def test_la_entrega_de_medianoche_lleva_su_dia_de_aqui(self, client, auth_headers,
+                                                             graph_token, mock_requests):
+        """Vence mañana a las 00:00, que en UTC es hoy: decía «mañana» con la fecha de hoy."""
+        manana = datetime.now(main.LOCAL_TZ).date() + timedelta(days=1)
+        vence = datetime.combine(manana, datetime.min.time(), main.LOCAL_TZ).astimezone(timezone.utc)
+        montar_fuentes(mock_requests, clases=[], eventos=[
+            _evento(f"{main.ENTREGAS_MARKER} Memoria", vence.strftime("%Y-%m-%dT%H:%M:%SZ"))])
+        [e] = client.get("/brief", headers=auth_headers).json()["entregas"]
+        assert (e["dias"], e["fecha"]) == (1, manana.isoformat())
+
     def test_entregas_fuera_de_ventana_se_excluyen(self, client, auth_headers, graph_token, mock_requests, monkeypatch):
         monkeypatch.setattr(main, "BRIEF_DIAS_ENTREGAS", 2)
         montar_fuentes(mock_requests, eventos=[

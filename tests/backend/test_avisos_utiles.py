@@ -123,8 +123,11 @@ class TestElCorreoNoSeRepite:
         mock_requests.add("GET", "jarvis_recordatorios", FakeResponse(
             [{"texto": "Del buzón: Pagar la matrícula (2026-11-20)."}, {"texto": "otra cosa"}]))
         monkeypatch.setattr(main, "get_events", lambda credentials=None: {"events": [
-            {"title": "Comida", "start": "2026-11-21T12:00:00Z"}]})
-        assert main._correo_ya_sabido() == [("Pagar la matrícula", "2026-11-20"), ("Comida", "2026-11-21")]
+            {"title": "Comida", "start": "2026-11-21T12:00:00Z"},
+            # Las 00:30 del 1 de enero aquí: en UTC todavía es 31.
+            {"title": "Fiesta", "start": "2026-12-31T23:30:00Z"}]})
+        assert main._correo_ya_sabido() == [("Pagar la matrícula", "2026-11-20"), ("Comida", "2026-11-21"),
+                                            ("Fiesta", "2027-01-01")]
 
     def test_sin_memoria_se_avisa(self, monkeypatch):
         def _revienta(*a, **k):

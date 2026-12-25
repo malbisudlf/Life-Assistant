@@ -50,6 +50,21 @@ class TestTexto:
         lineas = main._contexto_agenda(ahora)
         assert "Guardia, en curso hasta las 00:45" in lineas[0]
 
+    def test_lo_de_todo_el_dia_de_ayer_no_es_de_hoy(self, monkeypatch):
+        """Graph da los de todo el día de medianoche a medianoche UTC: el 31 acababa a la 01:00
+        del 1 en hora local, y a las 00:10 Jarvis lo contaba como lo que queda de hoy."""
+        ahora = datetime(2027, 1, 1, 0, 10, tzinfo=main.LOCAL_TZ)
+        _fuentes(monkeypatch, eventos={"events": [
+            {"title": "Nochevieja", "isAllDay": True,
+             "start": "2026-12-31T00:00:00Z", "end": "2027-01-01T00:00:00Z"},
+            {"title": "Año Nuevo", "isAllDay": True,
+             "start": "2027-01-01T00:00:00Z", "end": "2027-01-02T00:00:00Z"},
+            {"title": "Vacaciones", "isAllDay": True,
+             "start": "2026-12-24T00:00:00Z", "end": "2027-01-07T00:00:00Z"}]})
+        hoy, manana = main._contexto_agenda(ahora)[:2]
+        assert "Año Nuevo" in hoy and "Vacaciones" in hoy and "Nochevieja" not in hoy
+        assert manana == "Mañana, sábado: nada en la agenda."
+
     def test_lo_que_queda_de_hoy_y_lo_de_manana(self, monkeypatch):
         ahora = datetime.now(main.LOCAL_TZ)
         manana = ahora + timedelta(days=1)

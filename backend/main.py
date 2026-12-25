@@ -12376,7 +12376,9 @@ def construir_brief() -> dict:
         entregas.append({
             "titulo": titulo.replace(ENTREGAS_MARKER, "").strip() or "(sin título)",
             "dias":   dias,
-            "fecha":  (ev.get("start") or "")[:10],
+            # Su día AQUÍ, como `dias`: la que vence a las 00:00 del 1 de enero es, en UTC,
+            # del 31, y el correo decía «mañana (2026-12-31)» de la víspera.
+            "fecha":  _j_local(ev["start"]).date().isoformat(),
         })
     entregas.sort(key=lambda e: e["dias"])
 
@@ -23307,7 +23309,11 @@ def _correo_ya_sabido() -> list:
             if m:
                 sabido.append((m.group(1), m.group(2)))
         for ev in _sin_error(get_events(credentials=None), "events"):
-            sabido.append((str(ev.get("title") or ""), str(ev.get("start") or "")[:10]))
+            try:
+                dia = _j_local(ev["start"]).date().isoformat()   # el de aquí, no el de UTC
+            except (KeyError, ValueError, TypeError, AttributeError):
+                dia = ""
+            sabido.append((str(ev.get("title") or ""), dia))
     except Exception as e:   # noqa: BLE001 — sin memoria se avisa, como antes
         logger.warning("Correo: no se pudo mirar lo que ya sabe (%s)", type(e).__name__)
     return sabido
@@ -34562,6 +34568,18 @@ def _j_local(iso: str) -> datetime:
     return datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone(LOCAL_TZ)
 
 
+def _ev_bordes(ev: dict) -> tuple:
+    """(inicio, fin) locales de un evento. Uno de todo el día viene de Graph de medianoche a
+    medianoche UTC, y pasado tal cual a hora local acababa a la 01:00 (las 02:00 en verano):
+    a las 00:10 del 1 de enero, lo del 31 seguía siendo «de hoy». Va por su fecha."""
+    ini = _j_local(ev.get("start") or "")
+    fin = _j_local(ev.get("end") or "") if ev.get("end") else ini
+    if ev.get("isAllDay"):
+        ini, fin = (datetime.combine(date.fromisoformat(str(x)[:10]), datetime.min.time(), tzinfo=LOCAL_TZ)
+                    for x in (ev["start"], ev.get("end") or ev["start"]))
+    return ini, fin
+
+
 def _j_agenda(dias: int = 1) -> dict:
     """Eventos de Outlook y del calendario de clases en los próximos N días."""
     dias   = max(1, min(int(dias or 1), 30))
@@ -36484,8 +36502,7 @@ def _contexto_agenda(ahora: datetime) -> list:
     por_dia: dict = {hoy: [], manana: []}
     for ev in todos:
         try:
-            ini = _j_local(ev.get("start") or "")
-            fin = _j_local(ev.get("end") or "") if ev.get("end") else ini
+            ini, fin = _ev_bordes(ev)
         except (ValueError, TypeError, AttributeError):
             continue
         # Lo que empezó ayer y sigue (a las 00:05, lo de 23:55 a 00:45) es de hoy, en curso:
@@ -36715,17 +36732,19 @@ def _tablero_agenda(ahora: datetime) -> list:
     fuera = []
     for ev in todos or []:
         try:
-            ini = _j_local(ev.get("start") or "")
-            fin = _j_local(ev.get("end") or "") if ev.get("end") else ini
+            ini, fin = _ev_bordes(ev)
         except (ValueError, TypeError, AttributeError):
             continue
-        if ini.date() != ahora.date() or (fin <= ahora and not ev.get("isAllDay")):
+        # Lo que empezó ayer y sigue (la cena de Nochevieja, a las 00:10) también es de hoy,
+        # como en `_contexto_agenda`: el tablero lo borraba a medianoche.
+        if ini.date() > ahora.date() or (fin <= ahora and not (ev.get("isAllDay") and ini.date() == ahora.date())):
             continue
         titulo, oculto = _titulo_de_evento(ev)
-        fuera.append({"hora": "todo el día" if ev.get("isAllDay") else ini.strftime("%H:%M"),
+        fuera.append((not ev.get("isAllDay"), ini, {"hora": "todo el día" if ev.get("isAllDay") else ini.strftime("%H:%M"),
                       "titulo": "Invitación (título oculto)" if oculto else titulo[:60],
-                      "en_curso": ini <= ahora < fin and not ev.get("isAllDay")})
-    return sorted(fuera, key=lambda e: (e["hora"] != "todo el día", e["hora"]))[:8]
+                      "en_curso": ini <= ahora < fin and not ev.get("isAllDay")}))
+    # Por el instante y no por la hora escrita: lo de ayer a las 21:00 va delante de lo de las 9.
+    return [e for *_, e in sorted(fuera, key=lambda t: t[:2])][:8]
 
 
 def _tablero_whatsapp() -> Optional[int]:
@@ -42912,7 +42931,9 @@ def _serie_estado(s: dict) -> dict:
     if e.get("sizeOnDisk"):
         d["tamano_gb"] = round(float(e["sizeOnDisk"]) / 1e9, 1)
     if s.get("nextAiring"):
-        d["proximo_episodio"] = str(s["nextAiring"])[:10]
+        emision = _fecha_utc(s["nextAiring"])      # Sonarr la da en UTC; el día es el de aquí
+        d["proximo_episodio"] = (emision.astimezone(LOCAL_TZ).date().isoformat() if emision
+                                 else str(s["nextAiring"])[:10])
     return d
 
 
@@ -43157,7 +43178,7 @@ def _j_series_descargas() -> dict:
             d["episodios"] = _episodios_dichos(eps)
         bajando.append(d)
     sin_encontrar, proximos = [], []
-    hoy = datetime.now(timezone.utc).date()
+    hoy = _ahora_local().date()
     for s in series:
         if not s.get("monitored"):
             continue
@@ -43172,11 +43193,8 @@ def _j_series_descargas() -> dict:
                                   "faltan_episodios": faltan,
                                   **({"temporadas": temps} if temps else {}),
                                   "pedida": str(s.get("added") or "")[:10]})
-        try:
-            cuando = datetime.fromisoformat(str(s.get("nextAiring") or "")
-                                            .replace("Z", "+00:00")).date()
-        except ValueError:
-            cuando = None
+        emision = _fecha_utc(s.get("nextAiring"))
+        cuando = emision.astimezone(LOCAL_TZ).date() if emision else None
         if cuando and 0 <= (cuando - hoy).days <= 14:
             proximos.append({"serie": _serie_nombre(s), "fecha": cuando.isoformat()})
     r = {"ok": True, "aviso": _AVISO_WEB, "bajando": bajando[:_PELIS_MAX],
@@ -45320,7 +45338,9 @@ def _simular(s: dict, n: int = SIM_N) -> dict:
 
 
 def _sim_resultado(s: dict) -> dict:
-    clave = _sim_texto(s)
+    # Con el año: el abanico empieza en el de hoy, y la copia del 31 de diciembre seguía
+    # empezando en el año pasado el 1 de enero.
+    clave = f"{_ahora_local().year};{_sim_texto(s)}"
     with _sim_lock:
         if clave in _sim_cache:
             return _sim_cache[clave]
