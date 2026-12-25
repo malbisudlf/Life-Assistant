@@ -1730,7 +1730,8 @@ def _token_ok(provided: str, expected: str) -> bool:
     """Comparación en tiempo constante; falsa si el token esperado no está configurado."""
     if not expected or not provided:
         return False
-    return hmac.compare_digest(provided, expected)
+    # En bytes: con `str`, compare_digest solo admite ASCII y lanza TypeError con lo demás.
+    return hmac.compare_digest(provided.encode("utf-8", "surrogatepass"), expected.encode("utf-8"))
 
 
 def _graph_fallo(r, contexto: str) -> dict | None:
@@ -3715,7 +3716,7 @@ TALLER_RESUMENES_DIR = os.getenv("TALLER_RESUMENES_DIR", "")
 
 def verify_taller(request: Request):
     provisto = _extract_service_token(request)
-    if not TALLER_TOKEN or not provisto or not hmac.compare_digest(provisto, TALLER_TOKEN):
+    if not _token_ok(provisto, TALLER_TOKEN):
         raise HTTPException(status_code=401, detail="Token del taller no válido")
 
 
@@ -54862,7 +54863,7 @@ def _firma_twilio_ok(request: Request, cuerpo: dict) -> bool:
     esperada = base64.b64encode(
         hmac.new(TWILIO_TOKEN.encode(), datos.encode("utf-8"), hashlib.sha1).digest()
     ).decode()
-    return hmac.compare_digest(firma, esperada)
+    return _token_ok(firma, esperada)
 
 
 @app.post("/telefono/voz")
