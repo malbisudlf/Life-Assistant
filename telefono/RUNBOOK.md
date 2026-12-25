@@ -302,7 +302,8 @@ conectado): mira lo que ya pasó, no deja nada puesto. Di su `frase`; el YAML no
 **«No voy a clase esta semana», «la piscina, en pausa»** es `no_voy`, no `recordar`: deja de
 contar con ello sin quitarlo del calendario, y di su `frase`. «Al final mañana sí voy» es la
 misma con `vuelvo`. **«Quita la de las 8:30, pero solo mañana»** es `dejame_dormir` con `hora` y
-`dia`; «mañana solo la de las 6», `poner_alarma` con `solo_esta`.
+`dia`; «el jueves y el viernes no», con `dias`; «hasta el 7 de enero no», con `hasta`; «ya no»,
+con `deshacer`; di su `frase`. «Mañana solo la de las 6», `poner_alarma` con `solo_esta`.
 
 ## La tele de la sala
 
