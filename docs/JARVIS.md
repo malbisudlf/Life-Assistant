@@ -2353,7 +2353,10 @@ el enganche en «NO VOY» de `main.py`.
   deja la pausa con esa excepción. Sin `que`, dice lo que hay.
 - **Qué cambia**: el silencio de clase (`_en_clase`), la agenda de Jarvis (salen aparte, en
   `no_va`), la de la voz y la tele, los huecos, el resumen, el pre-mortem, el parking, el «Sal
-  ya» y la alarma del entreno. El calendario **no se toca** y el dashboard lo sigue pintando.
+  ya», la alarma del entreno y el «en quince minutos» del altavoz. El calendario **no se toca** y
+  el dashboard lo sigue pintando. Quien pregunta qué hay **apuntado**, y no qué va a hacer, lo ve
+  todo (`_eventos_con_fecha_o_none(todos=True)`): sin eso, los entrenos del preparador se
+  apuntarían dos veces.
 - **Los exámenes y las entregas cuentan siempre**, salvo que nombre el examen.
 - **Si consta en la uni a la hora de una clase a la que no iba, es que ha ido**: vuelve el
   silencio. Es la red por si se olvida de decir que ya va.

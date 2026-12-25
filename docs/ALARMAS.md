@@ -190,7 +190,8 @@ quería (Jarvis acababa saltándolas todas y volviendo a crear una). `dejame_dor
   más adelante (`_alarma_reprogramar`).
 - **Si a esa hora no suena ninguna, no toca nada** y devuelve las que hay ese día.
 - **Un día por alarma**: `saltar` es una fecha. Con otra ya puesta por delante, no la pisa y lo
-  dice.
+  dice. El «déjame dormir» de siempre sí la pisa (lo que pide es dormir mañana) y lo cuenta en
+  `ojo`; deshacerlo no toca la de otro día.
 - **Contesta con las que siguen sonando** ese día (`ese_dia_suenan`).
 - **`poner_alarma` dice qué más suena ese día** (`ese_dia_tambien_suenan`), y con `solo_esta`
   («mañana a las 6, y que no suene la de las 8:30») las salta. Por teléfono, si hay otra ese
