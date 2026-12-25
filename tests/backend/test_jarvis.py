@@ -425,6 +425,8 @@ class TestJarvisDespachador:
         monkeypatch.setattr(main, "JARVIS_REPO", "usuario/Life-Assistant")
         # Y las tareas, que nacen apagadas.
         monkeypatch.setattr(main, "TAREAS_TODO", True)
+        # Y el gemelo de la casa, que sin su carpeta no tiene historia que contar.
+        monkeypatch.setattr(main, "GEMELO_DIR", "/datos-gemelo")
         # Y Moodle, que sin URL y token no tiene nada que consultar.
         monkeypatch.setattr(main, "MOODLE_URL", "https://moodle.test")
         monkeypatch.setattr(main, "MOODLE_TOKEN", "moodle-token")
