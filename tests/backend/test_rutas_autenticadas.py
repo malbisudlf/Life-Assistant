@@ -23,6 +23,10 @@ ABIERTAS = {
     ("GET", "/auth/callback"): ({403, 422}, "la llama Microsoft; la prueba es el `state` firmado"),
     ("GET", "/auth/enablebanking/callback"): ({403, 422}, "la llama el banco; `state` firmado"),
     ("POST", "/alexa"): ({404}, "la firma Amazon; sin skill configurado no existe"),
+    ("GET", "/pantalla"): ({404}, "apagada no existe; encendida, la página va sin datos"),
+    ("POST", "/pantalla/entrar"): ({404}, "apagada no existe; encendida, 401 sin billete"),
+    ("GET", "/pantalla/estado"): ({404}, "apagada no existe; encendida, 401 sin pase"),
+    ("GET", "/pantalla/imagen/{n}"): ({404}, "apagada no existe; encendida, 401 sin pase"),
 }
 
 # WebSockets: no caben en el recorrido HTTP; cada uno, con quién lo prueba.
