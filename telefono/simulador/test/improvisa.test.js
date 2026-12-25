@@ -172,6 +172,7 @@ test('mundo: lo que el caso no previó se inventa una vez; si no se puede, es un
 test('quien improvisa y quien juzga saben la fecha, lo que se oyó y con qué argumentos', function () {
   assert.strictEqual(ahoraDicho(JUEVES), 'jueves 24 de diciembre de 2026, a las 10:30');
   assert.strictEqual(enMadrid(JUEVES), '2026-12-24 10:30');
+  assert.match(improvisa.esAhora({ ahora: function () { return JUEVES; } }), /a las 10:30\. Mañana es viernes 25 de diciembre\./);
   const t = [{ dicho: 'el viernes a las nueve', oido: 'el viernes a las', voz: ['Hecho.'], herramientas: ['recordarme'],
                usos: [{ nombre: 'recordarme', args: { fecha: '2026-12-25' } }] }];
   const juez = improvisa.escribirConversacion(t, true);

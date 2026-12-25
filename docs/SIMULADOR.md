@@ -22,6 +22,7 @@ caso que se puede volver a pasar.
 | `mundo.js` | El backend de mentira: el MCP del teléfono, el contexto al descolgar y la confirmación |
 | `hora-falsa.js` | El reloj de la copia del puente (`--hora`): las llamadas de madrugada son «de día» |
 | `estado.js` | La memoria del mundo falso: lo que se apunta queda apuntado, qué día es y qué se pregunta |
+| `formas.json` | Un ejemplo inventado de lo que contestan de verdad las herramientas que más se usan |
 | `oido.js` | Estropea la frase como la estropea el oído en el coche, siempre igual para el mismo caso |
 | `juez.js` | Qué tenía que pasar y si pasó. Sin modelo |
 | `casos.json` | Los casos versionados. **Todos inventados** |
@@ -103,6 +104,17 @@ no sabía ni qué día era.
   ese rato no cuenta como tiempo de Jarvis. Si no se puede, la llamada fallida **no vale**: no
   suma ni como buena ni como mala, y se dice.
 - **El juez ve qué se oyó y con qué argumentos** se usó cada herramienta.
+
+Y del repaso de esos mismos casos, el 2026-12-25:
+
+- **Cada herramienta contesta con su forma de verdad** (`formas.json`). El `clima` inventado no traía
+  la lluvia, y el de verdad sí desde el 24: lo mandaba a buscar por algo que en una llamada no pasa.
+  Si el caso trae otras claves, se contesta otra vez. Que los ejemplos sigan siendo como el backend
+  lo mira `tests/backend/test_simulador_formas.py`.
+- **Contestar y colgar a la vez** ya no se come la respuesta de Mikel.
+- **El juez escribe antes qué quería al final**, y todos saben también qué día es mañana: suspendió
+  un aviso puesto bien el viernes 25 porque era «mañana».
+- **Sin juez, o si Codex deja de hacer de Mikel, la llamada no vale.** Antes contaba como buena.
 
 Para medir un cambio **antes** de instalarlo, con los mismos casos:
 

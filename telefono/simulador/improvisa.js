@@ -242,8 +242,10 @@ function aCasos(salida, catalogo) {
   }).filter(function (c) { return c.primera && c.objetivo; });
 }
 
+/** Con el día de mañana dicho: un jueves, el juez suspendió un aviso puesto «el viernes» porque era «mañana». */
 function esAhora(opciones) {
-  return 'Es ' + ahoraDicho(((opciones || {}).ahora || Date.now)()) + '.\n\n';
+  const ms = ((opciones || {}).ahora || Date.now)();
+  return 'Es ' + ahoraDicho(ms) + '. Mañana es ' + ahoraDicho(ms + 86400000).split(' de ').slice(0, 2).join(' de ') + '.\n\n';
 }
 
 async function inventar(catalogo, n, opciones) {
@@ -305,5 +307,5 @@ async function juzgar(caso, turnos, opciones) {
            roces: (r.roces || []).map(function (x) { return String(x).slice(0, 300); }).slice(0, 4) };
 }
 
-module.exports = { argsCodex, funcionesConocidas, aCasos, escribirConversacion, inventar, siguiente, loSiguiente, contestar, leer,
+module.exports = { argsCodex, funcionesConocidas, aCasos, escribirConversacion, inventar, siguiente, loSiguiente, esAhora, contestar, leer,
                    juzgar, MAX_TURNOS, APAGADO, OBLIGATORIAS };
