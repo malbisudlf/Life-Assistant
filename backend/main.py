@@ -21174,8 +21174,10 @@ def _vigilar_servicios() -> dict:
         _apuntar_aviso(REGLA_SERVICIOS, _vigia_detalle(clave), prioridad=PRIO_ALTA,
                        id=str(uuid.uuid5(uuid.NAMESPACE_URL,
                                          f"life-assistant:servicio-cae:{clave}:{fila.get('primera_vez')}")))
-    if _llamar(texto[:900], rid="servicios:" + ",".join(c for c, _ in pendientes),
-               contexto=contexto, solo_centralita=True, tono="urgente"):
+    # Antes de su hora no se llama ni se marca como llamado: lo retoma el primer tick de después.
+    if _averia_puede_llamar(_ahora_local())[0] and _llamar(
+            texto[:900], rid="servicios:" + ",".join(c for c, _ in pendientes),
+            contexto=contexto, solo_centralita=True, tono="urgente"):
         for clave, _ in pendientes:
             http.patch(f"{VIGILANTE_ESTADO_URL}?clave=eq.{quote('servicio:' + clave, safe='')}",
                        headers={**supabase_headers(), "Prefer": "return=minimal"},
@@ -33132,6 +33134,11 @@ def programado_roto(request: Request, body: ProgramadoRotoIn, token: str = ""):
 VIGILANCIA_FALLOS_LLAMADA = int(os.getenv("VIGILANCIA_FALLOS_LLAMADA", "3"))
 VIGILANCIA_NOCHE_DESDE    = int(os.getenv("VIGILANCIA_NOCHE_DESDE", "0"))
 VIGILANCIA_NOCHE_HASTA    = int(os.getenv("VIGILANCIA_NOCHE_HASTA", "7"))
+# Las averías no llaman antes de esta hora ni con señal de despertar (2026-12-25, pedido por
+# Mikel): apagar la alarma, desenchufar el móvil y volver a dormirse es señal, y con ella
+# una caída de madrugada sonaba a las 07:00. Va aparte de la franja de arriba porque aquélla
+# es el suelo de todo el teléfono, y las llamadas cotidianas («sal ya») sí sirven a las 07:30.
+AVERIAS_LLAMAN_DESDE      = _hora_config(os.getenv("AVERIAS_LLAMAN_DESDE", "09:00"), (9, 0))
 
 # Estado en memoria a propósito: es un contador de sondeos consecutivos, y si el backend
 # se reinicia debe volver a cero — lo que hubiera antes del reinicio ya no dice nada de lo
@@ -33148,6 +33155,14 @@ def _es_de_noche(ahora: datetime) -> bool:
     if VIGILANCIA_NOCHE_DESDE < VIGILANCIA_NOCHE_HASTA:
         return VIGILANCIA_NOCHE_DESDE <= ahora.hour < VIGILANCIA_NOCHE_HASTA
     return ahora.hour >= VIGILANCIA_NOCHE_DESDE or ahora.hour < VIGILANCIA_NOCHE_HASTA
+
+
+def _averia_puede_llamar(ahora: datetime) -> tuple[bool, str]:
+    """`_telefono_puede_sonar` para las averías: además, nunca antes de su hora."""
+    if (ahora.hour, ahora.minute) < AVERIAS_LLAMAN_DESDE:
+        return False, ("las averías no llaman antes de las "
+                       f"{AVERIAS_LLAMAN_DESDE[0]:02d}:{AVERIAS_LLAMAN_DESDE[1]:02d}")
+    return _telefono_puede_sonar(ahora)
 
 
 def _contexto_averia(sujeto: str, detalle: str, fallos: int, desde: float) -> str:
@@ -33221,9 +33236,9 @@ def vigilancia_estado(request: Request, body: VigilanciaIn, token: str = ""):
     a cero. Un vigilante que solo avisara de lo malo dejaría la avería marcada para
     siempre y no volvería a llamar por ella nunca.
 
-    La llamada solo sale si el teléfono puede sonar (`_telefono_puede_sonar`: consta que
-    estás despierto, o ya es la hora de respaldo); si no, se aplaza y la retoma sola el
-    primer sondeo que lo encuentre abierto.
+    La llamada solo sale si puede sonar (`_averia_puede_llamar`: ya son las
+    `AVERIAS_LLAMAN_DESDE` y consta que estás despierto, o es la hora de respaldo); si no,
+    se aplaza y la retoma sola el primer sondeo que lo encuentre abierto.
 
     `critico` es la única excepción, y su sitio es el que lo pide: hoy, las alarmas de
     respaldo (`docs/ALARMAS.md`), que son precisamente lo que tiene que despertarte.
@@ -33269,7 +33284,7 @@ def vigilancia_estado(request: Request, body: VigilanciaIn, token: str = ""):
     if estado["llamado"]:
         return {"ok": True, "estado": "caido", "fallos": estado["fallos"],
                 "avisado": True, "llamado": True}
-    puede, motivo = _telefono_puede_sonar(_ahora_local())
+    puede, motivo = _averia_puede_llamar(_ahora_local())
     if not puede and not body.critico:
         # El aviso ya salió; la llamada espera. No hay que programar nada: el siguiente
         # sondeo después de tu señal de despertar (o de la hora de respaldo) entra por

@@ -143,6 +143,12 @@ se la puede saltar. Decide en este orden:
    fallida (móvil sin batería, Atajo apagado).
 4. Antes de esa hora, **solo con la señal de despertar de hoy**.
 
+**Las averías, además, nunca antes de las 09:00** (`AVERIAS_LLAMAN_DESDE`, desde el
+2026-12-25), ni con señal: apagar la alarma y volver a dormirse también desenchufa el móvil.
+Lo mira `_averia_puede_llamar`, para la vigilancia (`/vigilancia/estado`) y el vigilante de
+servicios (`_vigilar_servicios`). Las alarmas de respaldo (`critico`) y las cotidianas no
+pasan por ahí.
+
 Y **en clase no suena** (desde el 2026-10-05), en cualquier franja: con una clase del
 calendario de clases en curso, estés donde conste que estás, `_telefono_puede_sonar`
 contesta que no, con el motivo «estás en clase hasta las HH:MM». La llamada no se aplaza, y
@@ -181,7 +187,7 @@ Assistant cuando el móvil deja de cargar, que no depende del túnel.
 
 | Llamada | Si duermes | Cómo se retoma |
 |---|---|---|
-| Avería (vigilancia) | Se aplaza; el aviso al móvil sale igual | Sola: el primer sondeo con el teléfono abierto llama, si la avería sigue viva |
+| Avería (vigilancia, servicios) | Se aplaza; el aviso al móvil sale igual | Sola: el primer sondeo desde las 09:00 con el teléfono abierto llama, si la avería sigue viva |
 | Alarmas de respaldo (`critico`) | Suena igual (`aunque_duermas`) | — |
 | Permiso de despliegue (`pr-listo`), solo con `DESPLIEGUE_LLAMA=1` | Se aplaza; el aviso al móvil sale igual. Hasta ahora sonaba a cualquier hora | El tick de Home Assistant (`_retomar_llamada_despliegue`). Una llamada por permiso: se reserva en `avisos_llamadas`, y esa fila no gasta el tope de las cotidianas |
 | Cotidianas | No suena, y no se aplaza (como antes) | — |

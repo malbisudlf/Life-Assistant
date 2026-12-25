@@ -64,6 +64,11 @@ class TestTele:
         assert "tele" in main._MCP_SERVIDOR_HERRAMIENTAS
 
 
+def _a_las(monkeypatch, hora, minuto=0):
+    monkeypatch.setattr(main, "_ahora_local",
+                        lambda: main.datetime(2026, 12, 25, hora, minuto, tzinfo=main.LOCAL_TZ))
+
+
 @pytest.fixture
 def vigia(monkeypatch, central):
     monkeypatch.setattr(main, "SUPABASE_URL", "https://supabase.test")
@@ -72,6 +77,7 @@ def vigia(monkeypatch, central):
     monkeypatch.setattr(main, "HA_TOKEN", "")
     monkeypatch.setattr(main, "VIGIA_SERVICIOS", True)
     monkeypatch.setattr(main, "VIGIA_SERVICIOS_MIN", 10)
+    _a_las(monkeypatch, 12)
     avisos, llamadas = [], []
     monkeypatch.setattr(main, "_apuntar_aviso", lambda regla, texto, **k: avisos.append(texto) or True)
     monkeypatch.setattr(main, "_llamar", lambda texto, **k: llamadas.append((texto, k)) or True)
@@ -137,6 +143,20 @@ class TestVigilante:
         salida = main._vigilar_servicios()
         assert "llamada_servicios" not in salida
         assert not [c for c in vigia.calls if c[0] == "PATCH"]
+
+    def test_antes_de_las_nueve_avisa_y_deja_la_llamada_para_luego(self, vigia, monkeypatch):
+        """Ni despierto: sin marcar como llamada, el primer tick desde las 09:00 la hace."""
+        _a_las(monkeypatch, 6, 1)
+        main._anotar_despierto(main._ahora_local(), "cargador")
+        _jacobo(vigia, False)
+        _filas(vigia, [{"clave": "servicio:jacobo", "primera_vez": _hace(11), "issue_url": None}])
+        vigia.add("PATCH", "vigilante_estado", FakeResponse({}))
+        _a_las(monkeypatch, 8, 59)
+        assert "llamada_servicios" not in main._vigilar_servicios()
+        assert vigia.avisos and not vigia.llamadas
+        assert not [c for c in vigia.calls if c[0] == "PATCH"]
+        _a_las(monkeypatch, 9, 0)
+        assert main._vigilar_servicios()["llamada_servicios"] is True
 
     def test_al_volver_avisa_sin_llamar(self, vigia):
         _jacobo(vigia, True)
