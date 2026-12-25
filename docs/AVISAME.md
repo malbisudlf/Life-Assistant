@@ -122,7 +122,7 @@ Cada una responde a una pregunta que se hizo antes de escribir una línea de có
 
 2. **Crítico solo si estoy bloqueado.** El aviso atraviesa el silencio del móvil
    (`critico: true`, ver `_notificar`) únicamente cuando el trabajo *se queda parado hasta
-   que contestes* — que es literalmente la definición que usa el permiso de despliegue.
+   que contestes*. El permiso de despliegue usaba la misma regla hasta el 2026-12-25; ya no.
    Un «ya está hecho» llega como cualquier otro aviso y espera a que mires.
 
 3. **Token propio, `SESION_TOKEN`.** Un cliente nuevo, una credencial nueva, revocable

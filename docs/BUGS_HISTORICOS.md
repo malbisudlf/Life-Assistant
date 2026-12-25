@@ -3,6 +3,17 @@
 
 ## Bugs históricos (no los reintroduzcas)
 
+- **Un test intermitente despertó a Mikel a las siete, con sirena y tres llamadas
+  (2026-12-25).** El CI de `main` falló a las tres de la mañana por una caché que pasaba de
+  un test a otro; producción estaba bien. La sesión de arreglo dejó un PR verde a las 03:14
+  y su llamada esperó a que constara que estaba despierto. El móvil se desenchufó a las
+  06:01, que cuenta como despertar, y a las 07:00, al acabar la franja nocturna, salieron
+  una notificación crítica y dos llamadas, más otra para dejar el recado en el buzón.
+  - Arreglo: el permiso de despliegue ni llama (`DESPLIEGUE_LLAMA`, apagado) ni es crítico
+    (`_REGLAS_CRITICAS`). Llega como una notificación normal.
+  - Moraleja: **«hay trabajo parado» no es «hay que despertarle»**. Para sonar en silencio o
+    llamar, la pregunta es qué se pierde si se entera dos horas más tarde.
+
 - **«Léeme el briefing» leía una sola línea, o todo como una sección (2026-10-25).** La
   lectura por teléfono (parche 18, 15/10) partía el briefing por los separadores de
   guiones bajos, que es como venía entonces. La rutina dejó de ponerlos entre secciones:

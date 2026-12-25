@@ -202,7 +202,8 @@ class TestElArregloEstaListo:
         assert not mock_requests.called("POST", "jarvis_recordatorios")
 
     def test_llama_por_telefono(self, client, mock_requests, monkeypatch):
-        """Un PR esperando permiso es el único caso que hoy justifica el canal caro."""
+        """Con `DESPLIEGUE_LLAMA`, un PR esperando permiso además llama."""
+        monkeypatch.setattr(main, "DESPLIEGUE_LLAMA", True)
         monkeypatch.setattr(main, "_ahora_local",
                             lambda: main.datetime(2026, 9, 21, 12, 0, tzinfo=main.LOCAL_TZ))
         llamadas = []
@@ -263,7 +264,7 @@ class TestElArregloEstaListo:
         assert main._llamar_despliegue(rid, 122) is True
         assert [a["id"] for a in en_la_cola] == [rid]
         aviso = en_la_cola[0]
-        assert aviso["critico"] is True
+        assert aviso["critico"] is False
         assert any(b["action"] == f"LA_DESPLEGAR_{rid}" for b in aviso["acciones"])
         # Y queda reservado: el tick no lo vuelve a sacar.
         reserva = mock_requests.called("PATCH", "jarvis_recordatorios")[0]
@@ -299,6 +300,7 @@ class TestElArregloEstaListo:
         capturada en vez de lanzada."""
         monkeypatch.setattr(main, "TELEFONO_URL", "http://centralita.test:3010")
         monkeypatch.setattr(main, "TELEFONO_EXTENSION", "100")
+        monkeypatch.setattr(main, "DESPLIEGUE_LLAMA", True)
         sonadas = []
         monkeypatch.setattr(main, "_llamar_telefono",
                             lambda texto, rid="", contexto="": sonadas.append(rid) or True)
@@ -315,6 +317,32 @@ class TestElArregloEstaListo:
         monkeypatch.setattr(main, "_ahora_local",
                             lambda: main.datetime(2026, 9, 27, hora, minuto,
                                                   tzinfo=main.LOCAL_TZ))
+
+    def test_de_serie_ni_llama_ni_atraviesa_el_silencio(self, client, mock_requests,
+                                                         monkeypatch):
+        """La mañana del 2026-12-25: PR verde a las 03:14, móvil desenchufado a las 06:01 y,
+        a las 07:00, una notificación crítica y tres llamadas por un test intermitente.
+        Ahora queda en un aviso normal, y a la hora de los avisos."""
+        rid, sonadas = self._listo_con_centralita(mock_requests, monkeypatch)
+        monkeypatch.setattr(main, "DESPLIEGUE_LLAMA", False)
+        self._a_las(monkeypatch, 3, 14)
+        assert client.post("/revision/pr-listo", json=_listo_json(),
+                           headers=REVISION).json()["avisado"] is True
+        aviso = mock_requests.called("POST", "jarvis_recordatorios")[0][2]["json"]
+        cuando = main.datetime.fromisoformat(aviso["cuando"]).astimezone(main.LOCAL_TZ)
+        assert (cuando.hour, cuando.minute) == (8, 30)
+        assert main.REGLA_DESPLIEGUE not in main._REGLAS_CRITICAS
+
+        # Ni al despertarse, ni tras un reinicio (la marca en None), ni a mediodía.
+        self._a_las(monkeypatch, 6, 1)
+        main._anotar_despierto(main._ahora_local(), "cargador")
+        for hora in (7, 12):
+            self._a_las(monkeypatch, hora)
+            main._despliegue_por_llamar = None
+            assert main._retomar_llamada_despliegue() == {}
+        client.post("/revision/pr-listo", json=_listo_json(), headers=REVISION)
+        assert sonadas == []
+        assert not mock_requests.called("POST", "avisos_llamadas")
 
     def test_de_madrugada_no_llama_y_suena_al_despertar(self, client, mock_requests,
                                                          monkeypatch):
@@ -547,7 +575,7 @@ class TestElAvisoQueSuenaEnSilencio:
         monkeypatch.setattr(main, "_avisos_movil", [])
         return main._avisos_movil
 
-    def test_el_permiso_de_despliegue_es_critico(self, monkeypatch):
+    def test_lo_que_se_pide_critico_lo_es(self, monkeypatch):
         cola = self._cola(monkeypatch)
         assert main._notificar("t", "x", critico=True) == "movil"
         assert cola[0]["critico"] is True
