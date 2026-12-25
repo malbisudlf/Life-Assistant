@@ -52162,6 +52162,8 @@ _PRESCINDIBLES_OPENAI = (
     # más se cortaban por el final del registro: `crear_evento`, `editar_evento`, `crear_tarea`…
     "reenviar_permiso", "respuesta_notificacion", "olvidar_reflejo", "mis_patrones",
     "como_me_notas", "resumenes_buscar", "pelis_limpieza", "pelis_limpiar",
+    # 2026-12-25: pensar una regla pide a Claude; aquí hace sitio a las demás.
+    "casa_gemelo",
     "llamada_grabacion", "pc_linea_tiempo", "pc_tabla", "pc_traza", "pc_diagrama",
     "pc_dibujar", "pc_tutorial", "pc_cerrar_pizarras",
 )
