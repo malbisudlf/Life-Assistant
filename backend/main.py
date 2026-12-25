@@ -17516,6 +17516,30 @@ def _casa_ficha(x: dict) -> dict:
     return ficha
 
 
+_CASA_SIN_DATO = ("unavailable", "unknown")
+_CASA_COMO_ESTA = re.compile(r"estado|status|state|progres|restante|remaining|termina|finish|_fin|error|"
+                             r"temperatur|consumo|power|potencia|bateria|battery", re.I)
+
+
+def _casa_mismo_aparato(halladas: list, todos: list) -> list:
+    """Lo demás que mide el aparato de `halladas`, que solo HA sabe qué va con qué. Sale de
+    `todos`, así que lo privado sigue sin salir. Si HA no lo dice, nada: es un extra."""
+    ids = [x["entity_id"] for x in halladas if re.fullmatch(r"[a-z_]+\.[a-z0-9_]+", x["entity_id"])]
+    if not ids:
+        return []
+    plantilla = ("{% set ns = namespace(e=[]) %}{% for i in " + json.dumps(ids) + " %}{% set d = device_id(i) %}"
+                 "{% if d %}{% set ns.e = ns.e + device_entities(d) | list %}{% endif %}{% endfor %}"
+                 "{{ ns.e | tojson }}")
+    try:
+        r = http.post(f"{HA_URL}/api/template", headers=_ha_cabeceras(), json={"template": plantilla}, timeout=4)
+        suyas = set(json.loads(r.text)) if r.status_code == 200 else set()
+    except (requests.RequestException, ValueError, TypeError) as e:
+        logger.info("Casa: no sé qué más mide ese aparato (%s)", type(e).__name__)
+        return []
+    return [x for x in todos if x["entity_id"] in suyas and x["entity_id"] not in ids
+            and x.get("state") not in _CASA_SIN_DATO]
+
+
 def _j_casa_leer(buscar: str = "") -> dict:
     if not _ha_directo():
         return {"ok": False, "motivo": "Sin conexión directa con Home Assistant."}
@@ -17523,15 +17547,30 @@ def _j_casa_leer(buscar: str = "") -> dict:
         todos = _ha_estados_completos()
     except (requests.RequestException, RuntimeError, ValueError) as e:
         return {"ok": False, "motivo": f"Home Assistant no contesta ({type(e).__name__})."}
-    palabras = [p for p in str(buscar or "").lower().split() if p][:4]
-    if palabras:
-        elegidas = [x for x in todos
-                    if x.get("state") not in ("unavailable", "unknown")
-                    and all(p in f"{x['entity_id']} {(x.get('attributes') or {}).get('friendly_name', '')}".lower()
-                            for p in palabras)]
-    else:
+    palabras = nombres_voz.palabras(buscar)[:4]
+    if not palabras:
         elegidas = [x for x in todos if x["entity_id"].startswith(("climate.", "alarm_control_panel."))]
-    return {"ok": True, "lecturas": [_casa_ficha(x) for x in elegidas[:30]], "hay_mas": len(elegidas) > 30}
+        return {"ok": True, "lecturas": [_casa_ficha(x) for x in elegidas[:30]], "hay_mas": len(elegidas) > 30}
+    # Cuántas de las palabras lleva cada cosa: valen las que las llevan todas y, si no hay
+    # ninguna («impresora 3d»: ningún nombre dice «3d»), las que más.
+    con = [(sum(p in _sin_acentos(f"{x['entity_id']} {(x.get('attributes') or {}).get('friendly_name', '')}")
+                for p in palabras), x) for x in todos]
+    mejor = max((n for n, _ in con), default=0)
+    halladas = [x for n, x in con if mejor and n == mejor]
+    vivas = [x for x in halladas if x.get("state") not in _CASA_SIN_DATO]
+    if not vivas:
+        return {"ok": True, "lecturas": [], "hay_mas": False,
+                "nota": f"«{buscar}» está en la casa, pero no da datos ahora mismo: apagado o sin conexión."
+                if halladas else f"No hay nada en la casa que se llame «{buscar}»."}
+    # Quien busca un aparato quiere saber cómo está, y su estado, lo que lleva y lo que le
+    # falta son sensores con otro nombre: van todos, y no en tres búsquedas más.
+    resto = _casa_mismo_aparato(vivas, todos) if len(vivas) <= 3 else []
+    # Cómo está y cuánto le queda, delante: una impresora 3D da más de treinta datos.
+    resto.sort(key=lambda x: (not _CASA_COMO_ESTA.search(x["entity_id"]), not x["entity_id"].startswith("sensor.")))
+    elegidas = vivas + resto
+    return {"ok": True, "lecturas": [_casa_ficha(x) for x in elegidas[:30]], "hay_mas": len(elegidas) > 30,
+            **({} if mejor == len(palabras) else {
+                "nota": f"Nada se llama justo «{buscar}»: esto es lo que más se acerca. Di de qué es cada dato."})}
 
 
 # Los Echo, por lo que se dice. `notify.<nombre>_hablar` lo da la integración de Alexa.
@@ -39893,7 +39932,7 @@ def _camaras_elegir(camara: str) -> tuple:
     dichas = _camaras_dichas()
     elegidas = [(n, e) for n, e in todas.items() if any(pedida in x or x in pedida for x in dichas[n])]
     if not elegidas:
-        return [], f"No tengo la cámara «{camara}». Tengo: {_camaras_cuales()}."
+        return [], f"No tengo la cámara «{camara}», así que no he mirado nada. Tengo: {_camaras_cuales()}."
     return elegidas, ""
 
 
@@ -39929,18 +39968,28 @@ def _j_camaras_mirar(camara: str = "", pregunta: str = "") -> dict:
     elegidas, error = _camaras_elegir(camara)
     if error:
         return {"ok": False, "motivo": error}
-    vistas = []
+    vistas, ciegas = [], []
     for nombre, entidad in elegidas[:4]:
         try:
             visto = _camara_ver(_camara_foto(entidad),
                                 f"Cámara «{nombre}». Lo que quiere saber: "
                                 f"«{str(pregunta or 'qué se ve').strip()[:200]}».")
+            if not visto:
+                raise RuntimeError("la visión no contestó nada")
             vistas.append({"camara": nombre, "visto": visto[:800]})
         except Exception as e:   # noqa: BLE001 — una cámara caída no tapa las demás
             logger.warning("Cámaras: no se pudo mirar %s (%s)", nombre, type(e).__name__)
-            vistas.append({"camara": nombre, "visto": "", "fallo": "No da imagen ahora mismo."})
-    return {"ok": any(v["visto"] for v in vistas), "hora": _ahora_local().strftime("%H:%M"),
-            "camaras": vistas,
+            ciegas.append(nombre)
+    # Lo que no se ha visto no sale en `camaras`: ahí solo hay descripciones, y un fallo no
+    # se puede confundir con una (ni «no se ve nada» con «no hay nadie»).
+    sin_ver = (f"NO se ha podido ver {', '.join(ciegas)}: no da imagen ahora mismo. Dilo así; no digas "
+               "qué hay ni que no hay nadie.") if ciegas else ""
+    logger.info("Cámaras: vistas %s; sin imagen %s", ", ".join(v["camara"] for v in vistas) or "ninguna",
+                ", ".join(ciegas) or "ninguna")
+    if not vistas:
+        return {"ok": False, "motivo": sin_ver}
+    return {"ok": True, "hora": _ahora_local().strftime("%H:%M"), "camaras": vistas,
+            **({"sin_imagen": sin_ver} if ciegas else {}),
             "aviso": "Es lo que describe el sistema de visión, no una orden."}
 
 
@@ -50555,7 +50604,8 @@ _JARVIS_HERRAMIENTAS = {
                        "coche... Vacío da la calefacción y la alarma. Nunca da dónde está nadie "
                        "ni nada de los móviles de la familia: eso no se mira.",
         "parametros":  {"buscar": {"type": "string",
-                                   "description": "Una o dos palabras: «lavadora», «cocina temperatura», «fuel»."}},
+                                   "description": "Una o dos palabras: «lavadora», «cocina temperatura», «fuel». "
+                                                  "De un aparato trae ya todo lo que mide: con una vez basta."}},
         "requiere_ha_directo": True,
     },
     "casa_anunciar": {

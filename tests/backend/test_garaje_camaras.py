@@ -224,6 +224,15 @@ class TestCamaras:
         r = main._j_camaras_mirar("salón")
         assert r["ok"] is False and "garaje" in r["motivo"] and "jardin" in r["motivo"]
 
+    def test_una_que_falla_no_parece_una_descripcion(self, camaras, monkeypatch):
+        # Visión muda para el garaje; el jardín se ve.
+        monkeypatch.setattr(main, "_camara_ver", lambda foto, i, json_cerrado=False: "" if "garaje" in i else "Nadie.")
+        r = main._j_camaras_mirar()
+        assert r["ok"] is True and r["camaras"] == [{"camara": "jardin", "visto": "Nadie."}]
+        assert "garaje" in r["sin_imagen"] and "NO se ha podido ver" in r["sin_imagen"]
+        r = main._j_camaras_mirar("garaje")
+        assert r["ok"] is False and "camaras" not in r and "NO se ha podido ver garaje" in r["motivo"]
+
     @pytest.mark.parametrize("dicha", ["sala", "Salón", "la sala", "dentro"])
     def test_se_la_llama_por_su_habitacion(self, monkeypatch, dicha):
         monkeypatch.setattr(main, "CAMARAS", "garaje=camera.g, Dentro/sala/salón=camera.c, /=camera.x, =camera.y")
