@@ -5,6 +5,13 @@ import { useState } from "react";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { conReintento, enReposo, perezoso } from "../../src/lib/perezoso";
+import Dashboard from "../../src/components/Dashboard";
+
+const red = vi.hoisted(() => ({ hay: false }));
+vi.mock("../../src/components/jacobo/JacoboChat", async () => {
+  if (!red.hay) throw new TypeError("Importing a module script failed.");
+  return { default: () => <p>chat de Jacobo</p> };
+});
 
 afterEach(() => { cleanup(); vi.useRealTimers(); });
 
@@ -98,5 +105,21 @@ describe("enReposo", () => {
     enReposo(tarea);
     vi.advanceTimersByTime(1500);
     expect(tarea).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("las pantallas completas del dashboard", () => {
+  // Iban con `lazy()`, que recuerda el fallo: sin red una vez, la pantalla no volvía a
+  // abrirse hasta recargar, y la app instalada en el iPhone no tiene con qué.
+  test("Jacobo se abre a la segunda si la primera descarga falló", async () => {
+    localStorage.setItem("la_token", "jwt-de-prueba");
+    globalThis.fetch = vi.fn(async () => ({ status: 404, ok: false, json: async () => ({}) }));
+    render(<Dashboard />);
+    fireEvent.click(await screen.findByLabelText("Hablar con Jacobo"));
+    fireEvent.click(await screen.findByText("Volver al dashboard"));
+    red.hay = true;
+    fireEvent.click(screen.getByLabelText("Hablar con Jacobo"));
+    expect(await screen.findByText("chat de Jacobo")).toBeInTheDocument();
+    localStorage.clear();
   });
 });

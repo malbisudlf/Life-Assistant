@@ -75,8 +75,10 @@ JWT en `localStorage` (`la_token`, 30 días) → cabecera `Bearer` en todas las 
 ### PWA y carga inicial
 
 - **Lo que no se ve al abrir va en trozos aparte.** Hay dos formas:
-  - Las pantallas enteras (zona dev, vista de Jarvis, Jacobo, router, tablero), con
-    `lazy()`: se bajan al abrirlas.
+  - Las pantallas enteras (zona dev, vista de Jarvis, Jacobo, router, tablero): se bajan al
+    abrirlas. Las del dashboard van también con `perezoso()`: con `lazy()` un fallo de
+    descarga dejaba la pantalla sin abrir hasta recargar, y la app instalada no tiene botón
+    para eso.
   - Las ventanas que se abren encima (`src/components/ventanas/`: ajustes, análisis de
     salud con «Tu año», evento, entrega y streaming), todas en un solo trozo que se baja
     **en reposo** en cuanto hay dashboard (`enReposo`), porque alguna se abre casi siempre.
