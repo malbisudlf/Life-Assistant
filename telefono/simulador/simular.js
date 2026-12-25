@@ -112,6 +112,17 @@ function extraerVoz(respuesta) {
 }
 
 /**
+ * ¿Esta llamada no dice nada de Jarvis? Con el mundo a medias, un fallo no es suyo; y sin quien
+ * haga de Mikel hasta el final o sin quien juzgue, tampoco se sabe que saliera bien.
+ */
+function noVale(caso, ok, traza, juzgando) {
+  if (!caso.improvisa) return '';
+  if (traza.turnos.some(function (t) { return t.aviso_mikel; })) return 'Codex dejó de hacer de Mikel';
+  if (juzgando && !traza.juicio) return 'Codex no la juzgó';
+  return !ok && traza.huecos.length ? 'el mundo no supo contestar a: ' + traza.huecos.join(', ') : '';
+}
+
+/**
  * Una llamada entera. `d` trae lo que cambia entre la de verdad y la de los tests:
  *   mundo, confirmacion (el módulo de la voice-app), preguntar(prompt, callId) → { response },
  *   colgar(callId), ruido, avisos { pasiva, interrupcion }.
@@ -138,7 +149,10 @@ async function correrCaso(caso, d, repeticion) {
         if (turnos.length) turnos[turnos.length - 1].aviso_mikel = 'Codex no siguió: ' + e.message;
         break;
       }
-      if (!sig || sig.fin || !sig.dice) break;
+      if (!sig || sig.fin || !sig.dice) {
+        if (sig && sig.dice) turnos[turnos.length - 1].despedida = sig.dice;
+        break;
+      }
       t = { dice: sig.dice };
     } else {
       t = typeof lista[i] === 'string' ? { dice: lista[i] } : lista[i];
@@ -413,7 +427,8 @@ async function principal() {
         if (caso.improvisa && o.juzgar && traza.turnos.length) {
           // Lo que el juez sin modelo no puede saber: si Mikel consiguió lo que quería.
           try {
-            const juicio = await improvisa.juzgar(caso, traza.turnos, { ahora: ahora });
+            const pedir = function () { return improvisa.juzgar(caso, traza.turnos, { ahora: ahora }); };
+            const juicio = await pedir().catch(pedir);
             traza.juicio = juicio;
             if (!juicio.conseguido) veredicto.fallos.push('Mikel no consiguió: ' + caso.objetivo);
             juicio.roces.forEach(function (r) { veredicto.fallos.push('roce: ' + r); });
@@ -423,15 +438,14 @@ async function principal() {
           }
         }
         const lento = Math.max.apply(null, [0].concat(traza.turnos.map(function (t) { return t.segundos; })));
-        // Con el mundo a medias, un fallo no dice nada de Jarvis.
-        const noVale = !veredicto.ok && caso.improvisa && traza.huecos.length > 0;
-        console.log((veredicto.ok ? '✔ ' : noVale ? '· (no vale) ' : '✖ ') + caso.id + (o.repeticiones > 1 ? ' #' + (rep + 1) : '') +
+        const porQueNo = noVale(caso, veredicto.ok, traza, o.juzgar);
+        console.log((porQueNo ? '· (no vale) ' : veredicto.ok ? '✔ ' : '✖ ') + caso.id + (o.repeticiones > 1 ? ' #' + (rep + 1) : '') +
                     '  (' + traza.turnos.length + ' turnos, el más lento ' + lento.toFixed(1) + ' s)');
         veredicto.fallos.forEach(function (f) { console.log('    · ' + f); });
         if (traza.desconocidas.length) console.log('    · pidió al backend algo que el mundo falso no tiene: ' + traza.desconocidas.join(', '));
-        if (noVale) console.log('    · el mundo no supo contestar a: ' + traza.huecos.join(', '));
-        rojo = rojo || (!veredicto.ok && !noVale);
-        resultados.push({ id: caso.id, repeticion: rep, ok: veredicto.ok, no_vale: noVale || undefined, fallos: veredicto.fallos, traza: traza,
+        if (porQueNo) console.log('    · ' + porQueNo);
+        rojo = rojo || (!veredicto.ok && !porQueNo);
+        resultados.push({ id: caso.id, repeticion: rep, ok: veredicto.ok && !porQueNo, no_vale: porQueNo || undefined, fallos: veredicto.fallos, traza: traza,
                           caso: caso.improvisa ? caso : undefined });
       }
     }
@@ -463,7 +477,7 @@ async function principal() {
   const mediana = segundos.length ? segundos[Math.floor(segundos.length / 2)] : 0;
   const valen = resultados.filter(function (r) { return !r.no_vale; }).length;
   console.log('\n' + bien + ' de ' + valen + ' llamadas bien' +
-              (valen < resultados.length ? ' (' + (resultados.length - valen) + ' no valen: el mundo falso se quedó corto)' : '') + '. Turno mediano: ' + mediana.toFixed(1) + ' s.');
+              (valen < resultados.length ? ' (' + (resultados.length - valen) + ' no valen: falló el simulador, no Jarvis)' : '') + '. Turno mediano: ' + mediana.toFixed(1) + ' s.');
   // Fuera del repositorio y solo para él: una llamada simulada con casos reales lleva lo
   // que se dijo en la de verdad, y el repositorio es público.
   fs.mkdirSync(o.salida, { recursive: true, mode: 0o700 });
@@ -485,4 +499,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { correrCaso, desfaseHasta, extraerVoz, montarPuente, opciones, MAX_LLAMADAS };
+module.exports = { correrCaso, desfaseHasta, noVale, extraerVoz, montarPuente, opciones, MAX_LLAMADAS };

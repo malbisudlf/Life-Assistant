@@ -15262,17 +15262,23 @@ def _brief_ajustes_estado() -> dict:
     hoy    = _ahora_local().date().isoformat()
     estado = _estado_brief(hoy)
 
-    enviado_hoy = None                              # None = no se pudo comprobar
+    enviado_hoy, a_las = None, None                 # None = no se pudo comprobar
     try:
         r = http.get(f"{BRIEF_ENVIOS_URL}?fecha=eq.{hoy}&select=fecha,fuente,enviado_at",
                      headers=supabase_headers())
         if r.status_code < 300:
-            enviado_hoy = bool(r.json())
+            filas = r.json()
+            enviado_hoy = bool(filas)
+            try:
+                a_las = datetime.fromisoformat(str(filas[0]["enviado_at"]).replace("Z", "+00:00")) \
+                    .astimezone(LOCAL_TZ).strftime("%H:%M")
+            except (IndexError, KeyError, ValueError):
+                pass                                # sin la hora queda el sí o el no
     except requests.RequestException as e:
         logger.warning("Resumen diario: no se pudo comprobar si el de hoy ya salió (%s)",
                        type(e).__name__)
 
-    return {**estado, "fecha": hoy, "enviado_hoy": enviado_hoy}
+    return {**estado, "fecha": hoy, "enviado_hoy": enviado_hoy, "enviado_a_las": a_las}
 
 
 @app.get("/brief/ajustes")
@@ -35929,7 +35935,30 @@ def _j_resumen_del_dia() -> dict:
 
 
 def _j_estado_resumen_diario() -> dict:
-    return _brief_ajustes_estado()
+    """El interruptor y si ha salido el de hoy, con la frase hecha.
+
+    La frase es porque «¿ha salido ya?» tiene cinco respuestas y los campos sueltos no las
+    distinguen: «aún no» a las 7 es lo normal y a las 11 es que ha fallado."""
+    e = _brief_ajustes_estado()
+    tope = f"{HORA_TOPE[0]:02d}:{HORA_TOPE[1]:02d}"
+    if e["enviado_hoy"]:
+        a_las = f" a las {e['enviado_a_las']}" if e.get("enviado_a_las") else ""
+        frase = f"El de hoy ha salido{a_las}, por correo."
+        if e["motivo"]:
+            frase += f" Ahora {e['motivo']}."
+    elif e["motivo"]:
+        frase = f"{e['motivo'][0].upper()}{e['motivo'][1:]}."
+        frase += (" El de hoy no ha salido." if e["enviado_hoy"] is False
+                  else " No he podido comprobar si el de hoy llegó a salir.")
+    elif e["enviado_hoy"] is None:
+        frase = "Está activo, pero no he podido comprobar si el de hoy ha salido."
+    else:
+        ahora = _ahora_local()
+        frase = "Está activo y el de hoy aún no ha salido: " + (
+            f"sale cuando se despierte y, como muy tarde, a las {tope}."
+            if (ahora.hour, ahora.minute) < HORA_TOPE else
+            f"tenía que haber salido a las {tope} como muy tarde, así que algo ha fallado.")
+    return {**e, "frase": frase}
 
 
 # El briefing de la mañana: el correo que redacta y envía la rutina de Claude
@@ -50569,7 +50598,8 @@ _JARVIS_HERRAMIENTAS = {
         "confirmar":   False,
         "fn":          _j_estado_resumen_diario,
         "descripcion": "Si el resumen de la mañana está activo, pausado o apagado, y si el "
-                       "de hoy ya ha salido. Míralo antes de decir por qué no ha llegado.",
+                       "de hoy ya ha salido y a qué hora («¿ha salido ya el resumen?», «no me "
+                       "ha llegado»). Di su `frase`: contesta a las dos cosas.",
         "parametros":  {},
     },
     "configurar_resumen_diario": {
