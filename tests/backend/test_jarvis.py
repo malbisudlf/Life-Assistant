@@ -488,6 +488,9 @@ class TestJarvisDespachador:
         monkeypatch.setattr(main, "JARVIS_CLAUDE_TOKEN", "x" * 32)
         # Y las misiones, que nacen apagadas.
         monkeypatch.setattr(main, "MISIONES", True)
+        # Y los encargos del turno de Claude, que nace apagado.
+        monkeypatch.setattr(main, "NOCHE_CLAUDE", True)
+        monkeypatch.setattr(main, "JARVIS_MCP_CHAT_TOKEN", "x" * 32)
         # Y los recordatorios por persona, que nacen apagados.
         monkeypatch.setattr(main, "RECORDAR_CUANDO", True)
         # Y el buzón de caja, que sin él montado no tiene a quién pedirle nada.

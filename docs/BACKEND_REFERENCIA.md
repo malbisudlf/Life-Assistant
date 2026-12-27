@@ -154,6 +154,8 @@ falla si alguna ruta de `main.py` no aparece en este fichero.
 | `GET /noche/parte` | JWT | El parte del turno de noche (`?fecha=`; sin ella, el último que haya). Ver `docs/TURNO_NOCHE.md` |
 | `POST /noche/items/{item_id}/decidir` | JWT | `{"accion": "aprobado" \| "descartado"}` sobre una cosa del parte. «Aprobado» no envía nada: el borrador lo mandas tú |
 | `POST /noche/correr` | `BRIEF_TOKEN` | Corre el turno a mano. `?forzar=1` se salta la hora y la idempotencia |
+| `POST /noche/claude/correr` | `BRIEF_TOKEN` | Lanza a mano el turno de Claude, aunque esté apagado y a cualquier hora. Si el de hoy ya existe, dice cómo va; `?forzar=1` lo rehace si ya había acabado |
+| `POST /mcp/noche` | servicio (`JARVIS_MCP_CHAT_TOKEN`) | El MCP de la sesión larga de la noche (`?turno=`). Sin una noche abierta con ese turno, no enseña ninguna herramienta. Ver `docs/TURNO_NOCHE.md` |
 | `GET /logs` · `DELETE /logs` | JWT | Registro persistente para el panel de ajustes |
 | `POST /jarvis` | JWT | Un turno de conversación con herramientas (incluye búsqueda y lectura web). Rate limit por IP (llamada de pago) |
 | `POST /jarvis/voz` | JWT | El mismo turno que `/jarvis`, retransmitido por SSE: un evento `herramienta` (con la frase que decir en voz alta) antes de usar cada una, eventos `texto` con la respuesta según se escribe, y un `fin` con el resultado más `por_decir` (lo que aún no ha salido por el altavoz). Se consume con `fetch`+reader, no con `EventSource` |

@@ -3136,14 +3136,23 @@ export function revisionDeUrl(busqueda) {
 // ── El parte del turno de noche ───────────────────────────────────────────────
 
 /** Los nombres de cada área del parte, en el orden en que se enseñan. El orden no es
- *  alfabético: primero lo que pide una decisión tuya (correos redactados, un PR
+ *  alfabético: primero lo que encargaste y lo que Jarvis te ha dejado hecho por su cuenta
+ *  (el turno de Claude), después lo que pide una decisión tuya (correos redactados, un PR
  *  esperando permiso) y después lo que solo hay que saber. */
 export const AREAS_NOCHE = [
+  { id: "recado", label: "Lo que me encargaste" },
+  { id: "jarvis", label: "Te he dejado preparado" },
   { id: "correo", label: "Correo" },
   { id: "codigo", label: "Código" },
   { id: "agenda", label: "Agenda" },
-  { id: "recado", label: "Recados" },
 ];
+
+/** Lo que el turno de Claude miró y dejó fuera, para la línea que se despliega al pie del
+ *  parte. Es lo que permite corregirle: sin verlo no se sabe si descarta bien. */
+export function descartadosNoche(parte) {
+  const lista = parte?.claude?.descartados;
+  return (Array.isArray(lista) ? lista : []).filter(d => d?.titulo);
+}
 
 /** Por qué un correo del parte se quedó sin borrador, en una etiqueta corta.
  *

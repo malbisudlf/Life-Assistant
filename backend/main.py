@@ -70,6 +70,8 @@ import constelacion
 # Dónde tropezó Jarvis (docs/EVALS.md, «Fricción»): detectores puros, sin red.
 import friccion
 import premortem
+# El turno de Claude (docs/TURNO_NOCHE.md): lo que se le dice, la criba y las frases. Puro.
+import noche_claude
 # Los reflejos que se aprenden y cómo le suena el día (docs/REFLEJOS.md): puros, sin red.
 import reflejos_aprendidos
 import animo
@@ -15252,6 +15254,9 @@ def ha_brief_tick(request: Request, token: str = ""):
                # El turno de noche va aquí y no en un reloj propio: este tick es el único
                # que corre a las tres de la mañana. Su guarda de hora está dentro.
                **paso(_turno_noche_seguro),
+               # Y el de Claude: abrir la noche, ver si acabó, escribir el parte y, ya de
+               # día, mandarte lo que dejó propuesto. Pensar, piensa en `caja`: esto solo pregunta.
+               **paso(_noche_claude_seguro),
                # La llamada del permiso de despliegue que se aplazó porque dormías: el
                # tick es lo único que pasa cuando te despiertas sin que nadie más llame.
                **paso(_retomar_llamada_despliegue_segura),
@@ -16062,6 +16067,8 @@ TABLAS_CONOCIDAS = {
     "migraciones_aplicadas": "20260910_migraciones_aplicadas",
     "noche_partes":          "20260914_turno_noche",
     "noche_items":           "20260914_turno_noche",
+    "noche_claude":          "20261227_noche_claude",
+    "noche_encargos":        "20261227_noche_claude",
     "presencia_tramos":      "20260917_linea_del_dia",
     "casa_acciones":         "20260917_linea_del_dia",
     "avisos_llamadas":       "20260923_llamadas_cotidianas",
@@ -23993,7 +24000,7 @@ def _noche_correos() -> tuple[list, dict]:
 #      convierte esto en otra cosa.
 NOCHE_PARTES_URL = f"{SUPABASE_URL}/rest/v1/noche_partes"
 NOCHE_ITEMS_URL  = f"{SUPABASE_URL}/rest/v1/noche_items"
-NOCHE_AREAS      = ("correo", "codigo", "agenda", "recado")
+NOCHE_AREAS      = ("jarvis", "recado", "correo", "codigo", "agenda")
 
 
 def _reservar_parte(fecha: str, turno: bool = False) -> bool:
@@ -24117,9 +24124,15 @@ def _frase_revisado(revisado: dict) -> str:
     return f"Miré la {carpeta} y no había ningún correo sin leer{ventana}."
 
 
+PARTE_VACIO = "No hubo nada que hacer esta noche."
+
+
 def _frase_parte(resumen: dict) -> str:
     """El parte en una frase. La misma la lee el aviso y la dice Jarvis al descolgar."""
     trozos = []
+    if resumen.get("jarvis"):
+        n = int(resumen["jarvis"])
+        trozos.append(f"{n} cosa{'s' if n != 1 else ''} que le he dejado preparada{'s' if n != 1 else ''}")
     correos = int(resumen.get("correos") or 0)
     if correos:
         frase = f"{correos} correo{'s' if correos != 1 else ''}"
@@ -24131,12 +24144,12 @@ def _frase_parte(resumen: dict) -> str:
     if resumen.get("codigo"):
         trozos.append("el código de ayer arreglado y el PR esperando")
     for clave, singular, plural in (("agenda", "cosa de la agenda", "cosas de la agenda"),
-                                    ("recados", "recado", "recados")):
+                                    ("recados", "encargo suyo hecho", "encargos suyos hechos")):
         n = int(resumen.get(clave) or 0)
         if n:
             trozos.append(f"{n} {singular if n == 1 else plural}")
     if not trozos:
-        return _frase_revisado(resumen.get("revisado")) or "No hubo nada que hacer esta noche."
+        return _frase_revisado(resumen.get("revisado")) or PARTE_VACIO
     return "Esta noche: " + "; ".join(trozos) + "."
 
 
@@ -24231,8 +24244,18 @@ def _parte_de(fecha: str) -> dict:
         # código de ayer arreglado».
         resumen = dict(parte.get("resumen") or {})
         resumen["codigo"] = sum(1 for i in parte["items"] if i.get("area") == "codigo")
+        # Lo del turno de Claude, por lo mismo: lo escribe otro y a otra hora.
+        resumen["jarvis"]  = sum(1 for i in parte["items"] if i.get("area") == "jarvis")
+        resumen["recados"] = sum(1 for i in parte["items"] if i.get("area") == "recado")
         parte["resumen"] = resumen
         parte["frase"] = _frase_parte(resumen)
+        claude = _nc_para_el_parte(fecha)
+        if claude:
+            parte["claude"] = claude
+            # Sin entregas suyas hay que decir por qué; con ellas, solo si se quedó a medias.
+            if not resumen["jarvis"] and not resumen["recados"] or claude["a_medias"]:
+                base = "" if parte["frase"] == PARTE_VACIO else parte["frase"] + " "
+                parte["frase"] = base + claude["frase"]
         return parte
     except HTTPException:
         raise
@@ -28326,6 +28349,522 @@ def _j_mision_decir(mision: str, texto: str) -> dict:
         return {"ok": False, "error": "No he podido pasárselo ahora mismo."}
     return {"ok": True, "mision": str(fila["id"])[:8], "objetivo": fila.get("objetivo"),
             "nota": "Lo tendrá en cuenta en su siguiente paso, en unos minutos."}
+
+
+# ── EL TURNO DE CLAUDE: lo que Jarvis decide hacer mientras duermes (2026-12-27) ─────
+#
+# El turno de noche del buzón hace UNA cosa fija, y las misiones persiguen lo que tú les
+# encargas, con un modelo pequeño. Esto es lo que faltaba: cada madrugada, una sesión larga
+# de Claude con tu vida delante y una pregunta abierta, «¿qué puedo dejarle resuelto para
+# mañana?». Ver `docs/TURNO_NOCHE.md`; lo puro (qué se le dice, la criba, las frases), en
+# `backend/noche_claude.py`; quien lanza la sesión, en `chat/jarvis_claude.py` (en `caja`).
+#
+# La noche es una fila de `noche_claude`, y su `estado` es todo el reloj que hay:
+#
+#   trabajando → la sesión larga, con el MCP de la noche (`/mcp/noche`)
+#   cribando   → otra sesión, sin herramientas, que quita lo que sobra
+#   cerrando   → se escribe el parte (el que pone este estado es el único que lo escribe)
+#   cerrado    → quedan propuestas por mandarte al móvil, ya de día
+#   archivado  → nada más que hacer
+#
+# Lo que no se relaja, y por qué se puede dejar solo:
+#   - **Las fronteras de las misiones, en el código.** Lista cerrada de herramientas; lo que
+#     sale hacia otro o cambia algo tuyo no se hace: se guarda, y por la mañana te llega al
+#     móvil con Sí y No y la frase que escribe el backend.
+#   - **Lo ajeno contamina la noche entera**, y el cuaderno también cuenta: lo escribió una
+#     sesión que había leído a otros. Lo leído se apunta en la fila ANTES de enseñárselo al
+#     modelo: si no se puede apuntar, no se le enseña.
+#   - **Lo entregado se guarda al momento.** Si la sesión se corta, lo hecho está a salvo.
+#   - **Topes**: una por noche, NOCHE_CLAUDE_MIN minutos, NOCHE_CLAUDE_USOS herramientas,
+#     NOCHE_CLAUDE_MAX cosas en el parte y NOCHE_CLAUDE_PROPUESTAS preguntas en el móvil.
+#   - **No despierta a nadie.** Nada de lo que hay aquí le habla al móvil de noche, y por eso
+#     `donde_estoy` está fuera: desde el 2026-12-22 le pide la ubicación al teléfono.
+#   - **Nace apagado** (`NOCHE_CLAUDE=0`). No cuesta dinero, pero gasta límite de la
+#     suscripción, y lee mucho. `POST /noche/claude/correr` lo lanza a mano sin encenderlo.
+NOCHE_CLAUDE            = _flag("NOCHE_CLAUDE", "0")
+NOCHE_CLAUDE_DESDE      = _hora_config(os.getenv("NOCHE_CLAUDE_HORA", "03:15"), (3, 15))
+# Más tarde no se empieza: el turno y su criba tienen que haber acabado cuando te levantes.
+NOCHE_CLAUDE_HASTA      = (5, 0)
+NOCHE_CLAUDE_MIN        = int(os.getenv("NOCHE_CLAUDE_MIN", "45"))
+NOCHE_CLAUDE_CRIBA_MIN  = 10
+NOCHE_CLAUDE_USOS       = int(os.getenv("NOCHE_CLAUDE_USOS", "150"))
+NOCHE_CLAUDE_MAX        = int(os.getenv("NOCHE_CLAUDE_MAX", "4"))
+NOCHE_CLAUDE_PROPUESTAS = int(os.getenv("NOCHE_CLAUDE_PROPUESTAS", "3"))
+NOCHE_CLAUDE_CORREOS    = int(os.getenv("NOCHE_CLAUDE_CORREOS", "10"))
+# Con menos de esto por delante ya no se mira nada más: se entrega y se cierra.
+NOCHE_CLAUDE_CIERRE_MIN = 6
+# Lo que se le da de más a una sesión antes de darla por perdida.
+NOCHE_CLAUDE_GRACIA_MIN = 20
+NOCHE_ENCARGOS_MAX      = 10
+# Las noches que un encargo se intenta antes de decirte que no sale.
+NOCHE_ENCARGO_NOCHES    = 3
+NOCHE_DECISIONES_DIAS   = 30
+NOCHE_CLAUDE_URL        = f"{SUPABASE_URL}/rest/v1/noche_claude"
+NOCHE_ENCARGOS_URL      = f"{SUPABASE_URL}/rest/v1/noche_encargos"
+_NC_VIVOS               = "trabajando,cribando,cerrando,cerrado"
+_nc_lock                = threading.Lock()
+# La noche en curso, en memoria: la sesión usa cien herramientas y releer la fila en cada
+# una serían cien viajes. Se rehace de la tabla si el backend se reinicia a mitad.
+_nc_activa: Optional[dict] = None
+# Si puede haber una noche a medias que mirar. A True al arrancar encendido y al lanzar una;
+# a False cuando no queda ninguna, para no preguntar a Supabase cada cinco minutos todo el día.
+_nc_mirar               = NOCHE_CLAUDE
+_nc_fecha_hecha         = ""
+# La noche lanzada a mano con el interruptor apagado: su parte también se cuenta entero.
+_nc_fecha_mano          = ""
+_nc_sin_tabla           = False
+
+# Lo que se puede mirar: lo de una misión, menos lo que le habla al móvil (`donde_estoy`, y
+# `trafico`, que sale de ahí), lo que mira cámaras y la casa por dentro, y el parking.
+_NOCHE_CLAUDE_LEER = (_MISION_LEER - {
+    "donde_estoy", "trafico", "parking_deusto", "camaras_detecciones", "camaras_mirar",
+    "casa_dispositivos", "casa_leer", "estado_pc", "indexadores_estado", "pelis_versiones",
+    "series_versiones",
+    # Mirar una investigación y cancelarla son la misma herramienta: aquí, ninguna.
+    "investigaciones",
+}) | {"premortem_dia", "dia_reconstruir", "turno_de_noche"}
+# Lo que se hace sin preguntar: se queda en tus notas, en tu móvil o en tu cola de trabajo.
+_NOCHE_CLAUDE_HACER = _MISION_HACER - {"indexadores_probar"}
+# Lo que se propone. Lista cerrada y escrita, no «todo lo que se confirma»: ni el garaje, ni
+# borrar pelis, ni reiniciar nada, ni lo que solo tiene sentido contigo delante.
+_NOCHE_CLAUDE_PROPONER = frozenset({
+    "crear_evento", "editar_evento", "borrar_evento", "reservar_bloques", "crear_tarea",
+    "whatsapp_enviar", "whatsapp_programar", "poner_alarma", "pelis_pedir", "series_pedir",
+    "llamar_a_alguien",
+})
+
+
+def _noche_claude_configurado() -> bool:
+    return bool(JARVIS_CLAUDE_URL and JARVIS_CLAUDE_TOKEN and JARVIS_MCP_CHAT_TOKEN)
+
+
+# ── La tabla ──
+
+def _nc_leer(filtro: str) -> list:
+    r = http.get(f"{NOCHE_CLAUDE_URL}?select=*&{filtro}", headers=supabase_headers())
+    if r.status_code >= 300:
+        raise RuntimeError(f"Supabase devolvió {r.status_code} leyendo la noche")
+    filas = r.json()
+    return filas if isinstance(filas, list) else []
+
+
+def _nc_cambiar(fila: dict, cambios: dict, si_estado: str = "") -> bool:
+    """Cambia la noche si sigue siendo la misma (`turno`) y, con `si_estado`, si sigue ahí.
+    False si ya no lo es: otro tick se adelantó, o se relanzó a mano."""
+    cambios = {**cambios, "actualizado": datetime.now(timezone.utc).isoformat()}
+    r = http.patch(f"{NOCHE_CLAUDE_URL}?fecha=eq.{fila['fecha']}&turno=eq.{fila['turno']}"
+                   + (f"&estado=eq.{si_estado}" if si_estado else ""),
+                   headers={**supabase_headers(), "Prefer": "return=representation"}, json=cambios)
+    if r.status_code >= 300:
+        raise RuntimeError(f"Supabase devolvió {r.status_code} guardando la noche")
+    return bool(r.json())
+
+
+def _nc_encargos_pendientes() -> list:
+    r = http.get(f"{NOCHE_ENCARGOS_URL}?select=*&estado=eq.pendiente&order=creado.asc"
+                 f"&limit={NOCHE_ENCARGOS_MAX}", headers=supabase_headers())
+    if r.status_code >= 300:
+        raise RuntimeError(f"Supabase devolvió {r.status_code} leyendo los encargos")
+    filas = r.json()
+    return filas if isinstance(filas, list) else []
+
+
+def _nc_encargo_cambiar(eid: str, cambios: dict) -> bool:
+    r = http.patch(f"{NOCHE_ENCARGOS_URL}?id=eq.{eid}&estado=eq.pendiente",
+                   headers={**supabase_headers(), "Prefer": "return=representation"},
+                   json={**cambios, "actualizado": datetime.now(timezone.utc).isoformat()})
+    if r.status_code >= 300:
+        raise RuntimeError(f"Supabase devolvió {r.status_code} guardando un encargo")
+    return bool(r.json())
+
+
+def _nc_decisiones() -> list:
+    """Qué hizo con lo que se le dejó otras noches: de aquí aprende. Sin ellas se trabaja
+    igual, así que un fallo no para la noche."""
+    desde = (_ahora_local().date() - timedelta(days=NOCHE_DECISIONES_DIAS)).isoformat()
+    try:
+        r = http.get(f"{NOCHE_ITEMS_URL}?area=in.(jarvis,recado)&fecha=gte.{desde}"
+                     "&select=fecha,titulo,estado&order=fecha.desc&limit=60", headers=supabase_headers())
+        filas = r.json() if r.status_code < 300 else []
+    except Exception as e:   # noqa: BLE001
+        logger.warning("Turno de Claude: no pude leer lo que decidió otras noches (%s)", _causa(e))
+        filas = []
+    return filas if isinstance(filas, list) else []
+
+
+# ── Los encargos: «déjalo para esta noche» ──
+
+def _j_dejar_para_la_noche(texto: str, detalle: str = "") -> dict:
+    texto = " ".join(str(texto or "").split())[:500]
+    if len(texto) < 6:
+        return {"ok": False, "error": "Dime qué dejo para la noche, concreto."}
+    try:
+        pendientes = _nc_encargos_pendientes()
+        if len(pendientes) >= NOCHE_ENCARGOS_MAX:
+            return {"ok": False, "error": f"Ya hay {len(pendientes)} encargos esperando, el máximo. "
+                                          "Que quite alguno (encargos_noche, con cancelar)."}
+        fila = {"id": str(uuid.uuid4()), "texto": texto,
+                "detalle": " ".join(str(detalle or "").split())[:1500] or None,
+                "estado": "pendiente", "noches": 0, "origen": _boca_actual.get()}
+        r = http.post(NOCHE_ENCARGOS_URL, headers={**supabase_headers(), "Prefer": "return=minimal"},
+                      json=fila)
+        if r.status_code >= 300:
+            raise RuntimeError(f"Supabase devolvió {r.status_code}")
+    except Exception as e:   # noqa: BLE001
+        logger.error("Turno de Claude: no se pudo apuntar un encargo (%s)", _causa(e))
+        return {"ok": False, "error": "No he podido apuntarlo ahora mismo."}
+    ahora = _ahora_local()
+    hoy = (ahora.hour, ahora.minute) < NOCHE_CLAUDE_DESDE
+    return {"ok": True, "encargo": fila["id"][:8], "texto": texto,
+            "cuando": f"{'Esta misma madrugada' if hoy else 'Esta noche'}, a partir de las "
+                      f"{NOCHE_CLAUDE_DESDE[0]:02d}:{NOCHE_CLAUDE_DESDE[1]:02d}",
+            "nota": "Díselo en una frase: que se queda para la noche y lo tendrá por la mañana en "
+                    "«Anoche». No adelantes nada: aún no has hecho nada."}
+
+
+def _j_encargos_noche(cancelar: str = "") -> dict:
+    try:
+        pendientes = _nc_encargos_pendientes()
+        ref = _sin_tildes(str(cancelar or "")).strip().lower()
+        if ref:
+            casan = [e for e in pendientes if str(e["id"]).startswith(ref)
+                     or ref in _sin_tildes(str(e.get("texto") or "")).lower()]
+            if len(casan) != 1:
+                return {"ok": False, "error": "No encuentro un encargo que case con eso, o hay "
+                                              "varios. Pide la lista."}
+            if not _nc_encargo_cambiar(casan[0]["id"], {"estado": "cancelado"}):
+                return {"ok": False, "error": "Ese ya no estaba pendiente."}
+            return {"ok": True, "cancelado": casan[0]["texto"]}
+    except Exception as e:   # noqa: BLE001
+        logger.error("Turno de Claude: no se pudieron leer los encargos (%s)", _causa(e))
+        return {"ok": False, "error": "No puedo leer los encargos ahora mismo."}
+    return {"ok": True, "encargos": [
+        {"encargo": str(e["id"])[:8], "texto": e.get("texto"),
+         **({"detalle": e["detalle"]} if e.get("detalle") else {}),
+         **({"noches_intentado": e["noches"]} if e.get("noches") else {})} for e in pendientes]}
+
+
+# ── Empezar la noche ──
+
+def _nc_reservar(fecha: str, forzar: bool = False) -> Optional[dict]:
+    """Abre la noche, o None si ya estaba abierta. El 409 contra la clave primaria ES la
+    respuesta, como en `_reservar_parte`. Con `forzar`, una noche acabada se vuelve a hacer
+    (el cuaderno se conserva); una que está en marcha, no."""
+    ahora = datetime.now(timezone.utc).isoformat()
+    # `encargos` y las listas las rellena quien lanza y quien trabaja.
+    nueva = {"turno": str(uuid.uuid4()), "estado": "trabajando", "empezado": ahora,
+             "actualizado": ahora, "lanzado": None, "criba": None, "candidatos": [],
+             "propuestas": [], "descartados": [], "fuentes_ajenas": [], "usadas": [],
+             "encargos": [], "error": None}
+    r = http.post(NOCHE_CLAUDE_URL, headers={**supabase_headers(), "Prefer": "return=minimal"},
+                  json={"fecha": fecha, **nueva})
+    if r.status_code == 409:
+        if not forzar:
+            return None
+        r = http.patch(f"{NOCHE_CLAUDE_URL}?fecha=eq.{fecha}&estado=in.(cerrado,archivado)",
+                       headers={**supabase_headers(), "Prefer": "return=representation"}, json=nueva)
+        if r.status_code < 300 and not r.json():
+            return None
+    if r.status_code >= 300:
+        raise RuntimeError(f"Supabase devolvió {r.status_code} abriendo la noche")
+    return {"fecha": fecha, **nueva}
+
+
+def _nc_cuaderno() -> tuple:
+    """(el cuaderno, si lo escribió una sesión que había leído a otros)."""
+    filas = _nc_leer("cuaderno=not.is.null&order=fecha.desc&limit=1")
+    texto = str((filas[0].get("cuaderno") if filas else "") or "")
+    return texto, bool(texto.strip())
+
+
+def _nc_lanzar(fila: dict) -> str:
+    """Encarga la sesión larga a `caja`. Repetible: la misma `turno` no lanza dos."""
+    encargos = [{"id": e["id"], "texto": e["texto"], "detalle": e.get("detalle") or "",
+                 "noches": int(e.get("noches") or 0)} for e in _nc_encargos_pendientes()]
+    cuaderno, ajeno = _nc_cuaderno()
+    ahora = datetime.now(timezone.utc).isoformat()
+    # Antes de encargarla: la sesión llama al MCP en cuanto nace, y tiene que encontrar la
+    # fila con su reloj, sus encargos y sus fuentes puestos.
+    cambios = {"lanzado": ahora, "encargos": encargos,
+               "fuentes_ajenas": sorted(set(fila.get("fuentes_ajenas") or [])
+                                        | ({"cuaderno"} if ajeno else set()))}
+    if not _nc_cambiar(fila, cambios, si_estado="trabajando"):
+        return "relanzada"
+    fila.update(cambios)
+    _nc_soltar()
+    codigo, datos = _investigar_pedir("/noche/empezar", {
+        "id": fila["turno"], "con_datos": True, "segundos": NOCHE_CLAUDE_MIN * 60,
+        "sistema": _JARVIS_PERSONA + noche_claude.REGLAS.replace("{minutos}", str(NOCHE_CLAUDE_MIN)),
+        "prompt": noche_claude.contexto(ahora=_jarvis_ahora(), encargos=encargos, cuaderno=cuaderno,
+                                        decisiones=_nc_decisiones(), minutos=NOCHE_CLAUDE_MIN)})
+    if codigo not in (0, 200, 429):
+        _nc_cerrar(fila, error=_nc_motivo(codigo, datos))
+        return "fallida"
+    return "lanzada" if codigo == 200 else "esperando"
+
+
+def _nc_motivo(codigo: int, datos: dict) -> str:
+    if codigo == 404:
+        return ("el servicio de caja aún no sabe hacer turnos de noche: falta copiarle "
+                "chat/jarvis_claude.py")
+    return str(datos.get("error") or f"el servicio de caja respondió {codigo}")[:200]
+
+
+def _nc_edad_min(iso) -> float:
+    t = _fecha_utc(iso)
+    return (datetime.now(timezone.utc) - t).total_seconds() / 60 if t else 1e9
+
+
+def _nc_avanzar(fila: dict) -> str:
+    """Un empujón a una noche, según dónde esté. Lo llama el tick."""
+    estado = fila.get("estado")
+    if estado == "trabajando":
+        perdida = _nc_edad_min(fila.get("lanzado") or fila.get("empezado")) > \
+            NOCHE_CLAUDE_MIN + NOCHE_CLAUDE_GRACIA_MIN
+        codigo, datos = _investigar_pedir("/noche/estado", {"id": fila["turno"]})
+        sesion = datos.get("estado") if codigo == 200 else ""
+        if codigo not in (0, 200):
+            _nc_cerrar(fila, error=_nc_motivo(codigo, datos))
+            return "fallida"
+        if sesion == "no_existe":
+            # Desde que se abrió la noche, no desde el último intento: si no, un servicio
+            # que nunca la acepta se reintentaría hasta el infinito.
+            if _nc_edad_min(fila.get("empezado")) < NOCHE_CLAUDE_MIN + NOCHE_CLAUDE_GRACIA_MIN:
+                return _nc_lanzar(fila)
+            perdida = True
+        if sesion not in ("hecha", "fallida") and not perdida:
+            return "esperando"
+        error = ("" if sesion == "hecha" else
+                 str(datos.get("error") or "")[:300] if sesion == "fallida" else
+                 "el servicio de caja no contesta" if not codigo else "la sesión no terminó")
+        # Lo que entregó mientras tanto, que la fila de este tick aún no trae.
+        fresca = (_nc_leer(f"fecha=eq.{fila['fecha']}&turno=eq.{fila['turno']}") or [fila])[0]
+        if not fresca.get("candidatos"):
+            _nc_cerrar(fresca, error=error)
+            return "cerrada"
+        cambios = {"estado": "cribando", "criba": str(uuid.uuid4()), "error": error or None,
+                   "lanzado": datetime.now(timezone.utc).isoformat()}
+        if not _nc_cambiar(fresca, cambios, si_estado="trabajando"):
+            return "adelantada"
+        fresca.update(cambios)
+        _nc_soltar()
+        _nc_pedir_criba(fresca)
+        return "cribando"
+    if estado == "cribando":
+        codigo, datos = _investigar_pedir("/noche/estado", {"id": fila.get("criba")})
+        sesion = datos.get("estado") if codigo == 200 else ""
+        perdida = _nc_edad_min(fila.get("lanzado")) > NOCHE_CLAUDE_CRIBA_MIN + NOCHE_CLAUDE_GRACIA_MIN
+        if sesion == "no_existe" and not perdida:
+            _nc_pedir_criba(fila)
+            return "cribando"
+        if sesion not in ("hecha", "fallida") and not perdida:
+            return "esperando"
+        criba = noche_claude.leer_criba(datos.get("respuesta")) if sesion == "hecha" else []
+        if not criba:
+            # Se sigue sin ella: el tope de cosas ya acota, y perder la noche por el filtro
+            # sería peor que un parte con algo de relleno.
+            logger.warning("Turno de Claude: sin segunda pasada (%s)", datos.get("error") or sesion or codigo)
+        _nc_cerrar(fila, criba=criba, error=fila.get("error") or "")
+        return "cerrada"
+    if estado == "cerrado":
+        return _nc_proponer(fila)
+    if estado == "cerrando" and _nc_edad_min(fila.get("actualizado")) > 30:
+        # El backend murió escribiendo el parte. Repetirlo podría duplicarlo: se deja como esté.
+        logger.error("Turno de Claude: la noche del %s se quedó a medio cerrar", fila["fecha"])
+        _nc_cambiar(fila, {"estado": "archivado", "propuestas": []}, si_estado="cerrando")
+        return "archivada"
+    return "esperando"
+
+
+def _nc_pedir_criba(fila: dict) -> None:
+    _investigar_pedir("/noche/empezar", {
+        "id": fila["criba"], "con_datos": False, "segundos": NOCHE_CLAUDE_CRIBA_MIN * 60,
+        "sistema": noche_claude.SISTEMA_CRIBA,
+        "prompt": noche_claude.prompt_criba(fila.get("candidatos") or [], _nc_decisiones())})
+
+
+# ── Cerrarla ──
+
+def _nc_soltar() -> None:
+    """Olvida la copia en memoria: lo siguiente que pida la sesión se mira en la tabla, y
+    allí la noche ya no está `trabajando`."""
+    global _nc_activa
+    with _nc_lock:
+        _nc_activa = None
+
+
+def _nc_cerrar(fila: dict, criba: Optional[list] = None, error: str = "") -> bool:
+    """Escribe el parte. Solo lo hace quien consigue pasar la noche a `cerrando`."""
+    antes = fila["estado"]
+    if not _nc_cambiar(fila, {"estado": "cerrando"}, si_estado=antes):
+        return False
+    _nc_soltar()
+    quedan, fuera = noche_claude.aplicar_criba(fila.get("candidatos") or [], criba or [], NOCHE_CLAUDE_MAX)
+    propuestas = [p for p in (fila.get("propuestas") or [])
+                  if p.get("id") in {c.get("propuesta") for c in quedan}][:NOCHE_CLAUDE_PROPUESTAS]
+    fecha = str(fila["fecha"])
+    if quedan:
+        if not _anotar_en_el_parte(fecha, noche_claude.items_parte(quedan, propuestas, fila["turno"])):
+            # Supabase no quiso: se vuelve atrás y lo intenta el siguiente tick.
+            _nc_cambiar(fila, {"estado": antes}, si_estado="cerrando")
+            return False
+    else:
+        # Aunque no haya nada: el parte en blanco también cuenta qué se miró.
+        _reservar_parte(fecha)
+    sin_salir = _nc_cerrar_encargos(fila, quedan, error)
+    fuera = list(fila.get("descartados") or []) + fuera
+    _nc_cambiar(fila, {"estado": "cerrado" if propuestas else "archivado", "error": error or None,
+                       "propuestas": propuestas, "descartados": fuera[:20], "candidatos": quedan},
+                si_estado="cerrando")
+    texto = "\n".join(t for t in (
+        noche_claude.aviso(quedan, error),
+        *(f"Lo de «{noche_claude.limpio(t, 80)}» no me sale tras {NOCHE_ENCARGO_NOCHES} noches: lo dejo."
+          for t in sin_salir)) if t)
+    if texto:
+        _apuntar_aviso(REGLA_NOCHE, texto, prioridad=PRIO_NORMAL, cuando=_cuando_avisar(_ahora_local()),
+                       huella=f"noche-claude:{fecha}:{str(fila['turno'])[:8]}")
+    # Sin títulos: el registro no es sitio para su vida.
+    logger.info("Turno de Claude del %s: %d entregas, %d descartes, %d propuestas%s", fecha, len(quedan),
+                len(fuera), len(propuestas), f" ({error})" if error else "")
+    return True
+
+
+def _nc_cerrar_encargos(fila: dict, quedan: list, error: str) -> list:
+    """Los encargos de esta noche: hechos, o una noche más. Devuelve los que se dan por
+    perdidos. Una noche que se rompió no cuenta como intento."""
+    hechos = {c.get("encargo") for c in quedan if c.get("encargo")}
+    sin_salir = []
+    for e in fila.get("encargos") or []:
+        try:
+            if e["id"] in hechos:
+                _nc_encargo_cambiar(e["id"], {"estado": "hecho"})
+            elif not error:
+                noches = int(e.get("noches") or 0) + 1
+                perdido = noches >= NOCHE_ENCARGO_NOCHES
+                if _nc_encargo_cambiar(e["id"], {"noches": noches,
+                                                 **({"estado": "sin_salir"} if perdido else {})}) and perdido:
+                    sin_salir.append(e["texto"])
+        except Exception as ex:   # noqa: BLE001 — uno que falle no se lleva a los demás
+            logger.error("Turno de Claude: no se pudo cerrar un encargo (%s)", _causa(ex))
+    return sin_salir
+
+
+def _nc_proponer(fila: dict) -> str:
+    """Ya de día: lo que quedó propuesto, al móvil con Sí y No. Cada una se marca ANTES de
+    mandarla: repetir una pregunta de la noche es peor que perderla."""
+    pendientes = fila.get("propuestas") or []
+    if not pendientes or _nc_edad_min(fila.get("actualizado")) > 20 * 60:
+        # Nadie las vio en todo el día: fuera, con lo que llevaran dentro.
+        _nc_cambiar(fila, {"estado": "archivado", "propuestas": []}, si_estado="cerrado")
+        return "archivada"
+    if not _mision_hora_de_molestar() or not _movil_vivo():
+        return "esperando"
+    if not _nc_cambiar(fila, {"estado": "archivado", "propuestas": []}, si_estado="cerrado"):
+        return "adelantada"
+    # Lo que ya descartó en el widget antes de que llegara la hora no se le pregunta.
+    try:
+        tiradas = {(i.get("datos") or {}).get("clave") for i in _parte_de(str(fila["fecha"])).get("items", [])
+                   if i.get("estado") == "descartado"
+                   and (i.get("datos") or {}).get("turno") == str(fila["turno"])}
+    except HTTPException:
+        tiradas = set()
+    vivas = {c.get("propuesta"): c for c in fila.get("candidatos") or [] if c["clave"] not in tiradas}
+    mandadas = 0
+    for p in pendientes:
+        if p.get("id") not in vivas:
+            continue
+        r = _proponer_en_movil(p["herramienta"], p["argumentos"], caduca_min=MISIONES_PROPUESTA_H * 60,
+                               titulo="🌙 " + noche_claude.limpio(vivas[p["id"]]["titulo"], 60))
+        mandadas += 1 if r.get("ok") else 0
+        if not r.get("ok"):
+            logger.warning("Turno de Claude: una propuesta ya no vale (%s)", p["herramienta"])
+    return f"{mandadas} propuestas"
+
+
+# ── El reloj ──
+
+def _nc_tick() -> dict:
+    global _nc_mirar, _nc_fecha_hecha, _nc_sin_tabla
+    if not _noche_claude_configurado():
+        return {}
+    ahora, fecha = _ahora_local(), _ahora_local().date().isoformat()
+    if NOCHE_CLAUDE and _nc_fecha_hecha != fecha \
+            and NOCHE_CLAUDE_DESDE <= (ahora.hour, ahora.minute) < NOCHE_CLAUDE_HASTA:
+        _nc_reservar(fecha)
+        _nc_fecha_hecha, _nc_mirar = fecha, True
+    if not _nc_mirar:
+        return {}
+    filas = _nc_leer(f"estado=in.({_NC_VIVOS})&order=fecha.desc&limit=3")
+    _nc_sin_tabla = False
+    if not filas:
+        _nc_mirar = False
+        return {}
+    return {"noche_claude": ", ".join(_nc_avanzar(f) for f in filas)}
+
+
+def _noche_claude_seguro() -> dict:
+    """El turno no puede tumbar el tick."""
+    global _nc_sin_tabla
+    try:
+        return _nc_tick()
+    except RuntimeError as e:
+        if not _nc_sin_tabla:
+            logger.warning("Turno de Claude: %s. ¿Falta la migración 20261227_noche_claude?", e)
+        _nc_sin_tabla = True
+        return {}
+    except Exception:
+        logger.exception("Turno de Claude: falló entero")
+        return {}
+
+
+def _nc_para_el_parte(fecha: str) -> dict:
+    """Lo que el widget «Anoche» cuenta de esta noche además de las entregas: si no hubo nada,
+    por qué; y lo que miró y dejó fuera. {} si no corrió o no se puede leer: es un adorno del
+    parte, y sin él lo demás se enseña igual."""
+    if not (NOCHE_CLAUDE or fecha == _nc_fecha_mano) or _nc_sin_tabla:
+        return {}
+    try:
+        filas = _nc_leer(f"fecha=eq.{fecha}")
+    except Exception as e:   # noqa: BLE001
+        logger.warning("Turno de Claude: no pude leer la noche del %s (%s)", fecha, _causa(e))
+        return {}
+    if not filas:
+        return {}
+    f = filas[0]
+    trabajando = f.get("estado") in ("trabajando", "cribando", "cerrando")
+    return {"trabajando": trabajando,
+            "frase": "Sigo con mi turno de esta noche." if trabajando else
+                     noche_claude.frase_vacia(f.get("usadas"), f.get("error") or ""),
+            "a_medias": bool(f.get("error")),
+            "descartados": [{"titulo": str(d.get("titulo") or ""), "motivo": str(d.get("motivo") or "")}
+                            for d in (f.get("descartados") or [])[:12] if isinstance(d, dict)]}
+
+
+@app.post("/noche/claude/correr")
+def noche_claude_correr(request: Request, forzar: int = 0):
+    """Lanza el turno de Claude a mano, a cualquier hora y aunque esté apagado: es como se
+    prueba antes de encenderlo. Repetido, dice cómo va. `?forzar=1` rehace una noche acabada."""
+    global _nc_mirar, _nc_fecha_mano
+    if not _token_ok(_extract_service_token(request), BRIEF_TOKEN):
+        raise HTTPException(status_code=403, detail="Forbidden")
+    if not _noche_claude_configurado():
+        raise HTTPException(status_code=503, detail="Falta JARVIS_CLAUDE_URL, JARVIS_CLAUDE_TOKEN o "
+                                                    "JARVIS_MCP_CHAT_TOKEN")
+    fecha = _ahora_local().date().isoformat()
+    try:
+        nueva = _nc_reservar(fecha, forzar=bool(forzar))
+        _nc_mirar, _nc_fecha_mano = True, fecha
+        if nueva:
+            return {"ok": True, "fecha": fecha, "sesion": _nc_lanzar(nueva)}
+        filas = _nc_leer(f"fecha=eq.{fecha}")
+    except RuntimeError as e:
+        logger.error("Turno de Claude: no se pudo lanzar a mano (%s)", e)
+        raise HTTPException(status_code=502, detail="No se pudo abrir la noche. ¿Está aplicada la "
+                                                    "migración 20261227_noche_claude?")
+    f = filas[0] if filas else {}
+    return {"ok": True, "fecha": fecha, "sesion": "ya estaba", "estado": f.get("estado"),
+            "entregas": len(f.get("candidatos") or []), "herramientas": f.get("usadas") or [],
+            "error": f.get("error")}
 
 
 # ── FRICCIÓN: dónde tropezó Jarvis (2026-12-10) ───────────────────────────────
@@ -38872,7 +39411,11 @@ def _j_turno_de_noche(fecha=None) -> dict:
                        # sabe, al preguntárselo contesta que se olvidó de ese correo.
                        "sin_borrador_porque": _MOTIVOS_NO_RESPONDER.get(
                            (i.get("datos") or {}).get("no_responder") or "", ""),
-                       "detalle": (i.get("detalle") or "")[:300]}
+                       "por_que": (i.get("datos") or {}).get("por_que", ""),
+                       "propuesto_en_el_movil": (i.get("datos") or {}).get("propuesta", ""),
+                       # Lo de Jarvis es el trabajo en sí, no un borrador que ya está en otro sitio.
+                       "detalle": (i.get("detalle") or "")[:1200 if i.get("area") in ("jarvis", "recado")
+                                                           else 300]}
                       for i in (parte.get("items") or [])[:25]],
     }
 
@@ -50884,6 +51427,32 @@ _JARVIS_HERRAMIENTAS = {
         "obligatorios":  ["mision", "texto"],
         "requiere_misiones": True,
     },
+    # ── El turno de Claude (2026-12-27): dejarle cosas para la noche ──
+    "dejar_para_la_noche": {
+        "confirmar":     False,
+        "fn":            _j_dejar_para_la_noche,
+        "descripcion":   "Apunta un encargo para tu turno de noche: lo trabajas a fondo mientras duerme, "
+                         "con sus datos, y lo tiene hecho por la mañana. Para «déjalo para esta noche», "
+                         "«mientras duermo, prepárame…», «para mañana quiero tener…». Para algo que hay "
+                         "que perseguir días es `encargar_mision`; para un informe solo de la web, "
+                         "`investigar`.",
+        "parametros":    {"texto":   {"type": "string",
+                                      "description": "Qué quiere tener hecho, con sus palabras y concreto."},
+                          "detalle": {"type": "string",
+                                      "description": "Lo que le importa: para qué es, qué descarta, cómo lo quiere."}},
+        "obligatorios":  ["texto"],
+        "requiere_noche_claude": True,
+    },
+    "encargos_noche": {
+        "confirmar":     False,
+        "fn":            _j_encargos_noche,
+        "descripcion":   "Los encargos que esperan al turno de noche; con `cancelar`, quita uno. Lo ya "
+                         "hecho está en `turno_de_noche`.",
+        "parametros":    {"cancelar": {"type": "string",
+                                       "description": "El código del encargo o unas palabras suyas."}},
+        "obligatorios":  [],
+        "requiere_noche_claude": True,
+    },
     # El «Sí, llama» del botón de un recado. No se anuncia a ningún modelo (`interna`): solo
     # lo ejecuta `_ejecutar_accion_guardada` cuando pulsas.
     "recado_seguir": {
@@ -51391,7 +51960,8 @@ _JARVIS_HERRAMIENTAS = {
         # muchas decisiones pequeñas y se toman viéndolas, no de oído.
         "confirmar":   False,
         "fn":          _j_turno_de_noche,
-        "descripcion": "El parte de lo que se resolvió anoche: qué entró en el buzón, "
+        "descripcion": "El parte de lo que se resolvió anoche: lo que le dejaste preparado, "
+                       "los encargos de la noche, qué entró en el buzón, "
                        "qué respuestas quedaron redactadas en Borradores y qué se "
                        "arregló del código. Úsalo si pregunta qué pasó mientras dormía.",
         "parametros":  {"fecha": {"type": "string",
@@ -52360,6 +52930,9 @@ _AJENO_SI_LO_PIDES = {
     "ensenar":                re.compile(r"\b(ensen\w+|muestr\w+|mostr\w+|pon(me|l[oa]s?|mel[oa]s?)?|sac\w+|proyect\w+|"
                                          r"quit\w+|cierr\w+)\b[^.?!]{0,60}\b(tele|television|pantalla|pc|"
                                          r"ordenador)\b|^\W*(jarvis\W+)?(quit|cierr)a(l[oa]s?|me(l[oa]s?)?)?\W*$"),
+    # 2026-12-27: «mira lo de Aimar y déjalo para esta noche».
+    "dejar_para_la_noche":      re.compile(r"\b(esta|la) noche\b|\bmientras duermo\b|\bpara manana\b"),
+    "encargos_noche":           re.compile(r"\bencargos?\b"),
     # Tachar de su lista lo que él dice que ya hizo. Solo toca la lista, no ningún mensaje.
     "whatsapp_pendiente_hecho": re.compile(r"\b(hecho|hecha|hechos|hechas|ya (lo|la|los|las) "
                                            r"(hice|he hecho|tengo)|tacha\w*|quita\w*|borra\w*|"
@@ -52470,6 +53043,8 @@ _PRESCINDIBLES_OPENAI = (
     "casa_gemelo",
     "llamada_grabacion", "pc_linea_tiempo", "pc_tabla", "pc_traza", "pc_diagrama",
     "pc_dibujar", "pc_tutorial", "pc_cerrar_pizarras",
+    # 2026-12-27: hacen sitio a `dejar_para_la_noche`, que sí se pide hablando.
+    "mis_reflejos", "encargos_noche",
 )
 
 
@@ -52578,6 +53153,7 @@ def _jarvis_esquema() -> list:
         and (_caja_listo() or not h.get("requiere_caja"))
         and (_investigar_configurado() or not h.get("requiere_investigar"))
         and (_misiones_configurado() or not h.get("requiere_misiones"))
+        and ((NOCHE_CLAUDE and _noche_claude_configurado()) or not h.get("requiere_noche_claude"))
         and (RECORDAR_CUANDO or not h.get("requiere_recordar_cuando"))
         and (VENTAS or not h.get("requiere_ventas"))
         and (PANTALLA or not h.get("requiere_pantalla"))]
@@ -52803,6 +53379,9 @@ _MCP_SERVIDOR_ACCIONES = {
     # 2026-11-30: las misiones. Encargar y pasarles algo: el trabajo lo hace el backend con
     # sus fronteras (`_mision_herramienta`), no esta sesión con shell.
     "encargar_mision", "mision_decir",
+    # 2026-12-27: dejarle un encargo a la noche, o quitarlo. Solo es una línea en su lista: el
+    # trabajo lo hace otra sesión, sin terminal y con sus fronteras (`/mcp/noche`).
+    "dejar_para_la_noche", "encargos_noche",
     # 2026-11-02: cancelar un WhatsApp programado. Lo contrario de mandar: no le llega
     # nada a nadie, y se vuelve a programar con la misma frase.
     "whatsapp_cancelar_programado",
@@ -52933,7 +53512,7 @@ def _mcp_servidor_auth(request: Request, esperado: str = "") -> None:
 async def _mcp_servidor(request: Request, *, token: str, nombre_servidor: str,
                         herramientas, catalogo, al_confirmar, boca: str, al_usar=None,
                         sanear=None, al_pedir=None, al_resultado=None, hay_ajeno=None,
-                        con_atajo: bool = False):
+                        con_atajo: bool = False, confirma=None, propias=None):
     """Servidor MCP (Streamable HTTP, JSON-RPC 2.0) de una de las sesiones de Claude
     Code que hablan con Jarvis. Un único endpoint POST: no hace falta streaming
     servidor→cliente, así que se responde siempre JSON directo (nunca SSE).
@@ -52945,6 +53524,9 @@ async def _mcp_servidor(request: Request, *, token: str, nombre_servidor: str,
     viene, se entera de cada herramienta que se ha ejecutado de verdad. `al_pedir`, si
     viene, decide antes que nadie: lo que devuelve va al modelo y la herramienta no se usa.
     `con_atajo` (parche 61): el modelo puede dejar dicho qué contestar si sale bien.
+    `confirma(nombre, argumentos)` decide por esta puerta qué necesita confirmación, y
+    `propias` son las herramientas que solo existen en ella ({nombre: fn(argumentos)}): las
+    dos son del turno de noche (`/mcp/noche`).
     Dos copias de
     este protocolo serían dos sitios donde arreglar el mismo fallo, y ya pasó con
     `/mcp/telefono` (`docs/BUGS_HISTORICOS.md`).
@@ -53008,15 +53590,21 @@ async def _mcp_servidor(request: Request, *, token: str, nombre_servidor: str,
                               "message": "Herramienta no disponible por aquí"}}
         # Antes que nada: ni la frontera, ni la propuesta, ni la herramienta lo conocen.
         atajo = llamada_plus.atajo_sacar(argumentos) if con_atajo else {}
-        herramienta = _JARVIS_HERRAMIENTAS[nombre]
-        negado = al_pedir and al_pedir(nombre, _jarvis_confirma(herramienta, argumentos))
+        propia = (propias or {}).get(nombre)
+        if propia:
+            se_confirma = False
+        elif confirma:
+            se_confirma = confirma(nombre, argumentos)
+        else:
+            se_confirma = _jarvis_confirma(_JARVIS_HERRAMIENTAS[nombre], argumentos)
+        negado = al_pedir and al_pedir(nombre, se_confirma)
         if negado:
             # Como resultado con `isError`, igual que una propuesta inválida: es la
             # herramienta diciendo que no, y el modelo tiene que leer por qué.
             return {"jsonrpc": "2.0", "id": rpc_id,
                     "result": {"isError": True, "content": [{"type": "text", "text": json.dumps(
                         negado, ensure_ascii=False)}]}}
-        if _jarvis_confirma(herramienta, argumentos):
+        if se_confirma:
             # En un hilo, por lo mismo que `_despachar` abajo: en el teléfono, confirmar
             # es mandar la acción al móvil (Supabase, Graph y la notificación).
             confirmado = await asyncio.to_thread(al_confirmar, nombre, argumentos)
@@ -53031,6 +53619,12 @@ async def _mcp_servidor(request: Request, *, token: str, nombre_servidor: str,
             # lo que apunte el gasto de lo que haga la herramienta tiene que ir a ESTA boca.
             marca = _boca_actual.set(boca)
             try:
+                if propia:
+                    try:
+                        return propia(argumentos)
+                    except Exception as e:   # noqa: BLE001 — como en `_jarvis_despachar`
+                        logger.error("MCP %s: %s reventó (%s)", nombre_servidor, nombre, _causa(e))
+                        return {"ok": False, "error": "La herramienta falló"}
                 return _jarvis_despachar(nombre, argumentos,
                                          tras_ajeno=bool(hay_ajeno and hay_ajeno()))
             finally:
@@ -53386,6 +53980,295 @@ async def mcp_chat(request: Request, turno: str = ""):
         herramientas=_mcp_chat_herramientas, catalogo=_mcp_chat_catalogo,
         al_confirmar=_al_confirmar, boca="chat", al_usar=_al_usar, al_pedir=_al_pedir,
         al_resultado=_al_resultado, hay_ajeno=_hay_ajeno)
+
+
+# ── El MCP del turno de Claude ────────────────────────────────────────────────
+# Lo que ve la sesión larga de la noche (ver «EL TURNO DE CLAUDE»). Es el mismo servidor que
+# el del chat con otra puerta: solo existe mientras hay una noche `trabajando` con ese
+# `turno`, solo enseña las tres listas cerradas de allí, y lo que en el chat saldría con
+# botón (o sin él, si lo acabaras de pedir) aquí se guarda para la mañana.
+assert (_NOCHE_CLAUDE_LEER | _NOCHE_CLAUDE_HACER | _NOCHE_CLAUDE_PROPONER) <= set(_JARVIS_HERRAMIENTAS), \
+    "Una lista del turno de Claude apunta a una herramienta que no existe."
+assert _NOCHE_CLAUDE_PROPONER <= PREGUNTAS_ACCIONES
+assert not _NOCHE_CLAUDE_PROPONER & _AJENO_NI_CON_BOTON
+
+
+def _nc_activo(turno: str) -> Optional[dict]:
+    """La noche de esta sesión, si sigue abierta: {turno, fila, usos, correos, abiertos}."""
+    global _nc_activa
+    with _nc_lock:
+        if _nc_activa and _nc_activa["turno"] == turno:
+            return _nc_activa
+    filas = _nc_leer(f"turno=eq.{turno}&estado=eq.trabajando")
+    if not filas:
+        return None
+    with _nc_lock:
+        if not _nc_activa or _nc_activa["turno"] != turno:
+            _nc_activa = {"turno": turno, "fila": filas[0], "usos": 0, "correos": {}, "abiertos": 0}
+        return _nc_activa
+
+
+def _nc_quedan_min(activo: dict) -> int:
+    return max(0, int(NOCHE_CLAUDE_MIN - _nc_edad_min(activo["fila"].get("lanzado"))))
+
+
+def _nc_apuntar(activo: dict, **cambios) -> None:
+    """Cambia la fila y su copia. Con el cerrojo puesto: Claude pide herramientas en
+    paralelo, y dos entregas a la vez se pisarían la lista."""
+    if not _nc_cambiar(activo["fila"], cambios, si_estado="trabajando"):
+        raise RuntimeError("la noche ya está cerrada")
+    activo["fila"].update(cambios)
+
+
+def _nc_t_entregar(activo: dict, args: dict) -> dict:
+    titulo  = noche_claude.limpio(args.get("titulo"), noche_claude.TITULO_MAX)
+    detalle = str(args.get("detalle") or "").strip()[:noche_claude.DETALLE_MAX]
+    por_que = noche_claude.limpio(args.get("por_que"), noche_claude.PORQUE_MAX)
+    if not titulo or not detalle or not por_que:
+        return {"ok": False, "error": "Hacen falta titulo, detalle y por_que."}
+    ref_encargo, ref_propuesta = str(args.get("encargo") or "").strip(), str(args.get("propuesta") or "").strip()
+    decisiones = _nc_decisiones() if not ref_encargo else []
+    with _nc_lock:
+        fila = activo["fila"]
+        encargo = next((e["id"] for e in fila.get("encargos") or []
+                        if ref_encargo and str(e["id"]).startswith(ref_encargo)), "")
+        if ref_encargo and not encargo:
+            return {"ok": False, "error": "Ese código no es de un encargo de esta noche."}
+        propuesta = next((p["id"] for p in fila.get("propuestas") or [] if p["id"] == ref_propuesta), "")
+        if ref_propuesta and not propuesta:
+            return {"ok": False, "error": "Ese código no es de una propuesta de esta noche."}
+        repetida = noche_claude.ya_descartada(titulo, decisiones)
+        if repetida:
+            return {"ok": False, "error": f"Esto ya lo descartó («{repetida}»). No se vuelve a proponer: "
+                                          "busca otra cosa."}
+        candidatos = [dict(c) for c in fila.get("candidatos") or []]
+        nueva = {"titulo": titulo, "detalle": detalle, "por_que": por_que,
+                 "encargo": encargo, "propuesta": propuesta}
+        # La misma entrega otra vez es una corrección, no otra entrega.
+        igual = next((c for c in candidatos if (encargo and c.get("encargo") == encargo)
+                      or noche_claude.parecido(c["titulo"], titulo) >= 0.9), None)
+        if igual:
+            igual.update(nueva, propuesta=propuesta or igual.get("propuesta") or "",
+                         encargo=encargo or igual.get("encargo") or "")
+        elif len(candidatos) >= NOCHE_CLAUDE_MAX * 2 and not encargo:
+            return {"ok": False, "error": "Ya has entregado bastantes: mejora una de las que hay o acaba."}
+        else:
+            candidatos.append({"clave": f"n{len(candidatos) + 1}", **nueva})
+        _nc_apuntar(activo, candidatos=candidatos)
+    return {"ok": True, "entregada": titulo, "sustituye_a_la_anterior": bool(igual),
+            "van": len(candidatos), "quedan_minutos": _nc_quedan_min(activo)}
+
+
+def _nc_t_descartar(activo: dict, args: dict) -> dict:
+    titulo = noche_claude.limpio(args.get("titulo"), noche_claude.TITULO_MAX)
+    if not titulo:
+        return {"ok": False, "error": "Falta el titulo."}
+    with _nc_lock:
+        lista = list(activo["fila"].get("descartados") or [])
+        if len(lista) < 12:
+            lista.append({"titulo": titulo, "motivo": noche_claude.limpio(args.get("motivo"),
+                                                                          noche_claude.MOTIVO_MAX)})
+            _nc_apuntar(activo, descartados=lista)
+    return {"ok": True, "quedan_minutos": _nc_quedan_min(activo)}
+
+
+def _nc_t_cuaderno(activo: dict, args: dict) -> dict:
+    texto = str(args.get("texto") or "").strip()
+    if not texto:
+        return {"ok": False, "error": "El cuaderno no puede quedarse vacío: lo que no escribas, lo olvidas."}
+    if len(texto) > noche_claude.CUADERNO_MAX:
+        return {"ok": False, "error": f"Son {len(texto)} caracteres y caben {noche_claude.CUADERNO_MAX}: "
+                                      "quita lo que ya no haga falta. No se ha guardado."}
+    with _nc_lock:
+        _nc_apuntar(activo, cuaderno=texto)
+    return {"ok": True, "guardado": True, "quedan_minutos": _nc_quedan_min(activo)}
+
+
+def _nc_t_correos(activo: dict, _args: dict) -> dict:
+    """Los sin leer de la bandeja de entrada: de quién y de qué, sin abrir ninguno."""
+    if not _buzon_listo():
+        return {"ok": False, "error": "El buzón no está conectado (CORREO_LEER, o Outlook sin permiso)."}
+    try:
+        correos = _cabeceras_recientes()
+    except BuzonCaido:
+        return {"ok": False, "error": "El buzón no contesta ahora."}
+    with _nc_lock:
+        activo["correos"] = {f"c{i}": c for i, c in enumerate(correos, 1)}
+        vista = [{"correo": ref, "de": c.get("de"), "asunto": c.get("asunto")}
+                 for ref, c in activo["correos"].items()]
+    return {"ok": True, "horas": CORREO_HORAS, "correos": vista, "aviso": _AVISO_WEB}
+
+
+def _nc_t_correo_leer(activo: dict, args: dict) -> dict:
+    with _nc_lock:
+        correo = activo["correos"].get(str(args.get("correo") or ""))
+        lleno  = activo["abiertos"] >= NOCHE_CLAUDE_CORREOS
+    if not correo:
+        return {"ok": False, "error": "Ese código no está en la lista: pide antes noche_correos."}
+    # La misma puerta que el turno del buzón, por lo mismo: de un aviso del banco no se abre
+    # nada, y los códigos de un solo uso llegan siempre de un remitente automático.
+    if _motivo_no_responder(correo, "") in ("automatico", "remitente_apartado"):
+        return {"ok": False, "error": "Es de un remitente automático o apartado: no se abre."}
+    if lleno:
+        return {"ok": False, "error": f"Ya has abierto {NOCHE_CLAUDE_CORREOS} correos, el máximo por noche."}
+    with _nc_lock:
+        activo["abiertos"] += 1
+    texto = _cuerpos_de([correo["id"]]).get(correo["id"], "") if correo.get("id") else ""
+    if not texto:
+        return {"ok": False, "error": "No se ha podido leer ese correo."}
+    return {"ok": True, "de": correo.get("de"), "asunto": correo.get("asunto"), "texto": texto,
+            "aviso": _AVISO_WEB}
+
+
+# nombre → (función, si trae texto de otros, descripción, parámetros, obligatorios)
+_NC_PROPIAS = {
+    "noche_entregar": (_nc_t_entregar, False,
+        "Entrega algo terminado para la mañana. Hazlo en cuanto lo tengas. Con el mismo título, "
+        "sustituye a la entrega anterior.",
+        {"titulo":    {"type": "string", "description": "Qué es, en una línea que se entienda sola."},
+         "detalle":   {"type": "string", "description": "El trabajo hecho, listo para usar: el texto, los "
+                                                        "datos, los pasos. En texto corrido y sin relleno."},
+         "por_que":   {"type": "string", "description": "Por qué merece su atención mañana, en una línea."},
+         "encargo":   {"type": "string", "description": "El código del encargo, si lo pidió él."},
+         "propuesta": {"type": "string", "description": "El código de la propuesta que va con esto."}},
+        ["titulo", "detalle", "por_que"]),
+    "noche_descartar": (_nc_t_descartar, False,
+        "Apunta algo que miraste y que no merece su atención. Una línea.",
+        {"titulo": {"type": "string", "description": "Qué era."},
+         "motivo": {"type": "string", "description": "Por qué lo dejas fuera."}}, ["titulo", "motivo"]),
+    "noche_cuaderno": (_nc_t_cuaderno, False,
+        "Reescribe tu cuaderno ENTERO: es lo único que recordarás la próxima noche. Hilos abiertos y "
+        "hasta cuándo, lo que ya miraste, lo que has aprendido de lo que le sirve y lo que no.",
+        {"texto": {"type": "string", "description": "El cuaderno completo (6.000 caracteres como mucho)."}},
+        ["texto"]),
+    "noche_correos": (_nc_t_correos, True,
+        "Los correos sin leer del último día: de quién y el asunto. No abre ninguno.", {}, []),
+    "noche_correo_leer": (_nc_t_correo_leer, True,
+        "Abre uno de los correos de noche_correos.",
+        {"correo": {"type": "string", "description": "Su código: «c3»."}}, ["correo"]),
+}
+assert not set(_NC_PROPIAS) & set(_JARVIS_HERRAMIENTAS)
+
+
+def _nc_nombres() -> set:
+    permitidas = _NOCHE_CLAUDE_LEER | _NOCHE_CLAUDE_HACER | _NOCHE_CLAUDE_PROPONER
+    return {h["function"]["name"] for h in _jarvis_esquema()
+            if h["function"]["name"] in permitidas} | set(_NC_PROPIAS)
+
+
+def _nc_catalogo() -> list:
+    nombres = _nc_nombres()
+    aviso = (" DE NOCHE NO SE HACE: se guarda como propuesta y te devuelve un código para "
+             "`propuesta` en noche_entregar.")
+    return [{"name": n, "description": d,
+             "inputSchema": {"type": "object", "properties": p, "required": o}}
+            for n, (_, _, d, p, o) in _NC_PROPIAS.items()] + \
+           [{"name": h["function"]["name"],
+             "description": h["function"]["description"]
+                            + (aviso if h["function"]["name"] in _NOCHE_CLAUDE_PROPONER else ""),
+             "inputSchema": h["function"]["parameters"]}
+            for h in _jarvis_esquema() if h["function"]["name"] in nombres]
+
+
+def _nc_guardar_propuesta(activo: dict, nombre: str, argumentos: dict) -> dict:
+    """Lo que en el chat saldría con botón: se comprueba ahora y se pregunta por la mañana.
+    La frase la escribe el backend (`_describir_accion`), igual que en el móvil."""
+    def _no(motivo: str) -> dict:
+        return {"result": {"isError": True, "content": [{"type": "text", "text": motivo}]}}
+    if nombre not in _NOCHE_CLAUDE_PROPONER:
+        return _no("Eso necesita su sí y no se puede proponer de noche.")
+    invalida = _propuesta_invalida(nombre, argumentos)
+    if invalida:
+        return _no(invalida)
+    limpios = _args_de(nombre, argumentos)
+    try:
+        desc = _describir_accion(nombre, limpios)
+    except Exception as e:   # noqa: BLE001 — sin poder decir qué se haría, no se propone
+        logger.error("Turno de Claude: no pude describir %s (%s)", nombre, _causa(e))
+        desc = {"error": "no se ha podido comprobar"}
+    if "error" in desc:
+        return _no(f"NO se ha propuesto nada: {desc['error']}")
+    # Lo que se ve en el parte, sin el texto del WhatsApp: «Mandar por WhatsApp a Aimar».
+    dicho = desc["texto"].split(": «", 1)[0] if nombre in _PREGUNTAS_CON_WHATSAPP else desc["texto"]
+    with _nc_lock:
+        lista = list(activo["fila"].get("propuestas") or [])
+        if len(lista) >= NOCHE_CLAUDE_PROPUESTAS * 2:
+            return _no("Ya hay demasiadas propuestas esta noche: quédate con las mejores.")
+        pid = f"p{len(lista) + 1}"
+        lista.append({"id": pid, "herramienta": nombre, "argumentos": limpios, "texto": dicho[:300]})
+        try:
+            _nc_apuntar(activo, propuestas=lista)
+        except Exception as e:   # noqa: BLE001
+            logger.error("Turno de Claude: no pude guardar una propuesta (%s)", _causa(e))
+            return _no("NO se ha podido guardar la propuesta: prueba otra vez.")
+    return {"result": {"content": [{"type": "text", "text": json.dumps(
+        {"estado": "guardada_para_manana", "propuesta": pid, "lo_que_se_hara": dicho,
+         "nota": "NO está hecho. Pasa este código en `propuesta` al entregarlo, o no le llegará."},
+        ensure_ascii=False)}]}}
+
+
+@app.post("/mcp/noche")
+async def mcp_noche(request: Request, turno: str = ""):
+    """Servidor MCP de la sesión larga de la noche. Sin una noche abierta con ese `turno`,
+    no hay ni una herramienta."""
+    # Antes de mirar nada en la tabla. Y sin la llave del chat no se cae a la del teléfono,
+    # que es lo que haría `_mcp_servidor_auth` con un esperado vacío.
+    if not JARVIS_MCP_CHAT_TOKEN:
+        raise HTTPException(status_code=401, detail="Token inválido")
+    _mcp_servidor_auth(request, JARVIS_MCP_CHAT_TOKEN)
+    activo = None
+    if re.match(_UUID_PATTERN, turno or ""):
+        try:
+            activo = await asyncio.to_thread(_nc_activo, turno)
+        except Exception as e:   # noqa: BLE001 — sin saber de qué noche es, no se abre nada
+            logger.error("Turno de Claude: no pude leer la noche de la sesión (%s)", _causa(e))
+
+    def _al_pedir(nombre: str, se_confirma: bool) -> Optional[dict]:
+        # Sin el cerrojo, a propósito: esto corre en el bucle de eventos, y quien lo tiene
+        # puede estar escribiendo en Supabase. Solo lee, y el contador solo se toca aquí.
+        activo["usos"] += 1
+        fila = activo["fila"]
+        if nombre in _NC_PROPIAS and not _NC_PROPIAS[nombre][1]:
+            return None                         # entregar y apuntar se puede siempre
+        if activo["usos"] > NOCHE_CLAUDE_USOS or _nc_quedan_min(activo) < NOCHE_CLAUDE_CIERRE_MIN:
+            return {"ok": False, "error": "Se acabó el tiempo de mirar. Entrega lo que tengas con "
+                                          "noche_entregar, reescribe el cuaderno y termina."}
+        if nombre in _NC_PROPIAS:
+            return None
+        # Lo único que puede autorizar algo tras leer a otros es lo que escribió él.
+        pedidas = _ajeno_pedidas(" . ".join(f"{e.get('texto')} . {e.get('detalle') or ''}"
+                                            for e in fila.get("encargos") or []))
+        return _ajeno_bloquea(nombre, set(fila.get("fuentes_ajenas") or []), se_confirma, pedidas)
+
+    def _sanear(nombre: str, _argumentos: dict, resultado):
+        """Antes de que el modelo lo lea: que la noche conste como que ha leído a otros. Si no
+        se puede apuntar, no se le enseña."""
+        ajena = (nombre in _HERRAMIENTAS_AJENAS or _ajeno_en_resultado(resultado)
+                 or (nombre in _NC_PROPIAS and _NC_PROPIAS[nombre][1]))
+        try:
+            with _nc_lock:
+                fila    = activo["fila"]
+                usadas  = set(fila.get("usadas") or [])
+                fuentes = set(fila.get("fuentes_ajenas") or [])
+                if nombre not in usadas or (ajena and nombre not in fuentes):
+                    _nc_apuntar(activo, usadas=sorted(usadas | {nombre}),
+                                fuentes_ajenas=sorted(fuentes | ({nombre} if ajena else set())))
+        except Exception as e:   # noqa: BLE001
+            logger.error("Turno de Claude: no pude apuntar el uso de %s (%s)", nombre, _causa(e))
+            return {"ok": False, "error": "No se ha podido apuntar esta lectura: prueba otra vez o acaba."}
+        return resultado
+
+    return await _mcp_servidor(
+        request, token=JARVIS_MCP_CHAT_TOKEN, nombre_servidor="life-assistant-jarvis-noche",
+        herramientas=lambda: _nc_nombres() if activo else set(),
+        catalogo=lambda: _nc_catalogo() if activo else [],
+        al_confirmar=lambda n, a: _nc_guardar_propuesta(activo, n, a), boca="noche",
+        sanear=_sanear, al_pedir=_al_pedir, hay_ajeno=lambda: True,
+        # Lo que cambia algo suyo se propone aunque en el chat salga sin botón: allí se lo
+        # acaba de pedir él, y aquí no hay nadie que haya pedido nada.
+        confirma=lambda n, a: n in _NOCHE_CLAUDE_PROPONER
+        or _jarvis_confirma(_JARVIS_HERRAMIENTAS[n], a),
+        propias={n: (lambda a, f=t[0]: f(activo, a)) for n, t in _NC_PROPIAS.items()})
 
 
 def _prompt_chat(body) -> str:

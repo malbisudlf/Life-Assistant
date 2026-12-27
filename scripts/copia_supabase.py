@@ -150,6 +150,9 @@ SIN_COPIA = frozenset({
     # Las misiones: objetivos de días, con notas escritas tras leer la web o un WhatsApp.
     # Como los recados, cuando haría falta restaurarlas ya estarían cerradas o caducadas.
     "jarvis_misiones",
+    # El turno de Claude: el cuaderno que se escribe a sí mismo tras leer correo y WhatsApp, y
+    # encargos que a las tres noches están hechos o dados por perdidos.
+    "noche_claude", "noche_encargos",
     # De WhatsApp, que se quitó el 2026-10-01: la borra `20261001_quitar_whatsapp`. Sigue
     # aquí porque su `create table` sigue en las migraciones, y nunca se copió.
     "whatsapp_chats",

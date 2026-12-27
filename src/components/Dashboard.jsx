@@ -19,7 +19,7 @@ import {
   tramosRelleno, escalaGrafica,
   alarmaCuandoTexto, alarmaEstadoTexto, alarmaSonando, alarmaRepeticionTexto, alarmaDormirDiaTexto,
   revisionDeUrl, DIAS_SEMANA,
-  agruparParteNoche, fraseParteNoche, motivoNoResponder,
+  agruparParteNoche, descartadosNoche, fraseParteNoche, motivoNoResponder,
   hostStreaming, rescateNotaDeVoz, textoErrorMicro, permisoNotificaciones,
   cierreDeJob, textoEstadoCaja, agenteSinArrancar,
   jarvisHistorial, jarvisEtiquetaAccion, jarvisMotivoError,
@@ -6900,6 +6900,33 @@ export default function Dashboard() {
                         borderTop: "0.5px solid var(--border)",
                         opacity: item.estado === "pendiente" ? 1 : 0.5 }}>
                         <div style={{ fontSize: 13, color: "var(--text)" }}>{item.titulo}</div>
+                        {(grupo.id === "jarvis" || grupo.id === "recado") && (
+                          // Aquí el detalle ES el trabajo (un texto, unos datos), no un
+                          // apunte: se despliega, que puede ser largo.
+                          <>
+                            {item.datos?.por_que && (
+                              <div style={{ fontSize: 11, color: "var(--text-dim)", marginTop: 2 }}>
+                                {item.datos.por_que}
+                              </div>
+                            )}
+                            {item.datos?.propuesta && (
+                              <div style={{ fontSize: 11, color: "var(--accent)", marginTop: 4 }}>
+                                Te lo pregunto en el móvil: {item.datos.propuesta}
+                              </div>
+                            )}
+                            {item.detalle && (
+                              <details style={{ marginTop: 4 }}>
+                                <summary style={{ fontSize: 11, color: "var(--accent)", cursor: "pointer" }}>
+                                  Verlo
+                                </summary>
+                                <div style={{ fontSize: 12, color: "var(--text)", marginTop: 6,
+                                  lineHeight: 1.5, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+                                  {item.detalle}
+                                </div>
+                              </details>
+                            )}
+                          </>
+                        )}
                         {item.datos?.de && (
                           <div style={{ fontSize: 11, color: "var(--text-dim)", marginTop: 2 }}>
                             {item.datos.de}
@@ -6945,6 +6972,18 @@ export default function Dashboard() {
                   </div>
                 ))}
               </>
+            )}
+            {descartadosNoche(parteNoche).length > 0 && (
+              <details style={{ marginTop: 10 }}>
+                <summary style={{ fontSize: 11, color: "var(--text-dim)", cursor: "pointer" }}>
+                  Lo que miré y dejé fuera ({descartadosNoche(parteNoche).length})
+                </summary>
+                {descartadosNoche(parteNoche).map((d, i) => (
+                  <div key={i} style={{ fontSize: 11, color: "var(--text-dim)", marginTop: 4 }}>
+                    {d.titulo}{d.motivo ? ` — ${d.motivo}` : ""}
+                  </div>
+                ))}
+              </details>
             )}
             {parteNoche?.creado_at && (
               // La hora a la que corrió es la prueba de vida del turno, y la única que

@@ -1,5 +1,5 @@
 import { describe, test, expect } from "vitest";
-import { agruparParteNoche, fraseParteNoche, motivoNoResponder, AREAS_NOCHE } from "../../src/lib/helpers";
+import { agruparParteNoche, descartadosNoche, fraseParteNoche, motivoNoResponder, AREAS_NOCHE } from "../../src/lib/helpers";
 import { nocheDeLlamadaDeUrl } from "../../src/lib/voz";
 
 const parte = {
@@ -40,6 +40,23 @@ describe("agruparParteNoche", () => {
   test("un parte con basura dentro no revienta", () => {
     expect(agruparParteNoche({ items: "no soy una lista" }).total).toBe(0);
     expect(agruparParteNoche({ items: [null, { area: "correo" }] }).total).toBe(2);
+  });
+});
+
+describe("el turno de Claude en el parte", () => {
+  test("lo encargado y lo que deja hecho van antes que el correo", () => {
+    const r = agruparParteNoche({ items: [
+      { id: "1", area: "correo", titulo: "a" }, { id: "2", area: "jarvis", titulo: "b" },
+      { id: "3", area: "recado", titulo: "c" }] });
+    expect(r.grupos.map(g => g.id)).toEqual(["recado", "jarvis", "correo"]);
+    expect(r.pendientes).toBe(3);
+  });
+
+  test("lo descartado sale del parte, y sin el no revienta", () => {
+    expect(descartadosNoche({ claude: { descartados: [{ titulo: "x", motivo: "y" }, null, {}] } }))
+      .toEqual([{ titulo: "x", motivo: "y" }]);
+    expect(descartadosNoche({ claude: { descartados: "no" } })).toEqual([]);
+    expect(descartadosNoche(null)).toEqual([]);
   });
 });
 

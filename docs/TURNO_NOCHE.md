@@ -16,11 +16,12 @@ mí mientras duermo»*. El parte de la mañana se parece a esto:
 Todo lo demás es consecuencia de estas dos. Antes de tocar nada aquí, léelas.
 
 1. **Todo queda en borrador.** El turno no envía correo, no mergea, no borra y no toca la
-   casa. Prepara y anota; la decisión es tuya por la mañana. Esto es lo que permite
+   casa. Vale también para el de Claude (abajo): lo que llega a otra persona o cambia algo
+   tuyo espera tu Sí, ya de día. Prepara y anota; la decisión es tuya por la mañana. Esto es lo que permite
    dejarlo corriendo de madrugada sin nadie mirando, y la primera línea que lo cruce
    convierte esto en otra cosa que ya no se puede dejar sola.
 2. **Nace apagado.** `NOCHE_TURNO`, `NOCHE_CORREO` y `NOCHE_ARREGLA` valen `0` por
-   defecto, al revés que casi todos los interruptores del proyecto. Lee el buzón, llama a
+   defecto (y `NOCHE_CLAUDE`), al revés que casi todos los interruptores del proyecto. Lee el buzón, llama a
    modelos de pago y lanza sesiones de Claude Code: ninguna de las tres cosas debe empezar
    a pasar sola porque alguien actualice el backend.
 
@@ -245,6 +246,96 @@ revienta entera también deja su nota, que es justo el caso que antes llegaba mu
 El widget «Anoche» enseña además **la hora a la que corrió** (`creado_at`), que es la
 prueba de vida del turno y lo único que sigue estando cuando no hay nada que enseñar.
 
+## El turno de Claude
+
+Lo de arriba hace una cosa fija. Esto (2026-12-27) es lo que faltaba: cada madrugada, una
+sesión larga de Claude (Opus, unos 45 minutos) con tu vida delante y una pregunta abierta,
+**«¿qué puedo dejarle resuelto para mañana?»**. Elige tres o cuatro cosas y las trabaja a
+fondo: una contradicción entre un WhatsApp y el calendario, un plazo que se echa encima, un
+texto ya redactado. Y antes que nada, lo que le hayas encargado: «déjalo para esta noche».
+
+```
+03:15  el tick abre la noche (fila en noche_claude) y encarga la sesión a caja
+       └─ chat/jarvis_claude.py  →  claude -p, solo con el MCP /mcp/noche?turno=…
+            mira → trabaja → noche_entregar (se guarda al momento) → noche_cuaderno
+       la criba: otra sesión, sin herramientas, quita lo obvio, lo dudoso y el relleno
+       el parte: filas en noche_items + un aviso a la hora de siempre
+09:00  lo que quedó propuesto llega al móvil con Sí y No
+```
+
+| Estado de `noche_claude` | Qué pasa |
+|---|---|
+| `trabajando` | la sesión larga. Es el único estado en el que `/mcp/noche` enseña herramientas |
+| `cribando` | la segunda pasada |
+| `cerrando` | se escribe el parte; quien consigue poner este estado es el único que lo escribe |
+| `cerrado` | hay propuestas esperando a que sea de día |
+| `archivado` | acabada |
+
+### Qué puede tocar
+
+Listas cerradas, escritas en `main.py` y comprobadas al arrancar:
+
+- **Mirar** (`_NOCHE_CLAUDE_LEER`): lo de las misiones, menos las cámaras, la casa por dentro y
+  `donde_estoy` / `trafico`, que le piden la ubicación al móvil y podrían despertarte.
+- **Hacer** (`_NOCHE_CLAUDE_HACER`): recordarte algo, guardar una idea, encargar una
+  investigación, vigilar una página. Dejan de estar en cuanto la noche ha leído a otros.
+- **Proponer** (`_NOCHE_CLAUDE_PROPONER`): citas, tareas, WhatsApp, alarmas, pelis, llamar a
+  alguien. No se hace: se guarda, y por la mañana llega al móvil con la frase que escribe el
+  backend. Hasta `NOCHE_CLAUDE_PROPUESTAS`, y solo si va unida a algo que sobrevivió a la
+  criba y que no has descartado en el widget.
+- **Los correos sin leer** (`noche_correos`, `noche_correo_leer`): los automáticos y los
+  remitentes apartados no se abren, por la misma puerta que el turno del buzón. Ahí es donde
+  llegan los códigos de un solo uso.
+
+### Lo que no se relaja
+
+- **Lo ajeno contamina la noche entera**, y se apunta en la fila *antes* de enseñárselo al
+  modelo: si no se puede apuntar, no se le enseña. El cuaderno cuenta como ajeno, porque lo
+  escribió una sesión que había leído correos.
+- **El texto de un WhatsApp propuesto no se queda guardado**: en el parte va «Mandar por
+  WhatsApp a Aimar», y el mensaje se borra de la fila al preguntártelo (o al caducar).
+- **Una noche rota no se cuenta como una noche tranquila.** «Miré la agenda y el correo y no
+  encontré nada» y «se quedó a medias: no terminó en 45 minutos» son frases distintas, y lo
+  entregado antes del corte se conserva. Sin nada útil no hay aviso, solo el parte.
+
+### Cómo aprende
+
+- **«Descartar» en el widget** cuenta: lo descartado en los últimos 30 días se le dice al
+  empezar, y además `noche_entregar` rechaza por código un título que se le parezca.
+- **El cuaderno** es lo único que recuerda de una noche a otra: hilos abiertos, lo ya mirado y
+  lo que te sirve. Lo reescribe entero cada vez (6.000 caracteres). Está en la columna
+  `cuaderno` de la última noche; vaciarla es empezar de cero.
+- **«Lo que miré y dejé fuera»**, al pie del widget, es para corregirle: si ahí hay algo que sí
+  querías, el fallo es de criterio y no de datos.
+
+### Los encargos
+
+«Prepárame esto para mañana», por chat, voz o teléfono: `dejar_para_la_noche`; la lista y
+cancelar, `encargos_noche`. Van primero, la criba no los puede quitar, y si una noche no
+salen se intentan otra vez. A la tercera se dice y se dejan. Una noche rota no cuenta.
+Solo están con `NOCHE_CLAUDE=1`.
+
+### Encenderlo
+
+1. Aplicar `supabase/migrations/20261227_noche_claude.sql`.
+2. En caja, copiar `chat/jarvis_claude.py` donde está el servicio y reiniciarlo
+   (`systemctl --user restart jarvis-claude`). Sin esto, el parte dirá que falta copiarlo.
+3. Desplegar el backend.
+4. **Probarlo a mano antes de encenderlo.** Sirve con el interruptor apagado, y también de día:
+
+   ```bash
+   curl -X POST "$BACKEND_URL/noche/claude/correr" -H "X-Auth-Token: $BRIEF_TOKEN"
+   ```
+
+   Repetido, dice cómo va. `?forzar=1` rehace la de hoy si ya había acabado (sin borrar el
+   parte de la primera).
+5. Si lo que trae vale la pena, `NOCHE_CLAUDE=1` en `backend/.env`.
+
+**Lo que hay que saber**: no cuesta dinero, pero gasta límite de la suscripción de Claude, la
+misma del chat y del teléfono. Y jacobo duerme desde las 00:30, así que de madrugada
+`vida_buscar` no contesta: para algo dicho hace meses, el turno depende de lo que haya en el
+correo, el calendario y los WhatsApp recientes.
+
 ## Tablas
 
 `supabase/migrations/20260914_turno_noche.sql`. **Aplicarla el mismo día que se mergea**
@@ -253,7 +344,8 @@ prueba de vida del turno y lo único que sigue estando cuando no hay nada que en
 | Tabla | Para qué |
 |---|---|
 | `noche_partes` | una fila por noche; `fecha` es la PK y eso es lo que da la idempotencia. `resumen` guarda las cuentas **y `revisado`**, la nota de lo que se llegó a mirar |
-| `noche_items` | lo que se hizo. `area` ∈ correo / codigo / agenda / recado; `estado` pendiente → aprobado \| descartado |
+| `noche_items` | lo que se hizo. `area` ∈ correo / codigo / agenda, más jarvis / recado (el turno de Claude); `estado` pendiente → aprobado \| descartado |
+| `noche_claude`, `noche_encargos` | el turno de Claude, abajo. `20261227_noche_claude.sql` |
 
 `_anotar_en_el_parte()` abre el parte si no existe: el atajo del código se dispara cuando
 la revisión abre su issue, que puede caer un día en que el turno no corrió. Sin eso, ese
@@ -270,17 +362,15 @@ y nunca llegaba a contar el arreglo.
 
 ## Lo que falta
 
-Se hizo la primera fase: el carril, el buzón y el atajo del código. Quedan dos áreas de las
-cuatro que se decidieron, y **ninguna se empieza hasta que esto lleve unas noches en
-producción**:
+Se hizo la primera fase: el carril, el buzón y el atajo del código. Los recados los hace
+desde el 2026-12-27 el turno de Claude (`dejar_para_la_noche`). Queda un área de las cuatro
+que se decidieron, y **no se empieza hasta ver cuánto cubre ya ese turno**:
 
 - **Agenda del día siguiente.** Conflictos, desplazamientos imposibles (ya hay Google Maps),
   huecos de entreno y sesiones dadas sin cobrar. Todo sale de `get_events(credentials=None)`
   y `get_class_events(...)`, que ya usa `construir_brief()`. Los items serían propuestas que
   al aprobarlas llaman a `crear_evento` / `editar_evento`, herramientas de Jarvis que ya
   existen y ya piden confirmación.
-- **Recados.** Una herramienta `dejar_para_la_noche(texto)` y una rutina nueva «Turno de
-  noche» que los ejecute con su skill, siguiendo el patrón de `_lanzar_rutina_de_sesion`.
 
 Y un requisito de configuración: `CORREO_LEER=1` y, **una sola vez**, volver a conectar
 Outlook desde el dashboard para consentir `Mail.ReadWrite`. Sin eso, `NOCHE_CORREO=1` no

@@ -223,6 +223,8 @@ def mock_requests(monkeypatch):
 
 
 def _limpiar_estado():
+    main._nc_activa, main._nc_mirar = None, main.NOCHE_CLAUDE
+    main._nc_fecha_hecha, main._nc_fecha_mano, main._nc_sin_tabla = "", "", False
     # Los intentos de login viven en Supabase (login_attempts), no en memoria: no hace
     # falta limpiarlos aquí, cada test que los necesite mockea su propia respuesta.
     with main._rate_lock:

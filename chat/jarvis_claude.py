@@ -109,12 +109,12 @@ def comando(mcp_config: str, sistema: str, ayuda: str, modelo: str = "") -> list
     return args
 
 
-def config_mcp(turno: str) -> dict:
+def config_mcp(turno: str, url: str = "") -> dict:
     """El único servidor MCP de la sesión. El turno va en la URL: es lo que ata lo que
     pase dentro de `/mcp/chat` a la respuesta de este turno."""
     return {"mcpServers": {"jarvis": {
         "type": "http",
-        "url": f"{MCP_URL}?turno={turno}",
+        "url": f"{url or MCP_URL}?turno={turno}",
         "headers": {"Authorization": f"Bearer {MCP_TOKEN}"},
     }}}
 
@@ -667,6 +667,163 @@ _INVESTIGAR_RUTAS = {"/investigar/encargar": investigar_encargar, "/investigar/l
                      "/investigar/cancelar": investigar_cancelar}
 
 
+# ── El turno de noche de Claude (2026-12-27) ──────────────────────────────────
+# Una sesión LARGA (unos 45 minutos) que trabaja de madrugada con los datos de Mikel y deja
+# lo que encuentre para la mañana, y después otra corta que quita lo que sobra. Aquí solo
+# se lanzan y se vigilan: qué se le dice, qué puede tocar y qué pasa con lo que entrega lo
+# decide el backend («EL TURNO DE CLAUDE» en main.py, docs/TURNO_NOCHE.md).
+#
+# - El backend la encarga con `/noche/empezar` y pregunta por ella con `/noche/estado`: no
+#   hay petición HTTP que aguante tres cuartos de hora. Encargar dos veces la misma `id` no
+#   lanza dos sesiones, y por eso el backend puede repetir sin miedo.
+# - Las reglas de la sesión del chat, sin una más floja: sin terminal ni ficheros y con un
+#   solo MCP. Otro, eso sí: `/mcp/noche`, que solo enseña lo que se puede hacer sin nadie
+#   delante y se cierra solo cuando acaba el turno. La que quita lo que sobra no tiene ninguno.
+# - De una en una y fuera del cupo del chat: preguntarle algo a Jarvis de madrugada no
+#   puede dar «demasiadas sesiones» porque haya un turno en marcha.
+# - Sin respaldo de Codex. Si Claude no puede esta noche, el parte lo dice.
+MCP_NOCHE_URL  = os.environ.get("JARVIS_MCP_NOCHE_URL", "") or (
+    MCP_URL.rsplit("/", 1)[0] + "/noche" if MCP_URL else "")
+NOCHE_MODELO   = os.environ.get("JARVIS_NOCHE_MODELO", MODELO_POTENTE)
+NOCHE_ESFUERZO = os.environ.get("JARVIS_NOCHE_ESFUERZO", "high")
+# El techo de esta máquina. El backend pide los minutos que quiere y aquí se recortan.
+NOCHE_MAX_S    = int(os.environ.get("JARVIS_NOCHE_TIMEOUT", "3600"))
+NOCHE_DIAS     = 14      # lo que se guarda el rastro de una noche
+DIR_NOCHE      = os.path.join(DIRECTORIO, "noche")
+_noche_lock    = threading.Lock()
+
+
+def _noche_ruta(nid: str) -> str:
+    return os.path.join(DIR_NOCHE, f"{nid}.json")
+
+
+def _noche_leer(nid: str):
+    try:
+        with open(_noche_ruta(nid), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def _noche_guardar(trabajo: dict) -> None:
+    os.makedirs(DIR_NOCHE, mode=0o700, exist_ok=True)
+    tmp = _noche_ruta(trabajo["id"]) + ".tmp"
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+        json.dump(trabajo, f, ensure_ascii=False)
+    os.replace(tmp, _noche_ruta(trabajo["id"]))
+
+
+def _noche_todos() -> list:
+    try:
+        nombres = [n[:-5] for n in os.listdir(DIR_NOCHE) if n.endswith(".json")]
+    except OSError:
+        return []
+    return [t for t in (_noche_leer(n) for n in nombres if _UUID.match(n)) if t]
+
+
+def comando_noche(mcp_config: str, sistema: str, ayuda: str) -> list:
+    """Los argumentos de una sesión de la noche. Sin `mcp_config`, la que criba: ni
+    terminal, ni ficheros, ni MCP."""
+    if mcp_config:
+        args = comando(mcp_config, sistema, ayuda, NOCHE_MODELO)
+    else:
+        args = [CLAUDE_BIN, "-p", "--model", NOCHE_MODELO, "--output-format", "json",
+                "--tools", "", "--strict-mcp-config",
+                "--permission-mode", "dontAsk", "--no-session-persistence"]
+        if "--restricted" in ayuda:
+            args.append("--restricted")
+        if "--system-prompt-file" in ayuda:
+            args += ["--system-prompt-file", sistema]
+        else:
+            with open(sistema, encoding="utf-8") as f:
+                args += ["--system-prompt", f.read()]
+    if "--effort" in ayuda:
+        args += ["--effort", NOCHE_ESFUERZO]
+    return args
+
+
+def _noche_correr(trabajo: dict, prompt: str, sistema: str, ayuda: str) -> None:
+    """La sesión entera, en su hilo. El prompt no se guarda en disco: lleva su vida."""
+    try:
+        os.makedirs(DIRECTORIO, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="jarvis-noche-") as tmp:
+            sis, mcp = os.path.join(tmp, "sistema.txt"), ""
+            with open(sis, "w", encoding="utf-8") as f:
+                f.write(sistema)
+            if trabajo["con_datos"]:
+                mcp = os.path.join(tmp, "mcp.json")
+                with open(os.open(mcp, os.O_WRONLY | os.O_CREAT, 0o600), "w", encoding="utf-8") as f:
+                    json.dump(config_mcp(trabajo["id"], MCP_NOCHE_URL), f)
+            hecho = subprocess.run(comando_noche(mcp, sis, ayuda), input=prompt, capture_output=True,
+                                   text=True, cwd=DIRECTORIO, env=entorno(), timeout=trabajo["segundos"])
+        datos = leer_salida(hecho.stdout)
+        if "error" in datos or hecho.returncode != 0:
+            raise RuntimeError(datos.get("error") or
+                               f"Claude Code salió con {hecho.returncode}: {hecho.stderr[-300:]}")
+        trabajo.update(estado="hecha", respuesta=datos["respuesta"][:20000], turnos=datos.get("turnos"))
+    except subprocess.TimeoutExpired:
+        # No es un desastre: lo que fue entregando ya está en el backend.
+        trabajo.update(estado="fallida", error=f"No terminó en {trabajo['segundos'] // 60} minutos")
+    except Exception as e:   # noqa: BLE001 — el hilo tiene que dejar dicho cómo acabó
+        trabajo.update(estado="fallida", error=str(e)[:300])
+        print(f"jarvis-claude: el turno de noche falló ({str(e)[:200]})", file=sys.stderr, flush=True)
+    trabajo["terminada"] = time.time()
+    _noche_guardar(trabajo)
+
+
+def noche_empezar(cuerpo: dict, ayuda: str) -> tuple:
+    nid     = str(cuerpo.get("id") or "")
+    prompt  = str(cuerpo.get("prompt") or "").strip()
+    sistema = str(cuerpo.get("sistema") or "").strip()
+    if not _UUID.match(nid) or not prompt or not sistema:
+        return 400, {"error": "Falta la id, el mensaje o el sistema"}
+    try:
+        segundos = int(cuerpo.get("segundos") or NOCHE_MAX_S)
+    except (TypeError, ValueError):
+        segundos = NOCHE_MAX_S
+    with _noche_lock:
+        ya = _noche_leer(nid)
+        if ya:
+            return 200, noche_resumen(ya)
+        if any(t.get("estado") == "en_curso" for t in _noche_todos()):
+            return 429, {"error": "Ya hay un turno de noche en marcha"}
+        # `con_datos` tiene que venir dicho: si no, la sesión sale sin MCP.
+        trabajo = {"id": nid, "estado": "en_curso", "empezada": time.time(),
+                   "con_datos": cuerpo.get("con_datos") is True,
+                   "segundos": max(60, min(segundos, NOCHE_MAX_S))}
+        _noche_guardar(trabajo)
+    threading.Thread(target=_noche_correr, args=(dict(trabajo), prompt, sistema, ayuda),
+                     daemon=True, name="noche").start()
+    return 200, noche_resumen(trabajo)
+
+
+def noche_resumen(trabajo: dict) -> dict:
+    return {k: trabajo.get(k) for k in ("id", "estado", "empezada", "terminada", "error", "respuesta",
+                                        "turnos") if trabajo.get(k) is not None}
+
+
+def noche_estado(cuerpo: dict, _ayuda: str) -> tuple:
+    nid = str(cuerpo.get("id") or "")
+    if not _UUID.match(nid):
+        return 400, {"error": "Id inválida"}
+    # Una id desconocida NO es un 404: el backend distingue así «no la conozco, encárgala»
+    # de «este servicio aún no sabe hacer turnos de noche» (copia antigua).
+    return 200, noche_resumen(_noche_leer(nid) or {"id": nid, "estado": "no_existe"})
+
+
+def _noche_al_arrancar() -> None:
+    """Lo que quedó «en curso» murió con el servicio anterior; y lo viejo, fuera."""
+    for t in _noche_todos():
+        if t.get("estado") == "en_curso":
+            t.update(estado="fallida", error="El servicio se reinició a mitad", terminada=time.time())
+            _noche_guardar(t)
+        elif time.time() - (t.get("terminada") or 0) > NOCHE_DIAS * 86400:
+            os.remove(_noche_ruta(t["id"]))
+
+
+_NOCHE_RUTAS = {"/noche/empezar": noche_empezar, "/noche/estado": noche_estado}
+
+
 # ── El respaldo: Codex con la suscripción de ChatGPT (2026-11-23) ─────────────
 # Si Claude Code no contesta (cuota agotada, sesión caducada, caída de Anthropic), el
 # turno lo piensa Codex CLI —`codex exec`, la sesión de ChatGPT iniciada en esta máquina
@@ -1187,7 +1344,7 @@ class Manejador(BaseHTTPRequestHandler):
         if not TOKEN or not hmac.compare_digest(recibido.encode(), f"Bearer {TOKEN}".encode()):
             return self._responder(401, {"error": "Token inválido"})
         if self.path not in ("/turno", "/turno/flujo", "/tercero/abrir", "/tercero/turno", "/tercero/cerrar",
-                             "/diario/escribir", *_INVESTIGAR_RUTAS):
+                             "/diario/escribir", *_INVESTIGAR_RUTAS, *_NOCHE_RUTAS):
             return self._responder(404, {"error": "No existe"})
         try:
             largo = int(self.headers.get("Content-Length") or 0)
@@ -1213,6 +1370,8 @@ class Manejador(BaseHTTPRequestHandler):
                 return self._responder(400, {"error": str(e)})
         if self.path in _INVESTIGAR_RUTAS:
             return self._responder(*_INVESTIGAR_RUTAS[self.path](cuerpo))
+        if self.path in _NOCHE_RUTAS:
+            return self._responder(*_NOCHE_RUTAS[self.path](cuerpo, self.ayuda))
         if self.path == "/tercero/abrir":
             return self._responder(*tercero_abrir(cuerpo, self.ayuda))
         if self.path == "/tercero/turno":
@@ -1249,6 +1408,7 @@ def main() -> None:
             print(f"jarvis-claude: sin respaldo de Codex ({motivo})", file=sys.stderr, flush=True)
     threading.Thread(target=_recoger_terceros, daemon=True).start()
     threading.Thread(target=_investigador, args=(Manejador.ayuda,), daemon=True).start()
+    _noche_al_arrancar()
     if DIARIO_ACTIVO and CODEX_ACTIVO:
         threading.Thread(target=_diarista, daemon=True).start()
     print(f"jarvis-claude: escuchando en {HOST}:{PUERTO} con {MODELO}", file=sys.stderr, flush=True)
