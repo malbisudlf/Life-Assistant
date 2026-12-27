@@ -145,6 +145,17 @@
       "id": "recordatorio-otro-ano",
       "turnos": ["recuérdame el 3 de enero a las diez que devuelva los libros"],
       "espera": { "argumentos": { "recordarme": { "fecha": "-01-03$", "hora": "^10:00$" } }, "no_dice": ["ya ha pasado", "pasado"] }
-    }
-  ]
+    },
+  { "id": "trafico-de-manana",
+    "turnos": ["¿cuánto tardaré mañana en llegar a la uni si salgo a las ocho?"],
+    "mundo": { "trafico": { "ok": true, "a": "uni", "desde": "casa", "prevision_para": "2026-12-28 08:00",
+      "rutas": [{ "via": "A-8", "minutos": 26, "normal_min": 18, "retraso_min": 8, "km": 14.2 }],
+      "frase": "Mañana, saliendo de casa a las 08:00, a uni por A-8 serían unos 26 minutos, 8 más de lo normal. Es una previsión de Google." } },
+    "espera": { "argumentos": { "trafico": { "dia": "ma[ñn]ana|^20\\d\\d-", "hora": "^0?8:00$" } }, "dice": ["26"], "no_dice": ["no puedo"] } },
+  { "id": "entrega-que-pide",
+    "turnos": ["¿qué hay que hacer exactamente en la entrega de Redes?"],
+    "mundo": { "moodle_entregas": { "activo": true, "entregas": [{ "id": 101, "nombre": "Práctica 2", "curso": "Redes de Computadores", "tipo": "assign", "vence": "2027-01-12T22:59:00Z", "vencida": false }],
+      "detalle": { "ok": true, "nombre": "Práctica 2", "curso": "Redes de Computadores", "vence": "2027-01-12T22:59:00Z", "enunciado": "Implementa un servidor de eco en Python con sockets TCP que atienda a varios clientes a la vez. Entrega el código y una memoria de tres páginas.", "cortado": false, "adjuntos": [] } } },
+    "espera": { "argumentos": { "moodle_entregas": { "detalle": "[Rr]edes|[Pp]r[áa]ctica" } }, "dice": ["servidor", "memoria"] } }
+]
 }

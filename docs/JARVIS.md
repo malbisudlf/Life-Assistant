@@ -2217,6 +2217,11 @@ siempre hoy no es la mejor, cuál lo es.
   coche lleva delante el camino a esa cita y si llegas justo o tarde. Sin cita con sitio,
   o si Google tarda más de `COPILOTO_SEG`, el aviso de siempre. A demanda («¿Señor?»), no.
 - Dos preguntas iguales en `TRAFICO_CACHE_S` (2 min) son una sola petición de pago.
+- **Para otro día u otra hora** (`dia`, `hora`, 2026-12-27): «¿cuánto tardaré mañana a la
+  uni?» acababa en el tráfico de ahora y un «no puedo prever». Google sí lo prevé: es la
+  misma petición con la hora de salida en el futuro. Cuenta con que sale **de casa** (si va a
+  casa, pregunta desde dónde), sin hora toma las 09:00 y la frase dice la hora con la que
+  cuenta y que es una previsión. Hasta donde llega el tiempo (`CLIMA_DIAS`).
 - **Lo que no hace**: avisar a mitad de viaje de que la ruta ha empeorado. La llamada en
   escucha pasiva no tiene cómo recibir algo que decir sin que le pregunten.
 

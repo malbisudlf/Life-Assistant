@@ -136,6 +136,11 @@ asignatura lo lleva y lo que queda por entregar. Al pulsarla se abre la asignatu
 - **`moodle_entregas`** (consulta, directa): lo pendiente, preguntado a Moodle en el
   momento. También en el MCP del teléfono. No se anuncia sin `MOODLE_URL` y `MOODLE_TOKEN`.
   El resultado va envuelto en `_AVISO_WEB`: nombres y cursos los escribe el profesorado.
+  Con `detalle` («¿qué hay que hacer en la de Redes?», 2026-12-27) trae el enunciado de esa
+  entrega, por el mismo camino que el botón de resolver, acotado a `MOODLE_DETALLE_MAX`, y los
+  nombres de los adjuntos (sin sus URLs). Es texto largo de otro, así que ese turno cuenta
+  como ajeno (`ajeno_sospechoso`): después solo se hace lo que él haya pedido. Si el enunciado
+  va en un PDF, dice que está en el adjunto: no lo abre.
 - **El servidor `moodle`** por MCP, para todo lo demás («¿qué nota llevo en Redes?»,
   «¿qué materiales hay para la práctica 2?», «¿qué semana voy más cargado?»).
 
