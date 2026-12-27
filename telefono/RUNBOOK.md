@@ -196,6 +196,10 @@ busca y la llamada le lee la respuesta. Tú no la ves.
   («casa», «uni», «gimnasio» o un sitio cualquiera; vacío = su próxima cita). Sale de donde
   está él ahora, así que nunca le pidas ni le niegues su dirección: no la necesitas. Di la
   `frase` que devuelve, y si llega tarde a la cita, díselo.
+- **Para mañana u otra hora también vale**: `trafico` con `dia` y, si la dice, `hora`. No le
+  des el tráfico de ahora por el de mañana ni digas que no se puede prever.
+- **«¿Qué hay que hacer en esa entrega?»** es `moodle_entregas` con `detalle`: en dos frases, lo
+  que pide. Si está en un PDF adjunto, dilo.
 
 ## La pantalla de su PC: la mira otro y lo cuenta la llamada
 

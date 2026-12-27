@@ -121,6 +121,57 @@ def test_dos_preguntas_seguidas_son_una_sola_peticion_de_pago(mock_requests):
     assert len(pedidas) == 1
 
 
+# ── Para otro día u otra hora (2026-12-27) ───────────────────────────────────────────
+def test_manana_a_una_hora_es_la_prevision_saliendo_de_casa(mock_requests):
+    pedidas = _google(mock_requests, [_ruta("A-8", 1080, 1320)])
+    r = main._j_trafico("Villa", dia="mañana", hora="8:00")
+    [p] = pedidas
+    assert p["departure_time"] == str(int((AHORA + timedelta(days=1)).timestamp()))
+    assert p["origin"] == "Calle de Casa 1, Pueblo", "mañana no sale de donde está ahora"
+    assert r["prevision_para"] == "2026-11-13 08:00" and r["desde"] == "casa"
+    assert r["frase"] == ("Mañana, saliendo de casa a las 08:00, a Villa por A-8 serían unos 22 minutos, "
+                          "4 más de lo normal. Es una previsión de Google.")
+    assert "Calle de Casa" not in str(r)
+
+
+def test_sin_hora_dice_con_cual_cuenta(mock_requests):
+    _google(mock_requests, [_ruta("A-8", 1080, 1100)])
+    frase = main._j_trafico("Villa", dia="domingo")["frase"]
+    assert frase.startswith("El domingo 15/11, saliendo de casa a las 09:00,") and "sin atascos previstos" in frase
+
+
+def test_una_hora_que_hoy_ya_ha_pasado_es_la_de_manana(mock_requests):
+    _google(mock_requests, [_ruta("A-8", 1080, 1100)])
+    assert main._j_trafico("Villa", hora="07:30")["prevision_para"] == "2026-11-13 07:30"
+    assert main._j_trafico("Villa", hora="18:00")["prevision_para"] == "2026-11-12 18:00"
+
+
+def test_hoy_sin_hora_es_el_directo_de_siempre(mock_requests):
+    pedidas = _google(mock_requests, [_ruta("A-8", 1080, 1100)])
+    r = main._j_trafico("Villa", dia="hoy")
+    assert pedidas[0]["departure_time"] == "now" and r["desde"] == "donde estás" and "prevision_para" not in r
+
+
+def test_el_directo_y_la_prevision_no_comparten_copia(mock_requests):
+    pedidas = _google(mock_requests, [_ruta("A-8", 1080, 1100)])
+    main._j_trafico("Villa", origen="casa")
+    main._j_trafico("Villa", dia="mañana")
+    assert len(pedidas) == 2
+
+
+@pytest.mark.parametrize("args, dice", [
+    ({"destino": "Villa", "dia": "mañana", "hora": "a las ocho"}, "HH:MM"),
+    ({"destino": "Villa", "dia": "hoy", "hora": "07:00"}, "ya ha pasado"),
+    ({"destino": "Villa", "dia": "2027-03-01"}, "próximos"),
+    ({"dia": "mañana"}, "a dónde va"),
+    ({"destino": "casa", "dia": "mañana"}, "desde dónde"),
+])
+def test_lo_que_no_se_puede_prever_lo_dice_y_no_pregunta_a_google(mock_requests, args, dice):
+    pedidas = _google(mock_requests, [])
+    r = main._j_trafico(**args)
+    assert not r["ok"] and dice in r["error"] and pedidas == []
+
+
 def test_esta_en_el_telefono_y_sin_confirmar():
     assert "trafico" in main._MCP_SERVIDOR_SOLO_LECTURA
     assert main._JARVIS_HERRAMIENTAS["trafico"]["confirmar"] is False

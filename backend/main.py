@@ -4654,11 +4654,50 @@ def post_moodle_sincronizar(_: dict = Depends(verify_token)):
         return {"ok": False, "motivo": str(e)}
 
 
-def _j_moodle_entregas() -> dict:
+MOODLE_DETALLE_MAX = 1500
+
+
+def _moodle_la_que_dice(entregas: list, dicho: str) -> list:
+    """Las entregas a las que se refiere: las que comparten más palabras con lo que ha dicho."""
+    def palabras(texto):
+        return {p for p in re.findall(r"\w+", _sin_tildes(texto)) if len(p) > 2 or p.isdigit()}
+    pedidas = palabras(dicho)
+    puntos = [len(pedidas & palabras(f"{e['nombre']} {e['curso']}")) for e in entregas]
+    mejor = max(puntos, default=0)
+    return [e for e, n in zip(entregas, puntos) if n == mejor] if mejor else []
+
+
+def _moodle_detalle(entregas: list, dicho: str) -> dict:
+    """Qué pide una entrega: su enunciado, acotado, y los nombres de los adjuntos.
+
+    Es texto largo escrito por otro, así que el turno cuenta como ajeno
+    (`ajeno_sospechoso`): después de leerlo, solo se hace lo que él haya pedido."""
+    suyas = _moodle_la_que_dice(entregas, dicho)
+    if len(suyas) != 1:
+        return {"ok": False, "motivo": ("Hay varias que encajan: pregúntale cuál." if suyas else
+                                        "Ninguna entrega pendiente se llama así."),
+                "opciones": [f"{e['nombre']} ({e['curso']})" for e in (suyas or entregas)[:5]]}
+    e = suyas[0]
+    leido = _moodle_enunciado(e["url"])
+    base = {"nombre": e["nombre"], "curso": e["curso"], "vence": e["vence"]}
+    if not leido:
+        return {**base, "ok": False, "motivo": "Moodle no deja leer el enunciado de esta entrega."}
+    texto, adjuntos = leido["enunciado"], [a["nombre"] for a in leido["adjuntos"]]
+    if not texto and not adjuntos:
+        return {**base, "ok": False, "motivo": "El profesor no ha puesto ni enunciado ni adjuntos en Moodle."}
+    return {**base, "ok": True, "enunciado": texto[:MOODLE_DETALLE_MAX], "cortado": len(texto) > MOODLE_DETALLE_MAX,
+            "adjuntos": adjuntos}
+
+
+def _j_moodle_entregas(detalle: str = "") -> dict:
     try:
         entregas, _completa = _moodle_entregas()
     except MoodleApagado as e:
         return {"activo": False, "motivo": str(e), "entregas": []}
+    if str(detalle or "").strip():
+        r = _moodle_detalle(entregas, str(detalle)[:200])
+        return {"activo": True, "aviso": _AVISO_WEB, "detalle": r,
+                **({"ajeno_sospechoso": True} if r["ok"] else {})}
     # Nombres y cursos los escribe el profesorado: se le pasan al modelo como DATO.
     return {"activo": True, "aviso": _AVISO_WEB, "entregas": entregas}
 
@@ -28874,6 +28913,9 @@ def _j_borrar_anticipacion() -> dict:
 #   - **Los sitios de siempre tienen nombre** (`TRAFICO_LUGARES`, «uni=…;gimnasio=…»), y
 #     «casa» es `HOME_ADDRESS`. Lo demás se le pasa a Google tal cual lo dijiste.
 #   - **Sin destino, la próxima cita con sitio** (en las próximas `COPILOTO_VENTANA_MIN`).
+#   - **Para otro día u otra hora, la previsión de Google** (`dia`, `hora`, 2026-12-27): lo
+#     mismo con la hora de salida en el futuro. Se sale de casa, no de donde esté ahora, y la
+#     frase dice que es una previsión.
 #   - **Al arrancar el coche lo dice él** (`COPILOTO=1`): el aviso del modo coche lleva
 #     delante cuánto hay hasta esa cita. Nace apagado; sin cita con sitio, o si Google no
 #     contesta en `COPILOTO_SEG`, el aviso es el de siempre.
@@ -28915,17 +28957,20 @@ def _trafico_sitio(texto: str) -> tuple:
     return dicho, dicho
 
 
-def _trafico_rutas(origen: str, destino: str, espera: float = 8.0) -> list:
-    """Las rutas en coche de `origen` a `destino` con el tráfico de ahora, la más rápida
-    primero: [{via, minutos, normal_min, retraso_min, km}]. Lanza si Google no contesta."""
-    clave = (_origen_normalizado(origen), destino.strip().lower())
+def _trafico_rutas(origen: str, destino: str, espera: float = 8.0,
+                   salida: Optional[datetime] = None) -> list:
+    """Las rutas en coche de `origen` a `destino` con el tráfico de ahora (o el que Google
+    prevé a la hora de `salida`), la más rápida primero: [{via, minutos, normal_min,
+    retraso_min, km}]. Lanza si Google no contesta."""
+    sale = str(int(salida.timestamp())) if salida else "now"
+    clave = (_origen_normalizado(origen), destino.strip().lower(), sale)
     with _trafico_lock:
         guardado = _trafico_cache.get(clave)
         if guardado and time.time() - guardado[0] < TRAFICO_CACHE_S:
             return [dict(r) for r in guardado[1]]
     r = http.get("https://maps.googleapis.com/maps/api/directions/json", params={
         "origin": clave[0], "destination": destino, "mode": "driving",
-        "departure_time": "now", "alternatives": "true", "language": "es",
+        "departure_time": sale, "alternatives": "true", "language": "es",
         "key": GOOGLE_MAPS_API_KEY}, timeout=espera)
     if r.status_code >= 300:
         raise RuntimeError(f"Maps directions {r.status_code}")
@@ -28957,6 +29002,42 @@ def _trafico_rutas(origen: str, destino: str, espera: float = 8.0) -> list:
             del _trafico_cache[k]
         _trafico_cache[clave] = (ahora_s, [dict(x) for x in rutas])
     return rutas
+
+
+TRAFICO_HORA_SALIDA = "09:00"   # si pregunta por otro día sin decir hora; la frase lo dice
+
+
+def _trafico_salida(dia: str, hora: str) -> tuple:
+    """(cuándo sale, o None si es ahora; el error si no se entiende) de un día y una hora."""
+    dia, hora = str(dia or "").strip(), str(hora or "").strip()
+    if not dia and not hora:
+        return None, ""
+    if hora and not re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d", hora):
+        return None, "La hora tiene que ser HH:MM."
+    fecha = _clima_fecha(dia)
+    if fecha is None:
+        return None, f"Puedo mirar el tráfico de hoy y de los próximos {CLIMA_DIAS - 1} días."
+    ahora = _ahora_local()
+    if fecha == ahora.date() and not hora:
+        return None, ""
+    h, m = (int(x) for x in (hora or TRAFICO_HORA_SALIDA).split(":"))
+    sale = datetime(fecha.year, fecha.month, fecha.day, h, m, tzinfo=LOCAL_TZ)
+    if sale <= ahora:
+        if dia:
+            return None, "Esa hora ya ha pasado."
+        manana = fecha + timedelta(days=1)      # «¿y a las ocho?», dicho a las diez: mañana
+        sale = datetime(manana.year, manana.month, manana.day, h, m, tzinfo=LOCAL_TZ)
+    return sale, ""
+
+
+def _trafico_frase_prevista(a_donde: str, desde: str, rutas: list, sale: datetime) -> str:
+    """La de otro día u otra hora: con qué salida cuenta, y que es una previsión."""
+    mejor, dia = rutas[0], _dia_txt(sale.date().isoformat())
+    por = f" por {mejor['via']}" if mejor["via"] else ""
+    mas = (f"{mejor['retraso_min']} más de lo normal" if mejor["retraso_min"] >= TRAFICO_RETRASO_MIN
+           else "sin atascos previstos")
+    return (f"{dia[:1].upper()}{dia[1:]}, saliendo de {desde} a las {sale.strftime('%H:%M')}, a {a_donde}{por} "
+            f"serían unos {mejor['minutos']} minutos, {mas}. Es una previsión de Google.")
 
 
 def _trafico_frase(a_donde: str, rutas: list) -> str:
@@ -29370,10 +29451,15 @@ def _brief_parking(eventos: list, clases: list) -> dict:
 
 
 def _j_trafico(destino: str = "", origen: str = "", preguntar: bool = True,
-               con_trazo: bool = False) -> dict:
+               con_trazo: bool = False, dia: str = "", hora: str = "") -> dict:
     if not GOOGLE_MAPS_API_KEY:
         return {"ok": False, "error": "No hay clave de Google Maps configurada."}
+    sale, pega = _trafico_salida(dia, hora)
+    if pega:
+        return {"ok": False, "error": pega}
     cita = None
+    if sale and not str(destino or "").strip():
+        return {"ok": False, "error": "Para otro día u otra hora hace falta el destino. Pregúntale a dónde va."}
     if not str(destino or "").strip():
         cita = _proxima_cita_con_sitio(COPILOTO_VENTANA_MIN)
         if not cita:
@@ -29385,6 +29471,11 @@ def _j_trafico(destino: str = "", origen: str = "", preguntar: bool = True,
         a_google, a_donde = _trafico_sitio(destino)
     if str(origen or "").strip():
         de_google, desde = _trafico_sitio(origen)
+    elif sale:
+        # Mañana no sale de donde está ahora: de casa, y si es a casa a donde va, lo dice él.
+        if not HOME_ADDRESS or a_donde == "casa":
+            return {"ok": False, "error": "No sé desde dónde saldrá: pregúntaselo y pásalo en `origen`."}
+        de_google, desde = HOME_ADDRESS, "casa"
     else:
         # Los paneles que se refrescan solos no le preguntan al móvil (`preguntar=False`).
         if preguntar:
@@ -29399,7 +29490,8 @@ def _j_trafico(destino: str = "", origen: str = "", preguntar: bool = True,
         else:
             return {"ok": False, "error": "No sé desde dónde sales: dime el origen."}
     try:
-        rutas = _trafico_rutas(de_google, a_google)
+        rutas = (_trafico_rutas(de_google, a_google, salida=sale) if sale
+                 else _trafico_rutas(de_google, a_google))
     except Exception as e:   # noqa: BLE001
         logger.warning("Tráfico: Google no ha contestado (%s)", type(e).__name__)
         return {"ok": False, "error": "Google Maps no contesta ahora mismo."}
@@ -29408,6 +29500,9 @@ def _j_trafico(destino: str = "", origen: str = "", preguntar: bool = True,
     salida = {"ok": True, "a": a_donde[:80], "desde": desde[:80],
               "rutas": [{k: v for k, v in r.items() if con_trazo or k != "trazo"} for r in rutas[:3]],
               "frase": _trafico_frase(a_donde[:80], rutas)}
+    if sale:
+        salida["prevision_para"] = sale.strftime("%Y-%m-%d %H:%M")
+        salida["frase"] = _trafico_frase_prevista(a_donde[:80], desde[:80], rutas, sale)
     if desde.startswith("donde estabas"):
         salida["frase"] += f" Contando desde {desde}: el móvil no me ha contestado."
     if cita:
@@ -49484,15 +49579,19 @@ _JARVIS_HERRAMIENTAS = {
     "trafico": {
         "confirmar":   False,
         "fn":          _j_trafico,
-        "descripcion": "El tráfico EN DIRECTO en coche (Google Maps): cuánto se tarda ahora a un "
-                       "sitio, cuántos minutos de más sobre lo normal y si hay otra ruta mejor. "
+        "descripcion": "El tráfico en coche (Google Maps), EN DIRECTO o previsto: cuánto se tarda a "
+                       "un sitio, cuántos minutos de más sobre lo normal y si hay otra ruta mejor. "
                        "Sale de donde está Mikel ahora (ya lo sabes tú, no hace falta su "
                        "dirección). `destino` puede ser «casa», «uni», «gimnasio» o cualquier "
                        "sitio o dirección tal como lo diga; vacío = su próxima cita con sitio. "
-                       "Úsalo para «¿hay tráfico?», «¿cuánto tardo a…?», «¿por dónde voy?». "
-                       "`frase` ya viene lista para decirla.",
+                       "Úsalo para «¿hay tráfico?», «¿cuánto tardo a…?», «¿por dónde voy?», y con "
+                       "`dia` y `hora` para «¿cuánto tardaré mañana a las ocho?»: entonces cuenta "
+                       "con que sale de casa. `frase` ya viene lista para decirla.",
         "parametros":  {
             "destino": {"type": "string", "description": "A dónde va; vacío = la próxima cita."},
+            "dia":     {"type": "string", "description": "Solo si NO es para ahora: mañana, un día de la "
+                                                         "semana o YYYY-MM-DD."},
+            "hora":    {"type": "string", "description": "HH:MM a la que saldría, si la dice y no es ahora."},
             "origen":  {"type": "string", "description": "Solo si pregunta desde otro sitio "
                                                          "que donde está («desde casa»)."},
         },
@@ -50925,9 +51024,15 @@ _JARVIS_HERRAMIENTAS = {
         "fn":            _j_moodle_entregas,
         "descripcion":   "Entregas pendientes de la uni preguntadas a Moodle en este momento "
                          "(curso, cuándo vencen, si ya están vencidas). Solo salen las que "
-                         "siguen SIN entregar. Para notas o materiales, el servidor MCP "
+                         "siguen SIN entregar. Con `detalle`, qué pide UNA de ellas: su enunciado "
+                         "y los nombres de los adjuntos («¿qué hay que hacer en la de Redes?»); "
+                         "cuéntaselo resumido. Para notas o materiales, el servidor MCP "
                          "`moodle` si está conectado.",
-        "parametros":    {},
+        "parametros":    {
+            "detalle": {"type": "string", "description": "El nombre de la entrega o de la asignatura, solo "
+                                                         "si pregunta en qué consiste."},
+        },
+        "obligatorios":  [],
         "requiere_moodle": True,
     },
     "donde_estoy": {

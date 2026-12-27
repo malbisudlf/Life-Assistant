@@ -197,3 +197,49 @@ class TestAdjunto:
         mock_requests.add("GET", "/rest/v1/jobs", FakeResponse([{"payload": {"accion": "abrir_streaming"}}]))
         r = client.get(self.URL, headers={"X-Auth-Token": "token-del-agente"})
         assert r.status_code == 404
+
+
+class TestContarloHablando:
+    """«¿Y qué hay que hacer exactamente?»: `moodle_entregas` con `detalle` (2026-12-27)."""
+
+    @pytest.fixture
+    def pendientes(self, moodle, monkeypatch):
+        lista = [{"id": 1, "nombre": "Práctica 2 & sockets", "curso": "Redes de Computadores",
+                  "vence": "2026-12-27T22:59:00Z", "url": URL_TAREA},
+                 {"id": 2, "nombre": "Práctica 4", "curso": "Economía",
+                  "vence": "2026-12-28T22:59:00Z", "url": f"https://{ALUD}/mod/quiz/view.php?id=9"}]
+        monkeypatch.setattr(main, "_moodle_entregas", lambda: (lista, True))
+        return lista
+
+    @pytest.mark.parametrize("dicho", ["la de redes", "Práctica 2", "práctica de SOCKETS"])
+    def test_encuentra_la_que_dice_y_trae_el_enunciado(self, pendientes, dicho):
+        r = main._j_moodle_entregas(dicho)
+        d = r["detalle"]
+        assert d["ok"] and d["nombre"] == "Práctica 2 & sockets" and "Implementa un servidor" in d["enunciado"]
+        assert d["adjuntos"] == ["enunciado.pdf"] and "url" not in str(d) and "pluginfile" not in str(d)
+
+    def test_tras_leerlo_el_turno_cuenta_como_ajeno(self, pendientes):
+        """Es texto largo de otro: leído eso, Jarvis solo hace lo que él haya pedido."""
+        assert main._ajeno_en_resultado(main._j_moodle_entregas("redes"))
+        assert not main._ajeno_en_resultado(main._j_moodle_entregas())
+
+    def test_un_enunciado_largo_se_corta_y_lo_dice(self, pendientes, moodle):
+        moodle["tareas"] = [_tarea(intro="<p>" + "palabra " * 900 + "</p>")]
+        d = main._j_moodle_entregas("redes")["detalle"]
+        assert d["cortado"] and len(d["enunciado"]) == main.MOODLE_DETALLE_MAX
+
+    def test_si_encajan_varias_pregunta_cual(self, pendientes):
+        d = main._j_moodle_entregas("la práctica")["detalle"]
+        assert not d["ok"] and "cuál" in d["motivo"] and len(d["opciones"]) == 2
+
+    def test_si_no_encaja_ninguna_dice_las_que_hay(self, pendientes):
+        d = main._j_moodle_entregas("filosofía")["detalle"]
+        assert not d["ok"] and len(d["opciones"]) == 2
+
+    def test_sin_enunciado_no_se_inventa(self, pendientes, moodle):
+        assert "no deja leer" in main._j_moodle_entregas("economía")["detalle"]["motivo"]
+        moodle["tareas"] = [_tarea(intro="", introattachments=[])]
+        assert "no ha puesto" in main._j_moodle_entregas("redes")["detalle"]["motivo"]
+
+    def test_sin_detalle_es_la_lista_de_siempre(self, pendientes):
+        assert main._j_moodle_entregas()["entregas"] == pendientes
