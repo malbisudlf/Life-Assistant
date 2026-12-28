@@ -147,14 +147,21 @@ def principal() -> dict:
     return env
 
 
+# La casa entera (250 aparatos) son unos 9.000 caracteres.
+_LARGO_MAX = 40_000
+
+
 def guardar(cuenta: str, cambios: dict) -> None:
     """Escribe variables en su `backend.env`, si con ellas la cuenta sigue siendo solo suya."""
     ruta = carpeta(cuenta) / "backend.env"
     for k, v in cambios.items():
         # `$` y `#` los interpreta Compose; las comillas y los saltos, cualquiera.
         prohibido = r"[\"'$#\\`\r\n]" if k == "HOME_ADDRESS" else r"[\s\"'$#\\`]"
-        if re.search(prohibido, v) or len(v) > 8000:
+        if re.search(prohibido, v):
             raise Mal("Eso lleva un espacio o un signo que no puede ser. ¿Se ha pegado algo de más?")
+        if len(v) > _LARGO_MAX:
+            raise Mal("Son demasiados aparatos para guardarlos de una vez: quite alguno" if k == "CASA_PERMITIDA"
+                      else "Eso es demasiado largo. ¿Se ha pegado algo de más?")
     otras = {x: c.leer_env(c.RAIZ / x / "backend.env") for x in c.cuentas() if x != cuenta}
     nuevo = {k: v for k, v in {**c.leer_env(ruta), **cambios}.items() if v}
     for e in c.comprobar(cuenta, nuevo, {**otras, c.PRINCIPAL: principal()})[0]:

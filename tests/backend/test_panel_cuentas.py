@@ -86,6 +86,21 @@ class TestGuardar:
                               "grupo": "outlook", "direccion": "Calle Falsa 1"})
 
 
+class TestLargo:
+    def test_cabe_la_casa_entera(self, casa):
+        ids = ",".join(f"switch.camara_del_cuarto_de_invitados_{i}" for i in range(400))
+        panel.guardar("jon", {"CASA_PERMITIDA": ids})
+        assert c.leer_env(c.RAIZ / "jon" / "backend.env")["CASA_PERMITIDA"] == ids
+
+    def test_lo_largo_no_se_confunde_con_un_signo(self, casa):
+        with pytest.raises(panel.Mal, match="demasiados aparatos"):
+            panel.guardar("jon", {"CASA_PERMITIDA": "x" * 50_000})
+        with pytest.raises(panel.Mal, match="demasiado largo"):
+            panel.guardar("jon", {"HA_TOKEN": "x" * 50_000})
+        with pytest.raises(panel.Mal, match="un signo"):
+            panel.guardar("jon", {"HA_TOKEN": "a b"})
+
+
 class TestSupabase:
     @pytest.mark.parametrize("respuesta,trozo", [
         ((0, None), "no contesta"), ((401, None), "llave"), ((404, None), "esquema"), ((200, []), "service_role")])
