@@ -161,16 +161,18 @@ async function hacer(paso, datos){
 // ── Los pasos ──
 const V = {
   base(e){
-    const [c1,url]=campo("Project URL",{placeholder:"https://….supabase.co"}), [c2,llave]=campo("Llave service_role",{type:"password"});
+    const [c1,url]=campo("Project URL",{placeholder:"https://….supabase.co"}), [c2,llave]=campo("Secret key (sb_secret_…)",{type:"password"});
     return ["Aquí vive todo lo que Jarvis sepa de "+S.est.nombre+". Es un proyecto de Supabase suyo, gratis, y no comparte nada con el de usted.",
       guia(
         [p("Entre en Supabase con la cuenta de "+S.est.nombre+" (o una nueva) y cree un proyecto en Europa."),fuera("Abrir Supabase","https://supabase.com/dashboard/projects")],
         [p("Copie el esquema, péguelo en SQL Editor y pulse Run. Crea todas las tablas de golpe."),
           h("div",{class:"fila"},boton("Copiar el esquema",async()=>{const r=await fetch("/api/esquema");if(!r.ok)throw new Error("No he podido leer el esquema");await navigator.clipboard.writeText(await r.text());decir("base","Esquema copiado: péguelo en SQL Editor");}),
           fuera("Abrir SQL Editor","https://supabase.com/dashboard/project/_/sql/new"))],
-        [p("Traiga de Settings → API la dirección y la llave «service_role» (en proyectos nuevos, «secret»)."),fuera("Abrir los ajustes","https://supabase.com/dashboard/project/_/settings/api-keys"),c1,c2,
+        [p("En API Keys, copie la llave de «Secret keys» (no la «Publishable»). La dirección es https://, el código que sale en la barra tras /project/ y .supabase.co."),fuera("Abrir los ajustes","https://supabase.com/dashboard/project/_/settings/api-keys"),c1,c2,
           h("div",{class:"fila"},boton("Guardar y comprobar",()=>hacer("base",{url:url.value,llave:llave.value}),{class:"b p"}))]),
-      e.puesta&&!e.hecho&&e.motivo?h("div",{class:"aviso"},e.motivo):null];
+      e.puesta&&!e.hecho&&e.motivo?h("div",{class:"aviso"},e.motivo):null,
+      e.permisos?h("div",{class:"fila"},boton("Copiar los permisos",async()=>{await navigator.clipboard.writeText(e.permisos);decir("base","Permisos copiados: péguelos en SQL Editor");}),
+        fuera("Abrir SQL Editor","https://supabase.com/dashboard/project/_/sql/new")):null];
   },
   arrancar(e){
     return ["Construye y arranca su Jarvis en caja. Antes comprueba que no comparte nada con ninguna otra cuenta; si comparte, no arranca. El de usted no se toca.",

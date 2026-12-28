@@ -94,6 +94,14 @@ class TestSupabase:
         r = panel.mirar_supabase("https://dos.supabase.co", "x")
         assert not r["ok"] and trozo in r["motivo"]
 
+    def test_sin_permisos_no_culpa_a_la_llave(self, casa, monkeypatch):
+        # Lo que contesta un proyecto nuevo de Supabase con la llave buena y las tablas sin permisos.
+        monkeypatch.setattr(panel, "pedir", lambda *a, **k: (403, {"code": "42501", "message": "permission denied"}))
+        r = panel.mirar_supabase("https://dos.supabase.co", "sb_secret_" + "x" * 31)
+        assert not r["ok"] and "La llave vale" in r["motivo"] and r["permisos"] == c.PERMISOS
+        r = panel.mirar_supabase("https://dos.supabase.co", "sb_publishable_" + "x" * 31)
+        assert not r["ok"] and "pública" in r["motivo"] and "permisos" not in r
+
     def test_verde_solo_con_todas_las_migraciones(self, casa, monkeypatch):
         todas = [{"nombre": f.stem} for f in c.migraciones()]
         monkeypatch.setattr(panel, "pedir", lambda *a, **k: (200, todas))

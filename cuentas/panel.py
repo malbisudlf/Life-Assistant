@@ -205,6 +205,13 @@ def mirar_supabase(url: str, llave: str) -> dict:
                           {"apikey": llave, "Authorization": f"Bearer {llave}"})
     if codigo == 0:
         return {"ok": False, "motivo": "Supabase no contesta en esa dirección"}
+    if codigo in (401, 403) and isinstance(filas, dict) and filas.get("code") == "42501":
+        # La llave entra, pero no puede leer la tabla: es la pública, o faltan los permisos.
+        if llave.startswith("sb_publishable_"):
+            return {"ok": False, "motivo": "Esa es la llave pública: hace falta la secreta (sb_secret_…)"}
+        return {"ok": False, "permisos": c.PERMISOS,
+                "motivo": "La llave vale, pero a la base le faltan los permisos: cópielos, péguelos "
+                          "en SQL Editor, pulse Run y vuelva a comprobar"}
     if codigo in (401, 403):
         return {"ok": False, "motivo": "Supabase no acepta esa llave"}
     if codigo == 404:
@@ -213,8 +220,8 @@ def mirar_supabase(url: str, llave: str) -> dict:
         return {"ok": False, "motivo": f"Supabase ha contestado un error ({codigo})"}
     if not filas:
         # Con RLS, la llave pública no ve ninguna fila y tampoco da error.
-        return {"ok": False, "motivo": "Con esa llave no se ve nada: tiene que ser la «service_role» "
-                                       "(o «secret»), no la pública"}
+        return {"ok": False, "motivo": "Con esa llave no se ve nada: tiene que ser la secreta "
+                                       "(sb_secret_…, o la «service_role» antigua), no la pública"}
     faltan = {f.stem for f in c.migraciones()} - {str(x.get("nombre")) for x in filas}
     if faltan:
         return {"ok": False, "faltan": len(faltan), "motivo": f"Faltan {len(faltan)} migraciones por aplicar"}
@@ -355,7 +362,8 @@ def estado(cuenta: str) -> dict:
         "separada": not errores, "errores": errores, "avisos": avisos,
         "compartido": [g for g, vs in c.GRUPOS_COMPARTIBLES.items() if any(env.get(v) and env.get(v) == mia.get(v) for v in vs)],
         "pasos": {
-            "base":      {"hecho": bd["ok"], "motivo": bd["motivo"], "puesta": bool(env.get("SUPABASE_URL"))},
+            "base":      {"hecho": bd["ok"], "motivo": bd["motivo"], "puesta": bool(env.get("SUPABASE_URL")),
+                          "permisos": bd.get("permisos", "")},
             "arrancar":  {"hecho": vivo, "estado": cont.get("estado", "")},
             "direccion": {"hecho": fuera == 200, "ruta": ruta_puesta(host), "destino": f"{tunel_id()}.cfargotunnel.com",
                           "nombre": cuenta},
@@ -397,7 +405,7 @@ def _desplegar(cuenta: str) -> None:
 
 def p_base(cuenta, d):
     url = _dato(d, "url", r"https://[a-z0-9-]+\.supabase\.co/?", "La dirección es como https://abcd1234.supabase.co").rstrip("/")
-    llave = _dato(d, "llave", r"[A-Za-z0-9._-]{30,}", "Eso no parece la llave «service_role»")
+    llave = _dato(d, "llave", r"[A-Za-z0-9._-]{30,}", "Eso no parece la llave secreta (sb_secret_…)")
     # Se guarda antes de mirarla: que rechace la base de otra cuenta sin haberla tocado.
     guardar(cuenta, {"SUPABASE_URL": url, "SUPABASE_KEY": llave})
     r = mirar_supabase(url, llave)
