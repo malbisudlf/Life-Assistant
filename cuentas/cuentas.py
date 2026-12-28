@@ -327,6 +327,18 @@ def migraciones() -> list:
     return [ficheros[n] for n in orden]
 
 
+# Los proyectos nuevos de Supabase ya no dan permiso a la API sobre lo que se crea por SQL: ni la
+# llave secreta ve las tablas (403, código 42501). Solo a `service_role`; las públicas, a nada.
+PERMISOS = """grant usage on schema public to service_role;
+grant all on all tables in schema public to service_role;
+grant all on all sequences in schema public to service_role;
+grant execute on all functions in schema public to service_role;
+alter default privileges in schema public grant all on tables to service_role;
+alter default privileges in schema public grant all on sequences to service_role;
+alter default privileges in schema public grant execute on functions to service_role;
+"""
+
+
 def esquema() -> str:
     """Todas las migraciones en orden, para el editor SQL de un proyecto vacío. En una
     transacción: o entra entero o no entra nada."""
@@ -338,7 +350,7 @@ def esquema() -> str:
                       f"values ('{f.stem}') on conflict (nombre) do nothing;\n"
                       if f.stem >= "20260910_migraciones_aplicadas" else
                       f"\n-- ══ {f.stem} ══\n{f.read_text(encoding='utf-8').rstrip()}\n")
-    return "".join(trozos) + "\ncommit;\n"
+    return "".join(trozos) + f"\n-- ══ permisos ══\n{PERMISOS}\ncommit;\n"
 
 
 def telegram(cuenta: str) -> int:

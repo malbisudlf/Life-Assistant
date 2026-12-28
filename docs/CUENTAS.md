@@ -90,8 +90,9 @@ En `caja`, con `cd ~/stack/Life-Assistant`. El nombre corto (`jon`) será tambi�
    python3 cuentas/cuentas.py crear jon --nombre Jon --comparte voz,oido
    ```
 2. **Su base de datos.** Un proyecto nuevo en Supabase, en una cuenta suya. En el editor SQL, lo
-   que saca `python3 cuentas/cuentas.py esquema`. La URL y la `service_role`, a su `backend.env`
-   (`SUPABASE_URL`, `SUPABASE_KEY`).
+   que saca `python3 cuentas/cuentas.py esquema`. La URL y la llave secreta (`sb_secret_…`, antes
+   `service_role`), a su `backend.env` (`SUPABASE_URL`, `SUPABASE_KEY`). El esquema acaba dando
+   permisos a esa llave: los proyectos nuevos ya no los dan solos, y sin ellos todo sale 403.
 3. **Su Telegram.** Que cree su bot con BotFather y le escriba algo (`docs/TELEGRAM.md`, pasos 1 y
    2). `TELEGRAM_BOT_TOKEN` y `TELEGRAM_CHAT_ID`, a su `backend.env`. Los avisos le llegan por
    ahí (`AVISOS_TELEGRAM=1`), sin tocar Home Assistant.

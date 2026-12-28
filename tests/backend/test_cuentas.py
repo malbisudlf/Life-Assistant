@@ -151,6 +151,12 @@ def test_el_compose_no_le_da_nada_de_la_maquina():
     assert "docker.sock" not in texto and "network_mode" not in texto and "external" not in texto
 
 
+def test_el_esquema_acaba_dando_permiso_solo_a_la_llave_secreta():
+    sql = cuentas.esquema()
+    assert sql.rstrip().endswith("commit;") and sql.index(cuentas.PERMISOS) > sql.rindex("create table")
+    assert "service_role" in cuentas.PERMISOS and not re.search(r"\b(anon|authenticated|public;)", cuentas.PERMISOS)
+
+
 def test_el_esquema_lleva_todas_las_migraciones_y_en_un_orden_que_entra():
     ficheros = [f.stem for f in cuentas.migraciones()]
     todas = {f[:-4] for f in os.listdir(os.path.join(RAIZ, "supabase", "migrations")) if f.endswith(".sql")}
