@@ -144,6 +144,12 @@ En el asistente, en «Repaso». Es una sola para el dashboard y el Jarvis de esc
 cifras: la pantalla de entrada no deja enviar letras. Reinicia su backend. Las sesiones ya
 abiertas siguen valiendo hasta que caducan (30 días); para echarlas, cambiar su `SECRET_KEY`.
 
+## Los avisos de las pelis
+
+Los manda Cartelera (jacobo), que mira Radarr y Sonarr. Cada Jarvis deja en lo que pide una
+etiqueta, `pide-<cuenta>`, y ella avisa a esa persona por su propio bot. Lo que no lleva etiqueta,
+a la principal. Cada cuenta se da de alta en el `.env` de Cartelera: `TELEGRAM_CUENTAS`.
+
 ## Actualizar
 
 `cuentas/desplegar.sh`, después del despliegue de la principal: usa el código que ya está en el
