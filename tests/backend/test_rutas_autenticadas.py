@@ -27,11 +27,13 @@ ABIERTAS = {
     ("POST", "/pantalla/entrar"): ({404}, "apagada no existe; encendida, 401 sin billete"),
     ("GET", "/pantalla/estado"): ({404}, "apagada no existe; encendida, 401 sin pase"),
     ("GET", "/pantalla/imagen/{n}"): ({404}, "apagada no existe; encendida, 401 sin pase"),
+    ("GET", "/escritorio/instalar.ps1"): ({404}, "solo en otras cuentas; el guion no lleva ninguna llave"),
 }
 
 # WebSockets: no caben en el recorrido HTTP; cada uno, con quién lo prueba.
 WEBSOCKETS = {
     "/voz/oido": "JWT en el primer mensaje",
+    "/pc/enlace": "JWT en el primer mensaje; test_panel_cuentas.py",
     "/telefono/media": "contexto firmado de una llamada",
 }
 

@@ -1,0 +1,387 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cuentas de Jarvis</title>
+<style>
+:root{--fondo:#071118;--panel:#0c1a23;--borde:#1b3341;--texto:#dcebf2;--tenue:#84a1b0;--cian:#4cc9ee;--ambar:#ffb84d;--verde:#5fd6a0;--rojo:#ff7a6e}
+*{box-sizing:border-box}
+html{color-scheme:dark}
+body{margin:0;background:var(--fondo);color:var(--texto);font:16px/1.55 "Segoe UI",system-ui,sans-serif}
+button,input,select{font:inherit;color:inherit}
+a{color:var(--cian)}
+:focus-visible{outline:2px solid var(--cian);outline-offset:2px}
+[hidden]{display:none!important}
+.app{display:grid;grid-template-columns:290px minmax(0,1fr);min-height:100vh}
+nav{border-right:1px solid var(--borde);padding:24px 16px;position:sticky;top:0;height:100vh;overflow:auto}
+nav h1{font-size:17px;margin:0 8px 14px;font-weight:600}
+nav select,nav .nueva{width:100%;margin-bottom:10px}
+.pasos{list-style:none;margin:10px 0 0;padding:0}
+.pasos button{display:grid;grid-template-columns:24px 1fr;gap:10px;align-items:center;width:100%;text-align:left;background:none;border:0;border-radius:8px;padding:8px;cursor:pointer;color:var(--tenue)}
+.pasos button:hover{background:var(--panel)}
+.pasos button[aria-current]{background:var(--panel);color:var(--texto)}
+.punto{width:22px;height:22px;border-radius:50%;border:2px solid var(--borde);display:grid;place-items:center;font-size:12px}
+.hecho .punto{border-color:var(--verde);color:var(--verde)}
+.hecho{color:var(--texto)}
+.grupo{font-size:13px;color:var(--tenue);margin:16px 8px 2px}
+main{padding:40px clamp(18px,5vw,72px) 90px;max-width:900px}
+h2{font-size:28px;line-height:1.2;margin:0 0 8px;font-weight:600;text-wrap:balance}
+.intro{color:var(--tenue);margin:0 0 26px;max-width:62ch}
+ol.guia{padding:0;margin:0;list-style:none;counter-reset:g}
+ol.guia>li{counter-increment:g;position:relative;padding:0 0 24px 44px;border-left:2px solid var(--borde);margin-left:13px}
+ol.guia>li:last-child{border-color:transparent}
+ol.guia>li::before{content:counter(g);position:absolute;left:-15px;top:-1px;width:28px;height:28px;border-radius:50%;background:var(--panel);border:1px solid var(--borde);display:grid;place-items:center;font-size:14px;color:var(--cian)}
+ol.guia p{margin:0 0 10px;max-width:62ch}
+.fila{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:8px 0}
+input,select{background:#081620;border:1px solid var(--borde);border-radius:8px;padding:10px 12px;min-width:0}
+input[type=text],input[type=password],input[type=search]{flex:1 1 260px;width:100%}
+label.campo{display:block;margin:10px 0;font-size:14px;color:var(--tenue)}
+label.campo input{display:block;margin-top:4px;color:var(--texto);font-size:16px}
+.b{background:#10303e;border:1px solid #1f5063;border-radius:8px;padding:10px 16px;cursor:pointer;text-decoration:none;display:inline-block;color:var(--texto)}
+.b:hover{background:#164052}
+.b.p{background:var(--cian);border-color:var(--cian);color:#04212b;font-weight:600}
+.b.p:hover{background:#79d9f5}
+.b:disabled{opacity:.5;cursor:default}
+code,.valor{font-family:Consolas,ui-monospace,monospace;font-size:14px;background:#081620;border:1px solid var(--borde);border-radius:6px;padding:8px 10px;overflow-wrap:anywhere;flex:1 1 260px}
+.aviso{border-radius:8px;padding:12px 14px;margin:14px 0;background:#2a2110;border:1px solid #5a4418;color:#ffdca3;max-width:66ch}
+.bien{background:#0d2a20;border-color:#1f5a42;color:#b5f0d3}
+.mal{background:#2e1614;border-color:#6a2c26;color:#ffc7c1}
+.barra{position:sticky;top:0;z-index:3;display:flex;gap:14px;align-items:center;justify-content:space-between;flex-wrap:wrap;background:#2a2110;border-bottom:1px solid #5a4418;color:#ffdca3;padding:10px clamp(18px,5vw,72px)}
+pre{background:#050d12;border:1px solid var(--borde);border-radius:8px;padding:12px;overflow:auto;max-height:260px;font:13px/1.5 Consolas,ui-monospace,monospace;margin:14px 0;white-space:pre-wrap}
+.qr{display:block;width:min(320px,100%);height:auto;border-radius:8px}
+.lista{border:1px solid var(--borde);border-radius:8px;max-height:380px;overflow:auto;margin:10px 0}
+.lista label{display:grid;grid-template-columns:22px 1fr;gap:10px;padding:8px 12px;cursor:pointer;align-items:center}
+.lista label:hover{background:var(--panel)}
+.lista small{color:var(--tenue);display:block}
+.lista h4{margin:0;padding:8px 12px;font-size:13px;color:var(--cian);background:var(--panel);position:sticky;top:0;font-weight:600}
+.lista input{accent-color:var(--cian);width:18px;height:18px;padding:0}
+.opciones{display:grid;gap:8px;margin:10px 0}
+.opciones label{display:grid;grid-template-columns:22px 1fr;gap:10px;align-items:start}
+.opciones small{color:var(--tenue);display:block}
+.opciones input{margin-top:4px;width:18px;height:18px;accent-color:var(--cian)}
+.entrada{max-width:380px;margin:18vh auto;padding:0 20px}
+.sig{margin-top:30px;display:flex;gap:10px;flex-wrap:wrap}
+table{border-collapse:collapse;width:100%;max-width:640px}
+td{padding:9px 8px;border-bottom:1px solid var(--borde);vertical-align:top}
+td:last-child{text-align:right;color:var(--tenue)}
+@media(max-width:820px){.app{grid-template-columns:1fr}nav{position:static;height:auto;border-right:0;border-bottom:1px solid var(--borde)}main{padding-top:26px}}
+</style>
+</head>
+<body>
+<div id="raiz"></div>
+<script>
+"use strict";
+// ── Lo mínimo ──
+const $ = s => document.querySelector(s);
+// Todo entra como texto, nunca como HTML: aquí se pintan nombres que ha escrito otra gente.
+function h(tag, at, ...hijos){
+  const e = document.createElement(tag);
+  for (const [k,v] of Object.entries(at||{})){
+    if (v===undefined||v===null||v===false) continue;
+    if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (k==="class") e.className=v;
+    else if (["value","checked","disabled","hidden"].includes(k)) e[k]=v;
+    else e.setAttribute(k, v===true?"":v);
+  }
+  for (const x of hijos.flat(9)) if (x!==null&&x!==undefined&&x!==false) e.append(x);
+  return e;
+}
+const p = (...x) => h("p",{},...x);
+async function api(ruta, cuerpo){
+  const r = await fetch(ruta, cuerpo===undefined?{}:{method:"POST",headers:{"Content-Type":"application/json","X-Panel":"1"},body:JSON.stringify(cuerpo)});
+  const d = await r.json().catch(()=>({error:"No contesta"}));
+  if (r.status===401 && ruta!=="/api/entrar"){ entrar(); throw new Error("Hay que entrar otra vez"); }
+  if (!r.ok) throw new Error(d.error||"No ha podido ser");
+  return d;
+}
+
+const S = {cuentas:[], cuenta:"", est:null, paso:"", mensajes:{}, casa:null, elegidos:null, quienes:null, enlaces:{}, vistos:{}, qr:null};
+const PASOS = [
+  ["base","Su base de datos",1],["arrancar","Ponerlo en marcha",1],["direccion","Su dirección en internet",1],
+  ["telegram","Telegram",0],["claude","Quién piensa",0],["outlook","Calendario, correo y archivos",0],["pc","Su ordenador",0],
+  ["indice","El buscador de lo suyo",0],["whatsapp","WhatsApp",0],["casa","La casa",0],["salud","Su reloj",0],["web","Su dashboard",0],
+];
+const COMPARTIR = {
+  oido:["El oído de jacobo","Entender lo que dice. Gratis, en casa"],
+  voz:["La voz","Fish y Azure, con las llaves de usted"],
+  qwen:["El Qwen de jacobo","Tareas de fondo. Gratis, en casa"],
+  vision:["La visión de jacobo","Describir fotos. Gratis, en casa"],
+  outlook:["La app de Azure","Para que conecte SU Outlook. No comparte el buzón"],
+  mapas:["Google Maps","Hora de salida con tráfico. Lo paga usted"],
+  web:["Búsqueda en internet","Lo paga usted, si pasa de lo gratuito"],
+  openai:["OpenAI","Todo lo que gaste sale de su cuenta de usted"],
+  pelis:["Las pelis de casa","Jellyfin, Radarr y Sonarr"],
+};
+
+// ── Piezas ──
+function decir(paso, texto, mal){ S.mensajes[paso]={texto,mal}; pintar(); }
+function mensaje(paso){
+  const m=S.mensajes[paso];
+  return m&&m.texto?h("div",{class:"aviso "+(m.mal?"mal":"bien"),role:"status"},m.texto):null;
+}
+function boton(texto, fn, at){
+  const b=h("button",{type:"button",class:"b",...at,onclick:async()=>{
+    if(b.disabled)return; b.disabled=true; const antes=b.textContent; b.textContent="Un momento…";
+    try{ await fn(); }catch(e){ decir(S.paso,e.message,true); }
+    finally{ b.disabled=false; b.textContent=antes; }
+  }},texto);
+  return b;
+}
+const fuera = (texto,url,at) => h("a",{class:"b",href:url,target:"_blank",rel:"noopener noreferrer",...at},texto);
+function copiar(texto, etiqueta){
+  const b=h("button",{type:"button",class:"b",onclick:async()=>{
+    try{ await navigator.clipboard.writeText(texto); b.textContent="Copiado"; }
+    catch{ b.textContent="Selecciónelo a mano"; }
+    setTimeout(()=>b.textContent=etiqueta||"Copiar",1800);
+  }},etiqueta||"Copiar");
+  return b;
+}
+// El puente lo pinta con medios bloques para una terminal oscura: cada letra son dos módulos, uno
+// encima de otro, y lo que está relleno es lo BLANCO. Aquí se dibuja con cuadrados de verdad.
+function dibujarQr(texto){
+  const filas=texto.split("\n"), ancho=Math.max(...filas.map(f=>f.length)), M=4, L=10;
+  const lienzo=h("canvas",{class:"qr",width:(ancho+2*M)*L,height:(filas.length*2+2*M)*L,role:"img","aria-label":"Código QR para vincular WhatsApp"});
+  const x=lienzo.getContext("2d"); x.fillStyle="#fff"; x.fillRect(0,0,lienzo.width,lienzo.height); x.fillStyle="#000";
+  // El borde que falta se da por blanco: el código trae el suyo.
+  filas.forEach((f,i)=>{for(let j=0;j<f.length;j++){const c=f[j];
+    if(c===" "||c==="▄")x.fillRect((j+M)*L,(i*2+M)*L,L,L);
+    if(c===" "||c==="▀")x.fillRect((j+M)*L,(i*2+1+M)*L,L,L);}});
+  return lienzo;
+}
+const valor = t => h("div",{class:"fila"},h("span",{class:"valor"},t),copiar(t));
+function campo(etiqueta, at){ const i=h("input",{type:"text",autocomplete:"off",spellcheck:"false",...at}); return [h("label",{class:"campo"},etiqueta,i),i]; }
+const guia = (...x) => h("ol",{class:"guia"},x.filter(Boolean).map(y=>h("li",{},y)));
+async function hacer(paso, datos){
+  const donde=S.paso, r=await api("/api/paso",{cuenta:S.cuenta,paso,datos:datos||{}});
+  if(r.trabajo) vigilar(); else if(r.mensaje) decir(donde,r.mensaje,r.ok===false);
+  refrescar(); return r;
+}
+
+// ── Los pasos ──
+const V = {
+  base(e){
+    const [c1,url]=campo("Project URL",{placeholder:"https://….supabase.co"}), [c2,llave]=campo("Llave service_role",{type:"password"});
+    return ["Aquí vive todo lo que Jarvis sepa de "+S.est.nombre+". Es un proyecto de Supabase suyo, gratis, y no comparte nada con el de usted.",
+      guia(
+        [p("Entre en Supabase con la cuenta de "+S.est.nombre+" (o una nueva) y cree un proyecto en Europa."),fuera("Abrir Supabase","https://supabase.com/dashboard/projects")],
+        [p("Copie el esquema, péguelo en SQL Editor y pulse Run. Crea todas las tablas de golpe."),
+          h("div",{class:"fila"},boton("Copiar el esquema",async()=>{const r=await fetch("/api/esquema");if(!r.ok)throw new Error("No he podido leer el esquema");await navigator.clipboard.writeText(await r.text());decir("base","Esquema copiado: péguelo en SQL Editor");}),
+          fuera("Abrir SQL Editor","https://supabase.com/dashboard/project/_/sql/new"))],
+        [p("Traiga de Settings → API la dirección y la llave «service_role» (en proyectos nuevos, «secret»)."),fuera("Abrir los ajustes","https://supabase.com/dashboard/project/_/settings/api-keys"),c1,c2,
+          h("div",{class:"fila"},boton("Guardar y comprobar",()=>hacer("base",{url:url.value,llave:llave.value}),{class:"b p"}))]),
+      e.puesta&&!e.hecho&&e.motivo?h("div",{class:"aviso"},e.motivo):null];
+  },
+  arrancar(e){
+    return ["Construye y arranca su Jarvis en caja. Antes comprueba que no comparte nada con ninguna otra cuenta; si comparte, no arranca. El de usted no se toca.",
+      h("div",{class:"fila"},boton(e.hecho?"Volver a desplegar":"Ponerlo en marcha",()=>hacer("aplicar"),{class:"b p",disabled:!S.est.pasos.base.hecho})),
+      S.est.pasos.base.hecho?null:h("div",{class:"aviso"},"Primero, su base de datos."),
+      e.estado&&!e.hecho?p("Ahora mismo: "+e.estado):null];
+  },
+  direccion(e){
+    return ["Para que le llegue Telegram, su móvil y su ordenador desde cualquier sitio. Será "+S.est.host+".",
+      guia(
+        [p("En Cloudflare, en el dominio, añada este registro en DNS → Records: tipo CNAME, con el proxy (la nube naranja) encendido."),
+          p("Nombre"),valor(e.nombre),p("Destino"),valor(e.destino),fuera("Abrir Cloudflare","https://dash.cloudflare.com/?to=/:account/:zone/dns/records")],
+        [p("Ponga la ruta en el túnel. Se reinicia al hacerlo: su propio Jarvis dejará de contestar desde fuera unos segundos."),
+          e.ruta?h("div",{class:"aviso bien"},"La ruta ya está en el túnel."):boton("Poner la ruta y reiniciar el túnel",()=>hacer("direccion"),{class:"b p"})]),
+      e.hecho?null:p("Se pondrá en verde cuando conteste de verdad. El DNS puede tardar un par de minutos.")];
+  },
+  telegram(e){
+    const [c1,token]=campo("Token del bot",{type:"password",placeholder:"123456789:AAH…"});
+    return ["Su Jarvis en el bolsillo: hablarle, mandarle fotos y recibir los avisos.",
+      guia(
+        [p("Desde el Telegram de "+S.est.nombre+", escriba /newbot a BotFather y póngale nombre. Le dará un token."),fuera("Abrir BotFather","https://t.me/BotFather"),c1,
+          boton("Guardar el bot",async()=>{const r=await hacer("telegram_bot",{token:token.value});S.enlaces.bot=r.usuario;pintar();},{class:"b p"})],
+        [p(S.enlaces.bot?"Ahora que "+S.est.nombre+" escriba cualquier cosa a @"+S.enlaces.bot+"."  :"Ahora que "+S.est.nombre+" escriba cualquier cosa a su bot."),
+          S.enlaces.bot?fuera("Abrir @"+S.enlaces.bot,"https://t.me/"+S.enlaces.bot):null," ",
+          boton("Buscar quién ha escrito",async()=>{const r=await hacer("telegram_buscar");S.quienes=r.quienes;pintar();},{disabled:!e.bot}),
+          (S.quienes||[]).length?[p("¿Quién es? El Jarvis solo hará caso a quien elija."),h("div",{class:"fila"},S.quienes.map(q=>boton(q.nombre,()=>hacer("telegram_elegir",{id:q.id}),{class:"b p"})))]:null])];
+  },
+  claude(e){
+    const [c1,cod]=campo("El código que da Claude",{}), [c2,oa]=campo("Llave de OpenAI (sk-…)",{type:"password"});
+    return ["Con su propia suscripción de Claude, para no gastar la de usted. Si no tiene, puede pensar con OpenAI, que cobra por uso.",
+      guia(
+        [p("Pida el enlace y ábralo en una ventana privada, o en el ordenador de "+S.est.nombre+": si no, entrará con la cuenta de usted. Si pasa, lo detecto y la cierro."),
+          boton("Pedir el enlace",async()=>{const r=await hacer("claude_empezar");S.enlaces.claude=r.url;pintar();},{class:S.enlaces.claude?"b":"b p"}),
+          S.enlaces.claude?h("div",{class:"fila"},copiar(S.enlaces.claude,"Copiar el enlace"),fuera("Abrirlo aquí",S.enlaces.claude)):null],
+        [p("Al entrar, Claude enseña un código. Péguelo aquí."),c1,boton("Terminar",async()=>{await hacer("claude_codigo",{codigo:cod.value});S.enlaces.claude="";},{class:"b p",disabled:!S.enlaces.claude})]),
+      h("h3",{},"O con OpenAI"),e.openai?h("div",{class:"aviso bien"},"Ya tiene llave de OpenAI: también es su reserva si Claude falla."):[c2,boton("Guardar la llave",()=>hacer("openai",{llave:oa.value}))]];
+  },
+  outlook(e){
+    const [c1,dir]=campo("Dirección de casa, para calcular a qué hora salir",{value:e.casa});
+    return ["Conecta SU cuenta de Microsoft: calendario, correo, tareas y los archivos de OneDrive.",
+      e.hecho?h("div",{class:"aviso bien"},"Conectado como "+(e.correo||"su cuenta")+". Compruebe que es la suya."):null,
+      guia(
+        e.app?null:[p("Hace falta una app registrada en Azure. Vale la misma que usa usted: solo identifica a Jarvis, no da acceso a su buzón."),boton("Usar la de la cuenta principal",()=>hacer("prestar",{grupo:"outlook"}),{class:"b p"})],
+        [p("En esa app, en Authentication, añada esta dirección como Redirect URI de tipo Web."),valor(e.vuelta),
+          e.azure?fuera("Abrir la app en Azure","https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationMenuBlade/~/Authentication/appId/"+e.azure):null],
+        [p("Pida el enlace y ábralo donde esté iniciada la sesión de "+S.est.nombre+", o en una ventana privada. Vale diez minutos."),
+          boton("Pedir el enlace",async()=>{const r=await hacer("outlook");S.enlaces.outlook=r.url;pintar();},{class:"b p",disabled:!e.app}),
+          S.enlaces.outlook?h("div",{class:"fila"},copiar(S.enlaces.outlook,"Copiar el enlace"),fuera("Abrirlo aquí",S.enlaces.outlook)):null],
+        [c1,boton("Guardar la dirección",()=>hacer("casa_direccion",{direccion:dir.value}))])];
+  },
+  pc(e){
+    const orden="irm https://"+S.est.host+"/escritorio/instalar.ps1 | iex";
+    return ["El reactor junto a la barra de tareas: mantener Ctrl + Alt y hablarle. Y sus manos: ver la pantalla, abrir programas, pulsar botones y dibujar encima. El ordenador es quien llama a su Jarvis, así que no hay que abrir puertos.",
+      e.hecho?h("div",{class:"aviso bien"},"Enlazado: "+(e.nombre||"su PC")+"."):null,
+      guia(
+        [p("En el Windows de "+S.est.nombre+", abra PowerShell (Inicio, escribir «powershell», Intro) y pegue esta línea. Si falta Python, lo instala."),valor(orden)],
+        [p("Se abrirá una ventanita pidiendo la contraseña de su Jarvis."),verlo("DASHBOARD_PASSWORD","Ver la contraseña")],
+        [p("Esta página se pondrá en verde sola al enlazarse. Si cierra el reactor, Jarvis se queda sin manos en ese PC.")]),
+      S.est.pasos.direccion.hecho?null:h("div",{class:"aviso"},"Primero, su dirección en internet: el PC entra por ahí.")];
+  },
+  indice(e){
+    return ["Un buscador solo suyo en jacobo, con sus archivos, correos, citas y WhatsApp: «¿dónde está el contrato del piso?». Se va llenando solo cuando conecte Outlook y WhatsApp.",
+      e.hecho?h("div",{class:"aviso bien"},"Montado."):boton("Montarlo en jacobo",()=>hacer("indice"),{class:"b p"}),
+      e.hecho?null:p("jacobo se apaga de madrugada: tiene que estar encendido.")];
+  },
+  whatsapp(e){
+    const q=S.qr;
+    return ["Leer sus chats y enviar cuando lo pida. Se vincula como WhatsApp Web, y los mensajes se quedan en caja.",
+      h("div",{class:"aviso"},"Antes de escanear, "+S.est.nombre+" tiene que saber una cosa: quien administra caja podría leer lo que se guarda ahí."),
+      e.hecho?h("div",{class:"aviso bien"},"Vinculado y conectado."):null,
+      guia(
+        [p("Arranque su puente."),boton(e.puesto?"Arrancarlo otra vez":"Arrancar el puente",()=>hacer("whatsapp"),{class:e.puesto?"b":"b p"})],
+        [p("En su móvil: WhatsApp → Ajustes → Dispositivos vinculados → Vincular, y escanear esto. Caduca enseguida y sale otro."),
+          q&&q.estado==="vinculado"?h("div",{class:"aviso bien"},"Vinculado. Falta aplicar los cambios."):
+          q&&q.qr?dibujarQr(q.qr):p("El código aparecerá aquí.")])];
+  },
+  casa(e){
+    const caja=h("div",{});
+    if(!S.casa){ caja.append(boton("Ver los aparatos de casa",async()=>{const r=await hacer("casa_lista");S.casa=r.cosas;S.elegidos=new Set(e.permitida);pintar();},{class:"b p"})); }
+    else{
+      const busca=h("input",{type:"search",placeholder:"Buscar: cuarto, luz, tele…","aria-label":"Buscar aparatos"}), lista=h("div",{class:"lista"}), cuenta=p("");
+      const TIPOS={light:"Luces",switch:"Enchufes",climate:"Calefacción",fan:"Ventiladores",media_player:"Música y teles",scene:"Escenas",humidifier:"Humidificadores",vacuum:"Aspiradoras",cover:"Puertas y persianas",notify:"Altavoces por los que hablar"};
+      const llenar=()=>{
+        lista.replaceChildren(); let t="";
+        const n=busca.value.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g,"");
+        for(const x of S.casa){
+          if(n&&!(x.nombre+" "+x.id).toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g,"").includes(n))continue;
+          if(x.tipo!==t){t=x.tipo;lista.append(h("h4",{},TIPOS[t]||t));}
+          lista.append(h("label",{},h("input",{type:"checkbox",checked:S.elegidos.has(x.id),onchange:ev=>{ev.target.checked?S.elegidos.add(x.id):S.elegidos.delete(x.id);cuenta.textContent=S.elegidos.size+" elegidos";}}),h("span",{},x.nombre,h("small",{},x.id))));
+        }
+        if(!lista.children.length)lista.append(h("label",{},"","Nada con ese nombre"));
+        cuenta.textContent=S.elegidos.size+" elegidos";
+      };
+      busca.addEventListener("input",llenar); llenar();
+      const ecos=S.casa.filter(x=>x.tipo==="notify"), eco=h("select",{"aria-label":"El Echo de su cuarto"},h("option",{value:""},"Ninguno"),ecos.map(x=>{const n=x.id.replace(/^notify\./,"").replace(/_hablar$/,"");const o=h("option",{value:n},x.nombre);if(n===e.echo)o.selected=true;return o;}));
+      const [c1,tok]=campo(e.token?"Token de Home Assistant (ya hay uno; solo si quiere cambiarlo)":"Token de Home Assistant",{type:"password"});
+      caja.append(busca,lista,cuenta,h("label",{class:"campo"},"El Echo de su cuarto, el único que le habla de noche ",eco),c1,
+        boton("Guardar lo que puede tocar",()=>hacer("casa",{ids:[...S.elegidos],echo:eco.value,token:tok.value}),{class:"b p"}));
+    }
+    return ["La casa es de todos, así que solo podrá ver y tocar lo que marque aquí. Lo que no esté marcado, para su Jarvis no existe.",
+      guia([p("En Home Assistant, cree un usuario para su Jarvis SIN permisos de administrador. Entre con él y, en su perfil → Seguridad, cree un token de larga duración."),p("Ese token no se lo dé a "+S.est.nombre+": Home Assistant no distingue aparatos por usuario, y con él se llega a toda la casa. Quien pone el límite es Jarvis.")],
+        [p("Elija los aparatos y pegue el token."),caja])];
+  },
+  salud(e){
+    return ["Sueño, pasos y entrenos del Apple Watch, con la app Health Auto Export en su iPhone.",
+      e.hecho?h("div",{class:"aviso bien"},"Llegando. Último dato: "+e.ultimo):null,
+      guia([p("En la app: Automations → REST API, formato JSON v2, con esta URL."),valor("https://"+S.est.host+"/health/ingest")],
+        [p("Y una cabecera llamada X-Auth-Token con este valor."),verlo("HEALTH_INGEST_TOKEN","Ver el valor")],
+        [p("Pulse «Manual Export» en la app para probar.")])];
+  },
+  web(e){
+    const [c1,url]=campo("Su dirección en Vercel",{value:e.url});
+    return ["El dashboard de siempre, con su nombre y sus datos. Es otro proyecto de Vercel con el mismo código.",
+      e.hecho?h("div",{class:"aviso bien"},"Contesta en "+e.url):null,
+      guia([p("En Vercel, importe otra vez el repositorio Life-Assistant con el nombre jarvis-"+S.cuenta+"."),fuera("Abrir Vercel","https://vercel.com/new")],
+        [p("Antes de pulsar Deploy, añada estas variables. Sin la segunda no se construye, para que no acabe hablando con el Jarvis de otro."),Object.entries(e.variables).map(([k,v])=>[p(k),valor(v)])],
+        [c1,boton("Guardar",()=>hacer("web",{url:url.value}),{class:"b p"})])];
+  },
+  fin(){
+    const E=S.est;
+    return ["Lo que hay y lo que falta. Se puede volver a cualquier paso cuando quiera.",
+      h("div",{class:"aviso "+(E.separada?"bien":"mal")},E.separada?"Separada: no comparte base de datos, llaves ni identidad con ninguna otra cuenta.":["Todavía no está separada:",h("ul",{},E.errores.map(x=>h("li",{},x)))]),
+      h("table",{},h("tbody",{},PASOS.map(([k,t,ob])=>h("tr",{},h("td",{},t),h("td",{},E.pasos[k].hecho?"Funciona":ob?"Falta":"Sin poner"))))),
+      E.compartido.length?[h("h3",{},"Prestado por usted"),p(E.compartido.map(g=>(COMPARTIR[g]||[g])[0]).join(", "))]:null,
+      h("details",{},h("summary",{},"Prestarle algo más"),h("div",{class:"fila"},Object.entries(COMPARTIR).filter(([g])=>!E.compartido.includes(g)).map(([g,[t,d]])=>boton(t,()=>hacer("prestar",{grupo:g}),{title:d})))),
+      h("h3",{},"Para dárselo a "+E.nombre),p("La contraseña del dashboard y del Jarvis de escritorio:"),verlo("DASHBOARD_PASSWORD","Ver la contraseña")];
+  },
+};
+function verlo(que, texto){
+  return S.vistos[que]?valor(S.vistos[que]):boton(texto,async()=>{const r=await api("/api/paso",{cuenta:S.cuenta,paso:"ver",datos:{que}});S.vistos[que]=r.valor;pintar();setTimeout(()=>{delete S.vistos[que];pintar();},60000);});
+}
+
+// ── Las pantallas ──
+function entrar(){
+  const i=h("input",{type:"password",autocomplete:"current-password",inputmode:"numeric","aria-label":"Contraseña"}), m=h("div",{role:"status"});
+  S.dentro=false;
+  $("#raiz").replaceChildren(h("form",{class:"entrada",onsubmit:async ev=>{ev.preventDefault();
+    try{await api("/api/entrar",{clave:i.value});arrancar();}catch(e){m.className="aviso mal";m.textContent=e.message;i.select();}}},
+    h("h2",{},"Cuentas de Jarvis"),p("Con la contraseña de su dashboard, señor."),h("div",{class:"fila"},i,h("button",{class:"b p"},"Entrar")),m));
+  i.focus();
+}
+function nueva(){
+  S.paso="nueva"; S.cuenta=""; S.est=null;
+  const [c1,nombre]=campo("Cómo se llama",{placeholder:"Jon"}), [c2,corto]=campo("Nombre corto: será su carpeta y su dirección",{placeholder:"jon"});
+  let tocado=false; corto.addEventListener("input",()=>tocado=true);
+  nombre.addEventListener("input",()=>{if(!tocado)corto.value=nombre.value.toLowerCase().normalize("NFD").replace(/[^a-z0-9]/g,"").slice(0,20);});
+  const cajas=Object.entries(COMPARTIR).map(([k,[t,d]])=>{const i=h("input",{type:"checkbox",value:k,checked:["oido","voz","qwen","vision","outlook"].includes(k)});return h("label",{},i,h("span",{},t,h("small",{},d)));});
+  const m=h("div",{role:"status"});
+  marco(h("h2",{},"Una cuenta nueva"),h("p",{class:"intro"},"Un Jarvis entero para otra persona. Aquí se crean su carpeta y todas sus llaves; después, paso a paso, se le asocia lo demás."),
+    c1,c2,h("h3",{},"¿Qué le presta usted?"),p("Solo cosas que calculan y no guardan nada de nadie. En el repaso final puede prestarle más."),h("div",{class:"opciones"},cajas),
+    h("div",{class:"fila"},h("button",{type:"button",class:"b p",onclick:async ev=>{ev.target.disabled=true;
+      try{const r=await api("/api/crear",{cuenta:corto.value.trim(),nombre:nombre.value,comparte:cajas.map(x=>x.querySelector("input")).filter(x=>x.checked).map(x=>x.value)});
+        await cargar();await abrir(r.cuenta);}catch(e){m.className="aviso mal";m.textContent=e.message;}finally{ev.target.disabled=false;}}},"Crear la cuenta")),m);
+}
+function marco(...dentro){
+  const E=S.est, hechos=E?PASOS.filter(([k])=>E.pasos[k].hecho).length:0;
+  const fila=([k,t])=>h("li",{},h("button",{type:"button",class:E.pasos[k]&&E.pasos[k].hecho?"hecho":"","aria-current":S.paso===k?"step":null,onclick:()=>ir(k)},h("span",{class:"punto"},E.pasos[k]&&E.pasos[k].hecho?"✓":""),t));
+  $("#raiz").replaceChildren(h("div",{class:"app"},
+    h("nav",{"aria-label":"Pasos"},h("h1",{},"Cuentas de Jarvis"),
+      S.cuentas.length?h("select",{"aria-label":"Cuenta",onchange:ev=>abrir(ev.target.value)},S.cuenta?null:h("option",{value:""},"Elegir cuenta…"),S.cuentas.map(x=>{const o=h("option",{value:x.cuenta},x.nombre);if(x.cuenta===S.cuenta)o.selected=true;return o;})):null,
+      h("button",{type:"button",class:"b nueva",onclick:nueva},"Cuenta nueva"),
+      E?[h("div",{class:"grupo"},hechos+" de "+PASOS.length+" en marcha"),h("div",{class:"grupo"},"Lo imprescindible"),h("ul",{class:"pasos"},PASOS.filter(x=>x[2]).map(fila)),
+        h("div",{class:"grupo"},"Lo que quiera asociarle"),h("ul",{class:"pasos"},PASOS.filter(x=>!x[2]).map(fila),h("li",{},h("button",{type:"button","aria-current":S.paso==="fin"?"step":null,onclick:()=>ir("fin")},h("span",{class:"punto"},"="),"Repaso")))]:null),
+    h("div",{},E&&E.sin_aplicar&&!(S.tr&&S.tr.activo)?h("div",{class:"barra",role:"status"},"Hay cambios guardados que su Jarvis todavía no ha leído.",boton("Aplicar ahora",()=>hacer("aplicar"),{class:"b p"})):null,
+      h("main",{},dentro))));
+}
+function trabajoVista(){
+  const t=S.tr; if(!t||!t.titulo)return null;
+  return h("section",{"aria-live":"polite"},h("h3",{},t.titulo+(t.activo?"…":t.bien?": hecho":": no ha salido")),h("pre",{id:"reg"},t.lineas.join("\n")||"Empezando…"));
+}
+function pintar(){
+  if(!S.est||S.paso==="nueva")return;
+  const foco=document.activeElement&&document.activeElement.closest("main input"); // no se borra lo que se está escribiendo
+  if(foco&&foco.value&&foco.type!=="checkbox"&&S.pintado===S.paso&&S.auto)return;
+  const alto=scrollY, lista=$(".lista"), dentro=lista&&lista.scrollTop;
+  const def=PASOS.find(x=>x[0]===S.paso), e=S.est.pasos[S.paso]||{}, [intro,...cuerpo]=V[S.paso](e);
+  const i=PASOS.findIndex(x=>x[0]===S.paso), sig=PASOS[i+1];
+  marco(h("h2",{},def?def[1]:"Repaso"),h("p",{class:"intro"},intro),mensaje(S.paso),cuerpo,trabajoVista(),
+    def?h("div",{class:"sig"},h("button",{type:"button",class:e.hecho?"b p":"b",onclick:()=>ir(sig?sig[0]:"fin")},(def[2]||e.hecho?"Siguiente: ":"Saltar a: ")+(sig?sig[1]:"Repaso").toLowerCase())):null);
+  if($(".lista")&&dentro)$(".lista").scrollTop=dentro;
+  const r=$("#reg"); if(r)r.scrollTop=r.scrollHeight;
+  if(S.pintado===S.paso)scrollTo(0,alto); S.pintado=S.paso;
+}
+function ir(k){ S.paso=k; S.mensajes={}; if(S.tr&&!S.tr.activo)S.tr=null; S.pintado=""; pintar(); if(matchMedia("(max-width:820px)").matches)$("main").scrollIntoView();else scrollTo(0,0); if(k==="whatsapp")mirarQr(); refrescar(); }
+
+// ── Mantenerse al día ──
+let pidiendo=false;
+async function refrescar(){
+  if(!S.cuenta||pidiendo)return; pidiendo=true; const de=S.cuenta;
+  try{ const n=await api("/api/estado?cuenta="+encodeURIComponent(de));
+    if(de===S.cuenta&&JSON.stringify(n)!==JSON.stringify(S.est)){S.est=n;S.auto=true;pintar();S.auto=false;} }catch{} finally{pidiendo=false;}
+}
+let vigia=0;
+function vigilar(){ clearInterval(vigia); const mirar=async()=>{ try{ S.tr=await api("/api/trabajo"); pintar(); if(!S.tr.activo){clearInterval(vigia);refrescar();if(S.paso==="whatsapp")mirarQr();} }catch{} }; mirar(); vigia=setInterval(mirar,1500); }
+async function mirarQr(){
+  if(S.paso!=="whatsapp"||!S.est||!S.est.pasos.whatsapp.puesto)return;
+  try{ const r=await api("/api/paso",{cuenta:S.cuenta,paso:"whatsapp_qr",datos:{}}); if(JSON.stringify(r)!==JSON.stringify(S.qr)){S.qr=r;pintar();} }catch{}
+}
+setInterval(()=>{ if(!document.hidden&&S.dentro&&S.est)refrescar(); },10000);
+setInterval(()=>{ if(!document.hidden&&S.dentro)mirarQr(); },3000);
+async function cargar(){ S.cuentas=(await api("/api/cuentas")).cuentas; }
+async function abrir(cuenta){
+  Object.assign(S,{cuenta,est:null,casa:null,elegidos:null,quienes:null,enlaces:{},vistos:{},qr:null,mensajes:{},tr:null});
+  S.est=await api("/api/estado?cuenta="+encodeURIComponent(cuenta));
+  const falta=PASOS.find(([k])=>!S.est.pasos[k].hecho); ir(falta?falta[0]:"fin");
+}
+async function arrancar(){
+  try{ await cargar(); S.dentro=true; if(S.cuentas.length)await abrir(S.cuentas[0].cuenta); else nueva(); const t=await api("/api/trabajo"); if(t.activo)vigilar(); }
+  catch(e){ if($("#raiz").children.length===0)entrar(); }
+}
+arrancar();
+</script>
+</body>
+</html>

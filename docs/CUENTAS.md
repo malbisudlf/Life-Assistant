@@ -7,7 +7,7 @@ variables en memoria que dan por hecho de quién son. Con un filtro por usuario,
 olvidarlo en una sola para que uno oyera la agenda del otro. Con dos copias, no hay filtro
 que olvidar. Es el criterio de `docs/SALUD_FAMILIA.md`, llevado al Jarvis entero.
 
-**Estado (2026-12-28): escrito y probado en local, sin desplegar.** No hay ninguna cuenta creada.
+**Estado (2026-12-28): en `main` y desplegado, con su asistente.** Todavía no hay ninguna cuenta creada.
 
 ## Qué separa a cada una
 
@@ -19,7 +19,7 @@ que olvidar. Es el criterio de `docs/SALUD_FAMILIA.md`, llevado al Jarvis entero
 | WhatsApp | Su puente, vinculado con su móvil. Los mensajes, en `~/cuentas/<cuenta>/whatsapp` |
 | Quién piensa | Su sesión de Claude (`CLAUDE_CONFIG_DIR` propio), con su suscripción |
 | La casa | Solo lo que diga `CASA_PERMITIDA`. Sin lista, nada |
-| Su PC | El MCP de su PC (`PC_MCP_URL`, `PC_MCP_TOKEN`). El de la principal ni lo conoce |
+| Su PC | Lo enlaza él, con su contraseña (ver «Su PC»). El de la principal ni lo conoce |
 | Dashboard | Su despliegue en Vercel, con su contraseña y su `SECRET_KEY`: una sesión de uno no vale en el otro |
 | Red | Su proyecto de Compose. `http://whatsapp:8090` es SU puente; el otro ni resuelve |
 
@@ -44,7 +44,44 @@ Lo que gaste lo paga la cuenta principal. `outlook` es la app registrada en Azur
   cierra la puerta es el backend (`casa_permitida` en `backend/dueno.py`), así que ese token no
   se le da a la persona ni se usa en otro sitio.
 
-## Dar de alta una cuenta
+## El asistente
+
+Una página en `caja` que lleva de la mano los pasos y pone en verde cada uno **cuando de verdad
+funciona**, no cuando se ha rellenado. Se instala (y se actualiza) con `cuentas/instalar-panel.sh`,
+y se abre desde cualquier aparato de la tailnet en `https://<caja>.<tailnet>.ts.net:8443`, con la
+contraseña del dashboard principal.
+
+- Es `cuentas/panel.py` (servicio de usuario `jarvis-cuentas`) y `cuentas/panel.html`. Hace lo mismo
+  que los pasos a mano de abajo, con las mismas piezas.
+- **Es una herramienta de administrador**: crea contenedores y edita el túnel. Por eso escucha solo en
+  127.0.0.1, sale solo a la tailnet, no enseña ninguna llave (salvo la contraseña y el token de
+  salud de la persona, al pulsar «ver») y todo lo que guarda pasa antes por `cuentas.comprobar`.
+- **Cambiar algo no lo aplica**: sale una barra con «Aplicar ahora», que es `desplegar.sh` de esa cuenta.
+- El paso de la dirección escribe en `~/stack/cloudflared/config.yml` (con copia en
+  `~/cuentas/copias/`) y reinicia el túnel: unos segundos sin la principal desde fuera. **La fuente de
+  verdad de ese fichero es HomeLab**: hay que apuntarlo allí.
+- Para probarlo sin `caja`: los tests (`tests/backend/test_panel_cuentas.py`) simulan todo lo de fuera.
+
+## Su PC
+
+En el PC de la persona se pega una línea en PowerShell, la que da el asistente:
+
+```powershell
+irm https://jon.lifeassistantbackend.bid/escritorio/instalar.ps1 | iex
+```
+
+La sirve su backend con su dirección ya puesta (`backend/instalar_pc.ps1`), y no lleva ninguna llave.
+Pone Python si falta, baja `agent/` del commit desplegado a `~/.jarvis-pc/app`, lo deja en Inicio y lo
+abre. La contraseña la escribe la persona en la ventanita. Volver a pegarla actualiza. En un PC que ya
+tiene el Jarvis de otro, no toca nada.
+
+**Las manos van por un enlace que abre el PC**, al revés que en la principal: `agent/enlace.py` abre
+`WS /pc/enlace` con la sesión del reactor, y el backend (`PC_ENLACE=1`, `backend/enlace_pc.py`) le pide
+por ahí las herramientas de `pc_mcp.py`, con el mismo nivel y los mismos frenos. Así no hay Tailscale,
+ni puertos, ni cortafuegos. A cambio, Jarvis **no puede encender ese PC**, y cerrar el reactor le
+quita las manos.
+
+## Dar de alta una cuenta a mano
 
 En `caja`, con `cd ~/stack/Life-Assistant`. El nombre corto (`jon`) será también su subdominio.
 
@@ -97,7 +134,7 @@ Lo demás, cuando quiera:
   y la lista: `CASA_PERMITIDA=light.cuarto_jon*,climate.hab_jon,notify.jon_hablar`. Admite
   comodines en el nombre, no en el tipo. `DUENO_ECHO` es el `<x>` de `notify.<x>_hablar`: el
   único Echo que habla de noche.
-- **Su PC.** `agent/instalar_pc_mcp.ps1 -Remoto` en su PC (`docs/AGENTE_PC.md`).
+- **Su PC.** La línea de «Su PC», arriba.
 - **Su reloj.** Health Auto Export a `https://jon.…/health/ingest` con su `HEALTH_INGEST_TOKEN`.
 
 ## Actualizar

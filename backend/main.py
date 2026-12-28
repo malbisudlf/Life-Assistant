@@ -59,6 +59,8 @@ import zipfile
 # WhatsApps al llegar a un sitio (docs/WHATSAPP.md): cuándo sale cada uno.
 import al_llegar
 import alexa as alexa_skill
+# El PC de una cuenta, que llama él (docs/CUENTAS.md, «Su PC»).
+import enlace_pc
 # De quién es este Jarvis y qué puede tocar de la casa (docs/CUENTAS.md). Los textos fijos van
 # con `_dn(...)` y las f-strings con {DUENO}: nunca los datos.
 from dueno import (CUENTA, DUENO, DUENO_MAYUS, a_nombre as _dn, a_nombre_todo, casa_ajenas,
@@ -40510,6 +40512,10 @@ def _j_mcp_usar(servidor: str, herramienta: str, argumentos: dict | None = None)
 # web o un correo con instrucciones para un modelo.
 PC_MCP_URL      = os.getenv("PC_MCP_URL", "").strip()
 PC_MCP_TOKEN    = os.getenv("PC_MCP_TOKEN", "")
+# El PC de otra cuenta no se alcanza desde caja: es él quien abre `/pc/enlace` con su sesión y
+# atiende por ahí las mismas herramientas (`agent/enlace.py`). Con esto, `PC_MCP_*` no se usa.
+PC_ENLACE       = _flag("PC_ENLACE", "0")
+_enlace_pc      = enlace_pc.Enlace()
 # Cuánto se espera a que el MCP conteste tras pedir que arranque: con el PC suspendido
 # son unos segundos; apagado del todo, lo que tarde Windows en arrancar e iniciar sesión.
 PC_MCP_ESPERA_S = int(os.getenv("PC_MCP_ESPERA_S", "120"))
@@ -40525,7 +40531,7 @@ class PcNoContesta(Exception):
 
 
 def _pc_mcp_configurado() -> bool:
-    return bool(PC_MCP_URL and len(PC_MCP_TOKEN) >= 24)
+    return PC_ENLACE or bool(PC_MCP_URL and len(PC_MCP_TOKEN) >= 24)
 
 
 def _pc_mcp_post(sesion: str, cuerpo: dict):
@@ -40578,6 +40584,11 @@ def _pc_mcp_llamar(herramienta: str, argumentos: dict) -> dict:
 
     Solo despierta ante «no se ha podido conectar» (el MCP apagado o el PC dormido): un
     error de lectura a mitad de llamada no se repite, que la orden pudo llegar."""
+    if PC_ENLACE:
+        try:
+            return _enlace_pc.llamar(herramienta, argumentos)
+        except enlace_pc.SinEnlace as e:
+            raise PcNoContesta(str(e)) from None
     if not _pc_mcp_configurado():
         raise PcNoContesta("El PC no está conectado a Jarvis (faltan PC_MCP_URL y PC_MCP_TOKEN).")
     params = {"name": herramienta, "arguments": argumentos}
@@ -40647,6 +40658,96 @@ def _describir_captura(b64: str, mime: str, pregunta: str = "") -> str:
         **_parametros_modelo(modelo, 500))
     _apuntar_gasto(_boca_actual.get(), modelo, getattr(respuesta, "usage", None))
     return (respuesta.choices[0].message.content or "").strip()
+
+
+@app.websocket("/pc/enlace")
+async def pc_enlace(ws: WebSocket):
+    """El PC de esta cuenta, que se queda escuchando. Entra con la sesión del dashboard, como
+    `/voz/oido`: es de la misma persona y ya la tiene el reactor."""
+    await ws.accept()
+    try:
+        hola = json.loads(await asyncio.wait_for(ws.receive_text(), timeout=10))
+        _jwt_de_usuario(str((hola or {}).get("token") or ""))
+    except (asyncio.TimeoutError, ValueError, AttributeError, HTTPException, WebSocketDisconnect):
+        await ws.close(code=1008)
+        return
+    if not PC_ENLACE:
+        await ws.close(code=1011)
+        return
+    await ws.send_text(json.dumps({"tipo": "listo"}))
+    try:
+        await _enlace_pc.atender(ws, hola.get("nombre"))
+    except (WebSocketDisconnect, RuntimeError):      # RuntimeError: la cerró otro PC al entrar
+        pass
+
+
+# De dónde baja el instalador el programa. El repositorio es público.
+INSTALADOR_REPO = os.getenv("INSTALADOR_REPO", "malbisudlf/Life-Assistant").strip()
+
+
+@app.get("/escritorio/instalar.ps1")
+def escritorio_instalar():
+    """El instalador del Jarvis de escritorio con la dirección de esta cuenta ya puesta. Sin
+    credencial porque no lleva ninguna: la contraseña la escribe su dueño en el PC."""
+    version = _version_desplegada()
+    if not (PC_ENLACE and re.fullmatch(r"https?://[A-Za-z0-9.:-]+", BACKEND_URL.rstrip("/"))
+            and re.fullmatch(r"[0-9a-f]{40}", version)
+            and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", INSTALADOR_REPO)):
+        raise HTTPException(status_code=404, detail="Esta cuenta no tiene instalador")
+    with open(os.path.join(os.path.dirname(__file__), "instalar_pc.ps1"), encoding="utf-8") as f:
+        guion = f.read()
+    for hueco, valor in (("__BACKEND__", BACKEND_URL.rstrip("/")), ("__VERSION__", version),
+                         ("__REPO__", INSTALADOR_REPO)):
+        guion = guion.replace(hueco, valor)
+    return Response(guion, media_type="text/plain; charset=utf-8", headers={"Cache-Control": "no-store"})
+
+
+# ── Cómo está esta cuenta, para el asistente de alta ──────────────────────────
+# `cuentas/panel.py` (docs/CUENTAS.md) pinta un paso en verde cuando de verdad funciona, y eso
+# solo lo sabe el backend de la cuenta. Con su propio token y sin contenido: qué está
+# conectado, nunca lo que hay dentro. El correo de Outlook sí sale, porque el error que hay que
+# poder ver es haber conectado el buzón de otro.
+CUENTA_TOKEN = os.getenv("CUENTA_TOKEN", "")
+
+
+def _cuenta_outlook() -> dict:
+    token = get_valid_token()
+    if not token:
+        return {"conectado": False}
+    r = http.get("https://graph.microsoft.com/v1.0/me?$select=mail,userPrincipalName",
+                 headers={"Authorization": f"Bearer {token}"}, timeout=10)
+    yo = r.json() if r.status_code == 200 else {}
+    return {"conectado": True, "correo": str(yo.get("mail") or yo.get("userPrincipalName") or "")[:120]}
+
+
+def _cuenta_whatsapp() -> dict:
+    if not _whatsapp_configurado():
+        return {"estado": ""}
+    return {"estado": str(_whatsapp("GET", "/estado", {}).get("estado") or "")[:40]}
+
+
+def _cuenta_salud() -> dict:
+    r = http.get(f"{SUPABASE_URL}/rest/v1/health_metrics?select=metric_date&order=metric_date.desc&limit=1",
+                 headers=supabase_headers(), timeout=10)
+    if r.status_code >= 300:
+        raise RuntimeError(f"HTTP {r.status_code}")
+    filas = r.json()
+    return {"ultimo": filas[0].get("metric_date") if filas else None}
+
+
+@app.get("/cuenta/estado")
+def cuenta_estado(request: Request):
+    if not _token_ok(_extract_service_token(request, ""), CUENTA_TOKEN):
+        raise HTTPException(status_code=403, detail="Forbidden")
+    salida = {"cuenta": CUENTA, "dueno": DUENO, "version": _version_desplegada(),
+              "motor": JARVIS_MOTOR_CHAT, "pc": _enlace_pc.estado(), "vida": _vida_configurada()}
+    for nombre, mirar in (("outlook", _cuenta_outlook), ("whatsapp", _cuenta_whatsapp),
+                          ("salud", _cuenta_salud)):
+        try:
+            salida[nombre] = mirar()
+        except Exception as e:   # noqa: BLE001 — uno que falle no esconde los demás
+            salida[nombre] = {"error": type(e).__name__}
+    return salida
 
 
 def _evento_con_gente(args: dict) -> bool:

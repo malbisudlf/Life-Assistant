@@ -218,7 +218,8 @@ Ficheros clave:
 | `backend/.env.example` | Todas las variables del backend, documentadas una a una |
 | `backend/check_config.py` | Comprueba que la configuración del backend está completa |
 | `backend/dueno.py` | De quién es esta copia de Jarvis (`DUENO`, `_dn()`) y qué puede tocar de la casa (`casa_permitida()`). **Ningún texto lleva «Mikel» escrito**: lo exige un test. Ver `docs/CUENTAS.md` |
-| `cuentas/` | Un Jarvis entero para otra persona: alta y comprobador de que nada se mezcla (`cuentas.py`), compose propio, reloj, su índice y su Claude. Ver `docs/CUENTAS.md` |
+| `cuentas/` | Un Jarvis entero para otra persona: alta y comprobador de que nada se mezcla (`cuentas.py`), el asistente con botones (`panel.py`, `panel.html`), compose propio, reloj, su índice y su Claude. Ver `docs/CUENTAS.md` |
+| `backend/enlace_pc.py`, `agent/enlace.py` | El PC de otra cuenta, que llama él a su backend en vez de al revés. El instalador, `backend/instalar_pc.ps1`. Ver «Su PC» en `docs/CUENTAS.md` |
 | `backend/boveda.py` | El diario de la bóveda de Obsidian **sin modelo**: lógica pura con una lista blanca de hechos (`HECHOS_PERMITIDOS`), escritura atómica y rutas que no salen de la bóveda. Escrito y **sin enganchar**: el diario que corre lo escribe Codex. Ver «El diario de la bóveda» en `docs/JARVIS.md` |
 | `backend/anticipa.py` | La lógica pura de la anticipación: qué se apunta, qué es un patrón, la confianza y cuándo toca sugerir. Sin red ni reloj; el enganche está en `main.py`. Ver `docs/JARVIS_ANTICIPA.md` |
 | `backend/alexa.py`, `alexa/` | El skill de Alexa: la lógica pura (la firma de Amazon, lo dicho y la respuesta) y el paquete que se pega en la consola. El enganche está en «JARVIS EN EL ECHO» de `main.py`. Ver `docs/ALEXA.md` |
@@ -245,7 +246,7 @@ arquitectura, invariantes del backend, despliegue y convenciones. Lo demás:
 | Fichero | Cuándo leerlo |
 |---|---|
 | `docs/BACKEND_PATRONES.md` | **Antes de tocar `backend/main.py`.** El núcleo: cliente HTTP saliente, ideas, zonas horarias, tokens de Graph, cola de jobs, ingesta de salud, flags del PC, presencia, clima, consultas en paralelo y registro persistente |
-| `docs/CUENTAS.md` | **Antes de dar de alta a otra persona, o de añadir una puerta a Home Assistant.** Una copia de Jarvis por persona, qué separa a cada una, qué se puede compartir, el alta paso a paso y lo que aún no se replica. **Escrito, sin desplegar** |
+| `docs/CUENTAS.md` | **Antes de dar de alta a otra persona, o de añadir una puerta a Home Assistant.** Una copia de Jarvis por persona, qué separa a cada una, qué se puede compartir, el alta paso a paso y lo que aún no se replica |
 | `docs/ALARMAS.md` | Las alarmas de respaldo: si no confirmas que estás despierto, la casa te despierta. La máquina de estados, por qué el reloj es propio y por qué el ritual vive en Home Assistant |
 | `docs/REFLEJOS.md` | Los reflejos que se aprenden de las llamadas (el repaso los encuentra, él los aprueba en el móvil, la llamada los cumple sin Claude) y «le nota el día»: su voz frente a la suya más el cuerpo de la mañana, y qué cambia en el teléfono |
 | `docs/BRIEF.md` | El resumen diario por correo y el informe semanal: qué va dentro, cuándo sale, la idempotencia y el interruptor |
