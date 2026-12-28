@@ -115,6 +115,28 @@ class TestClave:
         assert _env() == antes
 
 
+class TestPelis:
+    SUYO = {**PRINCIPAL, "JELLYFIN_URL": "http://jf.test", "JELLYFIN_API_KEY": "clave-de-casa-123", "JELLYFIN_USER_ID": "a" * 32,
+            "RADARR_URL": "http://radarr.test", "RADARR_API_KEY": "clave-radarr-123", "RADARR_PERFIL": "4K o 1080p"}
+
+    def _prestar(self, casa, monkeypatch, usuarios):
+        (casa / "stack" / "backend.env").write_text("\n".join(f"{k}={v}" for k, v in self.SUYO.items()), encoding="utf-8")
+        monkeypatch.setattr(panel, "pedir", lambda *a, **k: (200, usuarios))
+        panel.prestar("jon", "pelis")
+
+    def test_la_misma_biblioteca_con_su_usuario(self, casa, monkeypatch):
+        self._prestar(casa, monkeypatch, [{"Name": "Mikel", "Id": "a" * 32}, {"Name": "jon", "Id": "b" * 32}])
+        e = _env()
+        assert e["JELLYFIN_API_KEY"] == "clave-de-casa-123" and e["RADARR_PERFIL"] == "4K o 1080p"
+        assert e["JELLYFIN_USER_ID"] == "b" * 32
+
+    def test_sin_usuario_suyo_no_se_presta_a_medias(self, casa, monkeypatch):
+        antes = _env()
+        with pytest.raises(panel.Mal, match="Cree antes en Jellyfin"):
+            self._prestar(casa, monkeypatch, [{"Name": "Mikel", "Id": "a" * 32}])
+        assert _env() == antes
+
+
 class TestLargo:
     def test_cabe_la_casa_entera(self, casa):
         ids = ",".join(f"switch.camara_del_cuarto_de_invitados_{i}" for i in range(400))

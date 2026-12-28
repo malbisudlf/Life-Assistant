@@ -149,6 +149,8 @@ def principal() -> dict:
 
 # La casa entera (250 aparatos) son unos 9.000 caracteres.
 _LARGO_MAX = 40_000
+# Una dirección y los perfiles de calidad de Radarr y Sonarr («4K o 1080p»).
+_CON_ESPACIOS = {"HOME_ADDRESS", "RADARR_PERFIL", "SONARR_PERFIL"}
 
 
 def guardar(cuenta: str, cambios: dict) -> None:
@@ -156,7 +158,7 @@ def guardar(cuenta: str, cambios: dict) -> None:
     ruta = carpeta(cuenta) / "backend.env"
     for k, v in cambios.items():
         # `$` y `#` los interpreta Compose; las comillas y los saltos, cualquiera.
-        prohibido = r"[\"'$#\\`\r\n]" if k == "HOME_ADDRESS" else r"[\s\"'$#\\`]"
+        prohibido = r"[\"'$#\\`\r\n]" if k in _CON_ESPACIOS else r"[\s\"'$#\\`]"
         if re.search(prohibido, v):
             raise Mal("Eso lleva un espacio o un signo que no puede ser. ¿Se ha pegado algo de más?")
         if len(v) > _LARGO_MAX:
@@ -179,6 +181,22 @@ def guardar(cuenta: str, cambios: dict) -> None:
     os.replace(tmp, ruta)
 
 
+def _su_jellyfin(cuenta: str, suyo: dict) -> dict:
+    """Su usuario de Jellyfin, por el nombre: la biblioteca es la misma, lo que lleva visto no.
+    Sin él, su Jarvis no puede ni mirar qué hay."""
+    url, clave = suyo.get("JELLYFIN_URL", ""), suyo.get("JELLYFIN_API_KEY", "")
+    if not (url and clave):
+        return {}
+    nombre = c.leer_env(carpeta(cuenta) / "backend.env").get("DUENO_NOMBRE", "")
+    codigo, r = pedir(f"{url.rstrip('/')}/Users", {"Authorization": f'MediaBrowser Token="{clave}"'})
+    if codigo != 200 or not isinstance(r, list):
+        raise Mal("Jellyfin no contesta ahora mismo")
+    ids = [str(u.get("Id") or "") for u in r if str(u.get("Name") or "").casefold() == nombre.casefold()]
+    if len(ids) != 1:
+        raise Mal(f"Cree antes en Jellyfin un usuario que se llame {nombre}, y vuelva a pulsar")
+    return {"JELLYFIN_USER_ID": ids[0]}
+
+
 def prestar(cuenta: str, grupo: str) -> None:
     if grupo not in c.GRUPOS_COMPARTIBLES:
         raise Mal("Eso no se puede compartir")
@@ -186,6 +204,8 @@ def prestar(cuenta: str, grupo: str) -> None:
     prestado = {k: suyo[k] for k in c.GRUPOS_COMPARTIBLES[grupo] if k in suyo}
     if not prestado:
         raise Mal("La cuenta principal no lo tiene configurado")
+    if grupo == "pelis":
+        prestado.update(_su_jellyfin(cuenta, suyo))
     guardar(cuenta, prestado)
 
 
