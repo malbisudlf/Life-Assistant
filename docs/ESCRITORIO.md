@@ -68,6 +68,9 @@ y arrancarlo (o reiniciar). La dirección del backend la toma de `LA_API_BASE` e
 `agent/.env` (o `JARVIS_BACKEND` en `~/.jarvis-pc/escritorio.env`). El registro, sin
 contenido de las conversaciones, en `~/.jarvis-pc/escritorio.log`.
 
+En el PC de **otra cuenta** no se clona nada: se pega una línea, y las manos van por un enlace que abre
+él (`agent/enlace.py`). Ver «Su PC» en `docs/CUENTAS.md`.
+
 Para probarlo sin tocar la sesión de verdad: `JARVIS_ESCRITORIO_DIR` apunta a otra carpeta
 y `JARVIS_BACKEND` a un backend de mentira. Así se probó el 2026-11-20: Ctrl + Alt
 inyectados con `keybd_event`, y llegaron el audio, la frase, el turno y las dos frases a la

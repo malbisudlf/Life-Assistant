@@ -30,6 +30,7 @@ PRINCIPAL = "principal"
 
 CUENTA_RE = re.compile(r"^[a-z][a-z0-9]{1,19}$")
 # Los subdominios y proyectos que ya existen con otro uso.
+_ENTIDAD = re.compile(r"^[a-z_]{1,32}\.[a-z0-9_]{1,64}$")
 RESERVADAS = {"principal", "api", "moodle", "www", "stack"}
 
 PUERTO_BASE, PUERTO_CHAT_BASE, PUERTO_VIDA_BASE = 8101, 3351, 8781
@@ -58,7 +59,7 @@ COMPARTIBLES = {v for grupo in GRUPOS_COMPARTIBLES.values() for v in grupo}
 # variable nueva que se llame como un secreto entra sola.
 _IDENTIDAD = re.compile(
     r"(TOKEN|KEY|KEY_PATH|SECRET|PASSWORD|CLAVE|CONTRASENA|CONTRASENA_APP|CHAT_ID|USUARIO|USER|USER_ID)$"
-    r"|^(SUPABASE_URL|VIDA_URL|PC_MCP_URL|JARVIS_CLAUDE_URL|REDIRECT_URI|FRONTEND_URL|BRIEF_TO"
+    r"|^(SUPABASE_URL|BACKEND_URL|VIDA_URL|PC_MCP_URL|JARVIS_CLAUDE_URL|REDIRECT_URI|FRONTEND_URL|BRIEF_TO"
     r"|MI_MOVIL|MOVIL_NOTIFY|GARAJE_MOVIL|GARAJE_PEDIR_UBICACION|PC_AGENT_ID|SECRET_KEY"
     r"|ENABLE_BANKING_APPLICATION_ID|ENABLE_BANKING_PRIVATE_KEY|DUENO_ECHO|SALUD_FAMILIA)$")
 
@@ -201,17 +202,21 @@ HEALTH_INGEST_TOKEN={llave()}
 BRIEF_TOKEN={llave()}
 AGENT_TOKEN={llave()}
 JARVIS_TOKEN={llave()}
+CUENTA_TOKEN={llave()}
 
 # ── Su base de datos (un proyecto de Supabase SUYO). Sin esto no se despliega ──
 SUPABASE_URL=
 SUPABASE_KEY=
 
 # ── Dónde vive ──
+BACKEND_URL={url}
 FRONTEND_URL={web}
 CORS_ORIGINS={web}
 REDIRECT_URI={url}/auth/callback
 PC_AGENT_ID=pc-{cuenta}
 HOME_ADDRESS=
+# Su PC se enlaza él, con la línea que da el asistente de alta.
+PC_ENLACE=1
 
 # ── Su Claude (cuentas/jarvis-claude@.service). Se enciende con JARVIS_MOTOR_CHAT=claude ──
 JARVIS_MOTOR_CHAT=

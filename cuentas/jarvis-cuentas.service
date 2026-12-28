@@ -1,0 +1,13 @@
+# El asistente de cuentas (cuentas/panel.py). Unidad de USUARIO: lo que crea en ~/cuentas y los
+# contenedores que levanta tienen que ser de quien ya lleva caja. Lo pone instalar-panel.sh.
+[Unit]
+Description=Jarvis: el asistente para dar de alta cuentas
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 -u %h/stack/Life-Assistant/cuentas/panel.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

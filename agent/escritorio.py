@@ -35,6 +35,7 @@ import logging
 import math
 import os
 import queue
+import subprocess
 import sys
 import tempfile
 import threading
@@ -82,6 +83,18 @@ def backend_url() -> str:
     url = (os.environ.get("JARVIS_BACKEND") or _leer_env(DIR / "escritorio.env").get("JARVIS_BACKEND")
            or _leer_env(Path(__file__).resolve().parent / ".env").get("LA_API_BASE") or "")
     return url.rstrip("/")
+
+
+def lanzar_enlace() -> None:
+    """Las manos de Jarvis en este PC, si es el de una cuenta (`JARVIS_ENLACE=1`): ver
+    `enlace.py`. En el de la cuenta principal no está puesto y se sigue entrando por caja."""
+    if (os.environ.get("JARVIS_ENLACE") or _leer_env(DIR / "escritorio.env").get("JARVIS_ENLACE")) != "1":
+        return
+    try:
+        subprocess.Popen([sys.executable, str(Path(__file__).resolve().with_name("enlace.py")), str(os.getpid())],
+                         close_fds=True, creationflags=0x00000008 | 0x00000200)   # DETACHED | NEW_GROUP
+    except OSError as e:
+        log.warning("enlace: no arranca (%s)", type(e).__name__)
 
 
 def cargar_config() -> dict:
@@ -835,7 +848,9 @@ def principal() -> None:
     if not una_sola_instancia():
         return
     log.info("arranca")
-    App().correr()
+    app = App()
+    lanzar_enlace()
+    app.correr()
 
 
 if __name__ == "__main__":
