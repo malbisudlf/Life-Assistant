@@ -37,6 +37,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cuentas as c  # noqa: E402
+import telefono  # noqa: E402
 
 PUERTO      = int(os.environ.get("PANEL_PUERTO", "3360"))
 JACOBO      = os.environ.get("PANEL_JACOBO", "jacobo")          # el nombre de `ssh`
@@ -365,6 +366,21 @@ def backend(cuenta: str, ruta: str, cabeceras: dict = None, cuerpo=None, espera:
     return pedir(f"http://127.0.0.1:{int(puerto)}{ruta}", cabeceras, cuerpo, espera)
 
 
+def mirar_telefono(cuenta: str) -> dict:
+    """Si su extensión está registrada en la centralita: lo dice la voice-app en su registro."""
+    v = c.leer_env(carpeta(cuenta) / "telefono" / "voice-app.env")
+    if not v:
+        return {"hecho": False, "puesto": False}
+    codigo, registro = correr(["docker", "logs", "--tail", "400", f"voice-app-{cuenta}"])
+    # `multi-registrar.js`: «… SUCCESS - Registered», «… FAILED: 403», «… sin respuesta al REGISTER».
+    lineas = [x for x in registro.splitlines() if "[MULTI-REGISTRAR]" in x] if codigo == 0 else []
+    ultima = next((x for x in reversed(lineas) if re.search(r" SUCCESS | FAILED: |sin respuesta|request error", x)), "")
+    bien = " SUCCESS " in ultima
+    vivo = pedir(f"{v['CLAUDE_API_URL']}/health", espera=4)[0] == 200
+    return {"hecho": bien and vivo, "puesto": True, "registrada": bien, "piensa": vivo,
+            "jarvis": v.get("SIP_EXTENSION", ""), "suya": v.get("SOLO_LLAMAN", "")}
+
+
 def estado(cuenta: str) -> dict:
     """Cómo está cada paso, mirándolo de verdad. Sin un solo secreto."""
     dir_ = carpeta(cuenta)
@@ -406,6 +422,7 @@ def estado(cuenta: str) -> dict:
             "whatsapp":  {"hecho": wa == "conectado", "estado": wa, "puesto": bool(env.get("WHATSAPP_PUENTE_URL"))},
             "casa":      {"hecho": bool(env.get("HA_TOKEN") and env.get("CASA_PERMITIDA")), "token": bool(env.get("HA_TOKEN")),
                           "permitida": [x for x in env.get("CASA_PERMITIDA", "").split(",") if x], "echo": env.get("DUENO_ECHO", "")},
+            "telefono":  mirar_telefono(cuenta),
             "salud":     {"hecho": bool((suyo.get("salud") or {}).get("ultimo")), **(suyo.get("salud") or {})},
             "web":       {"hecho": web.startswith("https://") and pedir(web, espera=6)[0] == 200, "url": web,
                           "variables": {"VITE_DUENO": env.get("DUENO_NOMBRE", ""), "VITE_API_URL": f"https://{host}",
@@ -658,6 +675,32 @@ def p_casa(cuenta, d):
         cambios["HA_TOKEN"] = token
     guardar(cuenta, cambios)
     return {"ok": True, "mensaje": "Guardado. Falta aplicar los cambios"}
+
+
+def p_telefono(cuenta, d):
+    """Su centralita aparte, con su Claude. Ver `telefono.py`."""
+    dir_ = carpeta(cuenta)
+    if not mirar_claude(cuenta)["dentro"]:
+        raise Mal("Antes, que inicie sesión en su Claude: es quien contesta al teléfono")
+    if trabajo.activo:
+        raise Mal(f"Espere a que acabe: {trabajo.titulo.lower()}")
+    try:
+        cambios = telefono.preparar(cuenta, *(str(d.get(k) or "").strip() for k in ("extension", "auth", "clave", "suya")))
+    except ValueError as e:
+        raise Mal(str(e))
+    guardar(cuenta, cambios)
+    unidades = Path.home() / ".config/systemd/user"
+    unidades.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(c.REPO / "cuentas" / "jarvis-telefono@.service", unidades / "jarvis-telefono@.service")
+
+    def _hacer(di):
+        for orden in (["daemon-reload"], ["enable", f"jarvis-telefono@{cuenta}"]):
+            if correr(["systemctl", "--user", *orden])[0] != 0:
+                raise Mal("Su servicio de llamadas no arranca")
+        di("Levantando su centralita: la primera vez tarda un par de minutos")
+        trabajo.paso(["bash", str(c.REPO / "cuentas" / "desplegar.sh"), cuenta])
+    trabajo.lanzar(f"Montando el teléfono de {cuenta}", _hacer)
+    return {"ok": True, "trabajo": True}
 
 
 def p_web(cuenta, d):

@@ -38,5 +38,16 @@ for c in "${cuentas[@]}"; do
   echo "== $c: $estado"
   [ "$estado" = "healthy" ] || fallos=$((fallos + 1))
   systemctl --user try-restart "jarvis-claude@$c" 2>/dev/null || true
+  # Su teléfono, si lo tiene. Un proyecto de Compose aparte: si falla, su Jarvis sigue.
+  if [ -f "$RAIZ/$c/telefono/compose.env" ]; then
+    imagen="${VOICE_IMAGEN:-claude-phone-voice-app:latest}"
+    if ! docker run --rm --entrypoint grep "$imagen" -q puedeLlamar lib/sip-handler.js; then
+      echo "== $c: su teléfono no: a la voice-app le falta el parche 66 (telefono/PARCHES.md)"; fallos=$((fallos + 1))
+    elif docker compose --env-file "$RAIZ/$c/telefono/compose.env" -f "$AQUI/compose.telefono.yaml" up -d; then
+      systemctl --user restart "jarvis-telefono@$c" && echo "== $c: teléfono en marcha"
+    else
+      echo "== $c: su teléfono no ha arrancado"; fallos=$((fallos + 1))
+    fi
+  fi
 done
 exit $((fallos > 0))
