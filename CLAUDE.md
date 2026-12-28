@@ -181,6 +181,7 @@ Ficheros clave:
 | `src/lib/lugares.js` | Lógica pura de los lugares en el dashboard (casa, gimnasio, uni): cómo se llama cada uno y qué widgets suben en el modo simple. Lo que hace Jarvis según dónde estés vive en el backend («Lugares» en `docs/JARVIS.md`) |
 | `src/lib/agenda.js` | Lógica pura de «Lo siguiente»: el próximo compromiso (y lo que está en curso), la cuenta atrás, la fase de la hora de salida y la memoria del modo coche/andando |
 | `src/lib/uni.js` | Lógica pura del widget «Uni»: el orden de las asignaturas (lo que vence antes arriba) y cómo se dice lo pendiente sin confundir «nada pendiente» con «Moodle no contestó» |
+| `src/lib/widgetsPropios.js` | Lógica pura de los widgets que cada uno le pide a Jarvis: cómo entran en la configuración y cómo se encierra su código. Ver `docs/WIDGETS.md` |
 | `src/lib/momento.js` | Lógica pura de la cabecera «¿qué me toca ahora?»: la frase, los chips y el título de la pestaña. Lo que está en curso y lo siguiente los toma de `agenda.js`, para no decir otra cosa que el widget |
 | `backend/main.py` | Toda la API. Secciones marcadas con banners `# ── NOMBRE ──` |
 | `evals/` | Los casos y el runner de las evals de Jarvis (no corren en CI: cuestan dinero), el examen nocturno de Jacobo y la fricción de cada noche (`friccion_noche.{py,sh}`: los tropiezos del uso real convertidos en casos candidatos, fuera del examen oficial) |
@@ -235,6 +236,7 @@ Ficheros clave:
 | `backend/recordar.py` | La lógica pura de los recordatorios por sitio o por persona: a quién se refiere un nombre (dos «Erik» se preguntan), si un suceso encaja, una vez o cada vez, la caducidad y qué se dice. Sin red ni reloj; el enganche está en `main.py`. Ver «Recordatorios por sitio o por persona» en `docs/JARVIS.md` |
 | `backend/casa_cuando.py` | «Cuando pase X en casa, haz Y» (`casa_cuando`): qué aparato es el que nombra, qué estado cuenta, la máquina de estados de cada orden, el vigía y el WebSocket a Home Assistant que lo despierta. El enganche está en «CUANDO PASE ALGO EN CASA» de `main.py`. Ver «Cuando pase algo en casa» en `docs/JARVIS.md` |
 | `backend/ventas.py` | «Véndamelo»: de unas fotos por Telegram a un anuncio de segunda mano. La ficha, la única pregunta, los precios (los calcula el código, no el modelo), el anuncio sin lo que no consta, la tarea que casa y el empujón. Sin nada del backend dentro: lo que sale a la red se lo pasa «VÉNDAMELO» de `main.py`. Ver `docs/VENDER.md` |
+| `backend/widgets.py` | Los widgets propios y los colores de cada dashboard: son datos de la cuenta, no código. Ver `docs/WIDGETS.md` |
 | `backend/nucleo_seguridad.json` | **El núcleo de seguridad: solo lo cambia Mikel, a mano.** Qué puede sugerir Jarvis por un patrón, qué es irreversible y qué rutas y símbolos no puede tocar un parche suyo. Jarvis lo lee; ninguna herramienta lo escribe |
 | `espejo/` | El espejo de parches (`docs/JARVIS_PARCHES_ESPEJO.md`): `espejo.py` (la puerta, el informe y el rastro), `espejo.sh` y `comparar.py` (las pruebas en una copia sin red, EN `caja`) y `canario.sh` (encender un parche un día y apagarlo solo si falla) |
 
@@ -265,6 +267,7 @@ arquitectura, invariantes del backend, despliegue y convenciones. Lo demás:
 | `docs/SALUD_FAMILIA.md` | **Antes de tocar nada de la salud de otras personas** (los padres): su Health Auto Export a `/familia/salud/ingest`, su tabla aparte (`salud_familia`, nunca `health_metrics`), su rutina de Claude y su correo. Las tres reglas que impiden mezclar sus datos con los de Mikel |
 | `docs/ENTRENAMIENTO.md` | Módulo de entrenamiento personal (sesiones, cobros y sus trampas de query) |
 | `docs/MOODLE.md` | Las entregas de la uni desde Moodle (Alud): la sincronización con el calendario de clases (crear, adoptar, mover, quitar al entregar), sus dos avisos y el servidor moodle-mcp de `docker/moodle-mcp/` para que Jarvis consulte notas y materiales |
+| `docs/WIDGETS.md` | Antes de tocar los widgets propios, su iframe o la CSP de `index.html` |
 | `docs/FINANZAS.md` | Módulo de finanzas, un widget con tres fuentes: la cartera de Indexa Capital (API, caché, qué se tolera caído y por qué no tiene tabla), el saldo de Revolut por Enable Banking y la cartera manual de ETFs (Yahoo Finance, con sus dos tablas) |
 | `docs/HOME_ASSISTANT_FLUJOS.md` | Los flujos entre HA y el backend (WOL, presencia, avisos al móvil, la casa, el tick del resumen) |
 | `docs/N8N.md` | n8n, la automatización visual que corre en `caja`: la frontera con el backend (observa y avisa, no decide), los flujos que hay y sus trampas |

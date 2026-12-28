@@ -94,6 +94,7 @@ import casa_cuando
 from gemelo_casa import hablado as gemelo_hablado, historia as gemelo_historia
 # De unas fotos por Telegram a un anuncio de segunda mano (docs/VENDER.md).
 import ventas
+import widgets as widgets_propios
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("life-assistant")
@@ -38060,6 +38061,94 @@ def _ahora_iso() -> str:
     return _ahora_local().isoformat(timespec="seconds")
 
 
+# ── LOS WIDGETS DE CADA UNO (docs/WIDGETS.md) ────────────────────────────────────────────
+# Lo que le pide a Jarvis para su dashboard: vive en un fichero de `/datos-wa`, con lo de esta
+# cuenta y sin migración. La lógica, en `widgets.py`; quien los encierra, `widgetsPropios.js`.
+WIDGETS_FICHERO = os.getenv("WIDGETS_FICHERO", "/datos-wa/widgets.json").strip()
+
+
+def _widgets_leer() -> dict:
+    return _json_leer(WIDGETS_FICHERO, widgets_propios.vacio())
+
+
+def _widgets_cambiar(fn, *args, **kw):
+    """Aplica un cambio puro al fichero. Devuelve lo que devuelva `fn` además del estado."""
+    with _ficheros_lock:
+        r = fn(_widgets_leer(), *args, **kw)
+        estado, extra = r if isinstance(r, tuple) else (r, None)
+        if not _json_guardar(WIDGETS_FICHERO, estado):
+            raise widgets_propios.WidgetMal("No he podido guardarlo: el disco del backend no deja.")
+    return extra
+
+
+@app.get("/widgets")
+def get_widgets(credentials: HTTPAuthorizationCredentials = Depends(verify_token)):
+    return widgets_propios.para_el_dashboard(_widgets_leer())
+
+
+class WidgetDatosIn(BaseModel):
+    datos: Optional[dict] = None
+
+
+@app.put("/widgets/{clave}/datos")
+def put_widget_datos(body: WidgetDatosIn, clave: str = Path(..., pattern=r"^[a-z0-9][a-z0-9-]{0,39}$"),
+                     credentials: HTTPAuthorizationCredentials = Depends(verify_token)):
+    """Lo que un widget recuerda de sí mismo (`jarvis.guardar`)."""
+    try:
+        _widgets_cambiar(widgets_propios.poner_datos, clave, body.datos)
+    except widgets_propios.WidgetMal as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    return {"ok": True}
+
+
+def _j_widgets_propios() -> dict:
+    estado = _widgets_leer()
+    return {"ok": True, "widgets": widgets_propios.lista(estado), "fuentes": widgets_propios.FUENTES,
+            "colores": estado.get("aspecto") or {}, "colores_que_hay": list(widgets_propios.COLORES),
+            "guia": widgets_propios.GUIA}
+
+
+def _j_widget_ver(clave: str) -> dict:
+    try:
+        return {"ok": True, **widgets_propios.ver(_widgets_leer(), clave)}
+    except widgets_propios.WidgetMal as e:
+        return {"ok": False, "motivo": str(e)}
+
+
+def _j_widget_guardar(clave: str, titulo=None, codigo=None, lee=None, internet=None, columna=None) -> dict:
+    try:
+        nuevo = _widgets_cambiar(widgets_propios.guardar, _ahora_iso(), clave, titulo, codigo, lee,
+                                 internet, columna)
+    except widgets_propios.WidgetMal as e:
+        return {"ok": False, "motivo": str(e)}
+    return {"ok": True, "nota": ("Creado" if nuevo else "Cambiado")
+            + ": sale en el dashboard en menos de un minuto, o al volver a él. No lo has visto "
+              "pintado: pídele que te diga si algo no cuadra."}
+
+
+def _j_widget_borrar(clave: str) -> dict:
+    try:
+        _widgets_cambiar(widgets_propios.borrar, _ahora_iso(), clave)
+    except widgets_propios.WidgetMal as e:
+        return {"ok": False, "motivo": str(e)}
+    return {"ok": True, "nota": "Quitado. Se puede recuperar con widget_recuperar."}
+
+
+def _j_widget_recuperar(clave: str) -> dict:
+    try:
+        return {"ok": True, "nota": _widgets_cambiar(widgets_propios.recuperar, _ahora_iso(), clave)}
+    except widgets_propios.WidgetMal as e:
+        return {"ok": False, "motivo": str(e)}
+
+
+def _j_dashboard_colores(colores: dict) -> dict:
+    try:
+        _widgets_cambiar(widgets_propios.aspecto, colores)
+    except widgets_propios.WidgetMal as e:
+        return {"ok": False, "motivo": str(e)}
+    return {"ok": True, "colores": _widgets_leer().get("aspecto") or {}}
+
+
 class ReflejosProponerIn(BaseModel):
     candidatos: list = Field(default_factory=list, max_length=50)
 
@@ -51102,6 +51191,65 @@ _JARVIS_HERRAMIENTAS = {
         "obligatorios":  ["tmdb_id", "titulo"],
         "requiere_radarr": True,
     },
+    "widgets_propios": {
+        "confirmar":     False,
+        "fn":            _j_widgets_propios,
+        "descripcion":   "Los widgets que se ha hecho para su dashboard, qué datos pueden leer, sus "
+                         "colores y la GUÍA para escribir uno. Llámala SIEMPRE antes de crear o "
+                         "cambiar un widget.",
+        "parametros":    {},
+    },
+    "widget_ver": {
+        "confirmar":     False,
+        "fn":            _j_widget_ver,
+        "descripcion":   "El código de un widget suyo, para cambiarlo o arreglarlo.",
+        "parametros":    {"clave": {"type": "string", "description": "La que da widgets_propios."}},
+        "obligatorios":  ["clave"],
+    },
+    "widget_guardar": {
+        "confirmar":     False,
+        "fn":            _j_widget_guardar,
+        "descripcion":   "Crea un widget en su dashboard («hazme un widget de…»), o cambia uno: con "
+                         "una clave que ya existe, solo cambia lo que mandes. El código, según la "
+                         "guía de widgets_propios. Los widgets que trae el dashboard de serie no "
+                         "se tocan con esto: se ocultan y se ordenan en sus ajustes ⚙.",
+        "parametros":    {
+            "clave":    {"type": "string", "description": "Corta, en minúsculas y con guiones: "
+                                                          "«partidos-athletic»."},
+            "titulo":   {"type": "string", "description": "El que se ve en la tarjeta."},
+            "codigo":   {"type": "string", "description": "El HTML entero, con su estilo y su script."},
+            "lee":      {"type": "array", "items": {"type": "string"},
+                         "description": "Las fuentes suyas que usa (de widgets_propios). Vacía si ninguna."},
+            "internet": {"type": "boolean", "description": "Si pide algo a internet. Incompatible con `lee`."},
+            "columna":  {"type": "string", "enum": ["izquierda", "derecha"]},
+        },
+        "obligatorios":  ["clave"],
+    },
+    "widget_borrar": {
+        "confirmar":     False,
+        "fn":            _j_widget_borrar,
+        "descripcion":   "Quita del dashboard un widget hecho por él. Se puede recuperar.",
+        "parametros":    {"clave": {"type": "string", "description": "La que da widgets_propios."}},
+        "obligatorios":  ["clave"],
+    },
+    "widget_recuperar": {
+        "confirmar":     False,
+        "fn":            _j_widget_recuperar,
+        "descripcion":   "Deshace: devuelve un widget borrado o, si está puesto, lo deja como antes "
+                         "del último cambio.",
+        "parametros":    {"clave": {"type": "string", "description": "La que da widgets_propios."}},
+        "obligatorios":  ["clave"],
+    },
+    "dashboard_colores": {
+        "confirmar":     False,
+        "fn":            _j_dashboard_colores,
+        "descripcion":   "Cambia los colores de su dashboard («ponlo en azul»). Cuida que el texto "
+                         "se lea sobre el fondo. Un color vacío vuelve al de siempre.",
+        "parametros":    {"colores": {"type": "object", "description":
+                                      "{nombre: \"#rrggbb\"}. Nombres: acento, acento2, fondo, tarjeta, "
+                                      "tarjeta2, texto, apagado, bien."}},
+        "obligatorios":  ["colores"],
+    },
     "pelis_versiones": {
         "confirmar":     False,
         "fn":            _j_pelis_versiones,
@@ -53073,6 +53221,8 @@ _TRAS_AJENO_SE_PUEDE = frozenset({
     "casa_dispositivos", "casa_leer", "pc_ventanas", "pc_pantalla",
     # 2026-12-25: la historia de su casa, en cuentas. No instala nada.
     "casa_gemelo",
+    # Mirar sus widgets. Escribirlos, solo si lo pide él (`_AJENO_SI_LO_PIDES`).
+    "widgets_propios", "widget_ver",
     # 2026-12-21: dos números del marcador público de la universidad.
     "parking_deusto",
     # 2026-12-21: los audios de WhatsApp. Uno da nombres de tu agenda y horas; el otro solo
@@ -53201,6 +53351,10 @@ _AJENO_SI_LO_PIDES = {
                                          r"quit\w+|cierr\w+)\b[^.?!]{0,60}\b(tele|television|pantalla|pc|"
                                          r"ordenador)\b|^\W*(jarvis\W+)?(quit|cierr)a(l[oa]s?|me(l[oa]s?)?)?\W*$"),
     # 2026-12-27: «mira lo de Aimar y déjalo para esta noche».
+    "widget_guardar":           re.compile(r"\b(widgets?|tarjetas?|paneles?|panel)\b"),
+    "widget_borrar":            re.compile(r"\b(widgets?|tarjetas?|paneles?|panel)\b"),
+    "widget_recuperar":         re.compile(r"\b(widgets?|tarjetas?|paneles?|panel|como (estaba|antes))\b"),
+    "dashboard_colores":        re.compile(r"\b(color(es)?|tema|dashboard|fondo)\b"),
     "dejar_para_la_noche":      re.compile(r"\b(esta|la) noche\b|\bmientras duermo\b|\bpara manana\b"),
     "encargos_noche":           re.compile(r"\bencargos?\b"),
     # Tachar de su lista lo que él dice que ya hizo. Solo toca la lista, no ningún mensaje.
@@ -53299,6 +53453,8 @@ _PRESCINDIBLES_OPENAI = (
     "responder_a_la_sesion", "encargar_a_una_sesion", "configurar_resumen_diario",
     "estado_resumen_diario", "borrar_anticipacion", "olvidar_patron", "indexadores_estado",
     "pelis_versiones", "series_versiones", "errores", "github_prs", "desplegar", "hablar_con_el_programador",
+    # Los widgets se escriben en el chat, que piensa Claude y no tiene este tope.
+    "widget_recuperar", "widget_borrar", "widget_ver", "widget_guardar", "widgets_propios", "dashboard_colores",
     "ver_proyectos", "encargar_proyecto", "anular_noche", "whatsapp_cancelar_programado",
     "caja_reiniciar", "caja_estado",
     # 2026-12-23: hace sitio a `casa_cuando`. Los reflejos se aprueban con el botón del móvil.

@@ -14,6 +14,7 @@ Uso:  python tests/e2e/servidor_pruebas.py [puerto]
 import json
 import os
 import sys
+import tempfile
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -28,6 +29,15 @@ os.environ.setdefault("HOME_ADDRESS", "Calle Falsa 123, Bilbao")
 # El hilo del registro persistente escribiría en el Supabase simulado sin aportar nada
 # al test, y ensucia la salida.
 os.environ.setdefault("LOG_PERSIST", "0")
+# Un widget propio (docs/WIDGETS.md), que lee la agenda y recuerda un contador.
+_WIDGETS = os.path.join(tempfile.mkdtemp(prefix="la-e2e-"), "widgets.json")
+os.environ.setdefault("WIDGETS_FICHERO", _WIDGETS)
+with open(_WIDGETS, "w", encoding="utf-8") as _f:
+    json.dump({"aspecto": {}, "widgets": {
+        "bueno": {"titulo": "Mi agenda", "lee": ["agenda"], "internet": False, "columna": "left", "creado": "1",
+                  "codigo": "<p id=t>…</p><button id=b>Sumar</button><script>(async()=>{const a=await jarvis.leer('agenda');"
+                            "const d=await jarvis.datos()||{n:0};t.textContent='Hay '+a.events.length+' y van '+d.n;"
+                            "b.onclick=async()=>{d.n++;await jarvis.guardar(d);t.textContent='Van '+d.n}})()</script>"}}}, _f)
 # La zona del usuario, explícita: el navegador del E2E cuenta los días con la misma
 # (`timezoneId` en playwright.config.js, que además la pasa aquí). Si backend y
 # navegador usan relojes distintos, «mañana» y «hoy» dependen de la hora a la que corra.

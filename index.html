@@ -6,6 +6,10 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <title>Life Assistant</title>
 
+    <!-- Los widgets propios van en iframes con el código dentro (srcdoc), que esto no toca. Lo
+         que impide es que uno se vaya solo a otra página llevándose datos en la dirección. -->
+    <meta http-equiv="Content-Security-Policy" content="frame-src 'none'" />
+
     <!-- Las fuentes. Iban como @import dentro de un <style> que creaba React: no se pedían
          hasta tener el JavaScript bajado y ejecutado, y la hoja y los ficheros en cascada.
          media="print" + onload para que no bloqueen el primer pintado si Google tarda. -->
