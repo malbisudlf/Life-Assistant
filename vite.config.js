@@ -50,9 +50,29 @@ function preconectarBackend() {
   }
 }
 
+// El dashboard de otra cuenta (docs/CUENTAS.md) sin su `VITE_API_URL` caería en el backend por
+// defecto, que es el de la cuenta principal: se vería como un login que no va, contra los
+// datos de otra persona. Mejor que no llegue a construirse.
+export function comprobarCuenta(env) {
+  if (!env.VITE_DUENO) return
+  let url = null
+  try { url = new URL(env.VITE_API_URL) } catch { /* sin URL o mal escrita: se dice abajo */ }
+  if (!url || url.origin === new URL(API_POR_DEFECTO).origin)
+    throw new Error('VITE_DUENO está puesto pero VITE_API_URL no apunta al backend de esa cuenta')
+}
+
+function cuentaConSuBackend() {
+  return {
+    name: 'cuenta-con-su-backend',
+    configResolved(config) {
+      comprobarCuenta(loadEnv(config.mode, config.envDir || config.root, 'VITE_'))
+    },
+  }
+}
+
 // https://vite.dev/config/
 export default defineConfig({
-  plugins: [react(), preconectarBackend()],
+  plugins: [react(), preconectarBackend(), cuentaConSuBackend()],
   // React en su propio trozo. Es un tercio de lo que se baja al abrir y no cambia entre
   // despliegues: junto con el código, cada despliegue obligaba a bajarlo otra vez. El
   // `index.html` los pide a la vez (`modulepreload`), así que no es otra vuelta a la red.

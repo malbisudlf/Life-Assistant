@@ -7,7 +7,8 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { ESLint } from 'eslint'
 import { describe, expect, it } from 'vitest'
-import configVite, { conexionConElBackend, esDeOtraCopia } from '../../vite.config.js'
+import configVite, { comprobarCuenta, conexionConElBackend, esDeOtraCopia } from '../../vite.config.js'
+import { API_POR_DEFECTO } from '../../src/lib/apiPorDefecto.js'
 
 const RAIZ = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
 
@@ -80,5 +81,18 @@ describe('Vite', () => {
     expect(etiqueta.attrs).toEqual({ rel: 'preconnect', href: 'https://api.ejemplo.test', crossorigin: '' })
     // Un VITE_API_URL mal escrito no puede tumbar el build por una optimización.
     expect(conexionConElBackend('esto no es una url')).toEqual([])
+  })
+})
+
+describe('el dashboard de otra cuenta', () => {
+  it('no se construye sin su propio backend', () => {
+    expect(() => comprobarCuenta({ VITE_DUENO: 'Jon' })).toThrow()
+    expect(() => comprobarCuenta({ VITE_DUENO: 'Jon', VITE_API_URL: 'jon' })).toThrow()
+    expect(() => comprobarCuenta({ VITE_DUENO: 'Jon', VITE_API_URL: `${API_POR_DEFECTO}/` })).toThrow()
+  })
+
+  it('con el suyo sí, y el de siempre no cambia', () => {
+    expect(() => comprobarCuenta({ VITE_DUENO: 'Jon', VITE_API_URL: 'https://jon.ejemplo.test' })).not.toThrow()
+    expect(() => comprobarCuenta({})).not.toThrow()
   })
 })

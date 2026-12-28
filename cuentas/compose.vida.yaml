@@ -1,0 +1,49 @@
+# El índice de los archivos, correos y chats de UNA cuenta, en jacobo (docs/CUENTAS.md). El
+# mismo buscador que el de la principal (`vida/`), con otra base de datos, otra llave y otro
+# puerto. Se copia a mano a `~/cuentas/<cuenta>/` con el `vida.env` que escribe `cuentas.py crear`:
+#
+#   docker compose --env-file vida.env -f compose.vida.yaml up -d
+#
+# Comparte con la principal la imagen (`vida:local`) y el modelo de la búsqueda por
+# significado, que solo convierte textos en números y no guarda ninguno. Los datos, no.
+name: vida-${CUENTA:?}
+
+services:
+  vida:
+    image: vida:local
+    container_name: vida-${CUENTA}
+    restart: unless-stopped
+    env_file: vida.env
+    environment:
+      VIDA_HOST: 0.0.0.0
+      # El de dentro. Sin esto manda el de `vida.env`, que es el que se publica fuera.
+      VIDA_PUERTO: "8773"
+      VIDA_DB: /datos/vida.db
+      SIGNIFICADO_URL: http://significado:8098
+      CEREBRO_DB: ""
+    user: "1000:1000"
+    read_only: true
+    tmpfs: [/tmp]
+    volumes:
+      - ./vida:/datos
+    networks: [compartida]
+    ports:
+      - "${VIDA_PUERTO:?}:8773"
+    cpus: 1
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8773/vivo', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      start_period: 20s
+      retries: 3
+    logging:
+      driver: json-file
+      options: {max-size: "5m", max-file: "2"}
+
+networks:
+  # La de `significado`. Al `vida` de la principal también se llega por aquí, pero pide su
+  # llave, y `cuentas.py comprobar` exige que no sea la misma.
+  compartida:
+    external: true
+    name: ${VIDA_RED:-servicio_default}
