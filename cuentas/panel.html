@@ -269,7 +269,7 @@ const V = {
       busca.addEventListener("input",llenar); llenar();
       const ecos=S.casa.filter(x=>x.tipo==="notify"), eco=h("select",{"aria-label":"El Echo de su cuarto"},h("option",{value:""},"Ninguno"),ecos.map(x=>{const n=x.id.replace(/^notify\./,"").replace(/_hablar$/,"");const o=h("option",{value:n},x.nombre);if(n===e.echo)o.selected=true;return o;}));
       const [c1,tok]=campo(e.token?"Token de Home Assistant (ya hay uno; solo si quiere cambiarlo)":"Token de Home Assistant",{type:"password"});
-      caja.append(busca,lista,cuenta,h("label",{class:"campo"},"El Echo de su cuarto, el único que le habla de noche ",eco),c1,
+      caja.append(busca,h("div",{class:"fila"},boton("Marcar todos",()=>{S.casa.forEach(x=>S.elegidos.add(x.id));llenar();}),boton("Quitar todos",()=>{S.elegidos.clear();llenar();})),lista,cuenta,h("label",{class:"campo"},"El Echo de su cuarto, el único que le habla de noche ",eco),c1,
         boton("Guardar lo que puede tocar",()=>hacer("casa",{ids:[...S.elegidos],echo:eco.value,token:tok.value}),{class:"b p"}));
     }
     return ["La casa es de todos, así que solo podrá ver y tocar lo que marque aquí. Lo que no esté marcado, para su Jarvis no existe.",
