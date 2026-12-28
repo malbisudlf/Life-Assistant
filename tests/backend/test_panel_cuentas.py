@@ -86,6 +86,35 @@ class TestGuardar:
                               "grupo": "outlook", "direccion": "Calle Falsa 1"})
 
 
+class TestClave:
+    def test_la_cambia_y_reinicia_solo_esa_cuenta(self, casa, monkeypatch):
+        lanzados = []
+        monkeypatch.setattr(panel, "_desplegar", lanzados.append)
+        antes = _env()
+        assert panel.PASOS["clave"]("jon", {"clave": "48213790", "otra": "48213790"})["ok"]
+        assert _env() == {**antes, "DASHBOARD_PASSWORD": "48213790"} and lanzados == ["jon"]
+
+    @pytest.mark.parametrize("clave,otra", [
+        ("4821379", "4821379"), ("cuatro-ocho-dos", "cuatro-ocho-dos"), ("48213790", "48213791"),
+        ("11111111", "11111111"), ("12345678", "12345678"), ("", "")])
+    def test_la_que_no_vale_no_se_guarda(self, casa, clave, otra):
+        antes = _env()
+        with pytest.raises(panel.Mal):
+            panel.PASOS["clave"]("jon", {"clave": clave, "otra": otra})
+        assert _env() == antes
+
+    def test_ni_la_de_otra_cuenta_ni_con_algo_en_marcha(self, casa, monkeypatch):
+        antes = _env()
+        ruta = casa / "stack" / "backend.env"
+        ruta.write_text("\n".join(f"{k}={v}" for k, v in {**PRINCIPAL, "DASHBOARD_PASSWORD": "90317264"}.items()), encoding="utf-8")
+        with pytest.raises(panel.Mal, match="mezclaría"):
+            panel.PASOS["clave"]("jon", {"clave": "90317264", "otra": "90317264"})
+        monkeypatch.setattr(panel.trabajo, "activo", True)
+        with pytest.raises(panel.Mal, match="Espere"):
+            panel.PASOS["clave"]("jon", {"clave": "48213790", "otra": "48213790"})
+        assert _env() == antes
+
+
 class TestLargo:
     def test_cabe_la_casa_entera(self, casa):
         ids = ",".join(f"switch.camara_del_cuarto_de_invitados_{i}" for i in range(400))
