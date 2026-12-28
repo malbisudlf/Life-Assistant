@@ -1,0 +1,21 @@
+# El chat de Jarvis de una cuenta, con SU sesión de Claude (docs/CUENTAS.md). Unidad de
+# usuario, con el nombre de la cuenta detrás de la arroba:
+#
+#   systemctl --user enable --now jarvis-claude@<cuenta>
+#
+# `CLAUDE_CONFIG_DIR` es lo que separa las suscripciones: ahí viven su inicio de sesión y su
+# historial. Se inicia sesión una vez, él: ver «Su Claude» en docs/CUENTAS.md.
+[Unit]
+Description=Jarvis: el chat escrito con Claude Code (cuenta %i)
+After=network-online.target
+
+[Service]
+EnvironmentFile=%h/cuentas/%i/chat.env
+Environment=CLAUDE_CONFIG_DIR=%h/cuentas/%i/claude
+Environment=JARVIS_CLAUDE_DIR=%h/cuentas/%i/chat
+ExecStart=/usr/bin/python3 -I %h/stack/Life-Assistant/chat/jarvis_claude.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

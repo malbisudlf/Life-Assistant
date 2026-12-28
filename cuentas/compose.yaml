@@ -1,0 +1,72 @@
+# Una cuenta de Jarvis entera, aparte de las demás (docs/CUENTAS.md). El mismo fichero para
+# todas: lo que cambia sale de `~/cuentas/<cuenta>/cuenta.env`, que escribe `cuentas.py crear`.
+#
+#   cuentas/desplegar.sh <cuenta>
+#
+# Es un proyecto de Compose propio (`jarvis-<cuenta>`), y eso es media separación: tiene su
+# red, así que `http://whatsapp:8090` es SU puente y el de la cuenta principal ni resuelve.
+# La otra media, los volúmenes: todos cuelgan de su directorio. No hay buzón del PC, ni de
+# `caja`, ni de despliegue: esos mandan en la máquina, y la máquina es de la cuenta principal.
+name: jarvis-${CUENTA:?}
+
+services:
+  backend:
+    build: ${REPO:?}/backend
+    image: jarvis-cuenta:local
+    container_name: backend-${CUENTA}
+    restart: unless-stopped
+    env_file: ${DIR:?}/backend.env
+    environment:
+      CUENTA: ${CUENTA}
+    volumes:
+      - ${REPO}/../VERSION:/app/VERSION:ro
+      # Sus ficheros: pendientes de WhatsApp, reflejos, saludos, ausencias… En la principal
+      # se llama igual por dentro, y por eso aquí no hay que tocar ni una ruta.
+      - ${DIR}/datos:/datos-wa
+    ports:
+      # Publicado como el 8080 de la principal: por aquí entran su túnel y, si lo tiene, HA.
+      - "${PUERTO:?}:8080"
+    mem_limit: 768m
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://localhost:8080/', timeout=5)"]
+      interval: 30s
+      timeout: 8s
+      retries: 3
+      start_period: 30s
+    logging: &registro
+      driver: json-file
+      options: {max-size: "5m", max-file: "2"}
+
+  # El reloj. A la cuenta principal se lo da Home Assistant cada cinco minutos; aquí no hace
+  # falta que HA sepa que esta cuenta existe. Sin él no sale ni un recordatorio.
+  reloj:
+    image: jarvis-cuenta:local
+    container_name: reloj-${CUENTA}
+    restart: unless-stopped
+    env_file: ${DIR}/reloj.env
+    entrypoint: ["python", "-u", "/reloj.py"]
+    volumes:
+      - ${REPO}/cuentas/reloj.py:/reloj.py:ro
+    depends_on:
+      - backend
+    mem_limit: 64m
+    logging: *registro
+
+  # Su WhatsApp, vinculado con SU móvil (QR en `docker logs -f whatsapp-<cuenta>`). Con
+  # perfil, como el de la principal: sin escanear el QR se reiniciaría en bucle.
+  whatsapp:
+    profiles: ["whatsapp"]
+    build: ${WHATSAPP_CODIGO:?}
+    image: jarvis-whatsapp:local
+    container_name: whatsapp-${CUENTA}
+    restart: unless-stopped
+    env_file: ${DIR}/whatsapp.env
+    environment:
+      PUENTE_ESCUCHA: ":8090"
+      PUENTE_RETENCION_DIAS: "30"
+    volumes:
+      - ${DIR}/whatsapp:/datos
+    mem_limit: 256m
+    cpus: 0.5
+    logging: *registro

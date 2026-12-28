@@ -16,6 +16,8 @@ from collections import Counter
 from datetime import datetime, timedelta
 from typing import Optional
 
+from dueno import a_nombre as _dn
+
 # ── El lote ───────────────────────────────────────────────────────────────────
 
 LOTE_MAX = 12
@@ -176,7 +178,7 @@ def candidatos(*, ahora: datetime, lugar: str, minutos_en_lugar: Optional[float]
 def frase_perdida(texto: str, tope: int = 220) -> str:
     """«Le he llamado hace un momento: …», sin la presentación que ya llevaba el mensaje."""
     t = " ".join(str(texto or "").split())
-    for inicio in ("Mikel, soy Jarvis.", "Hola, te llamo porque me lo pediste:", "Señor,"):
+    for inicio in (_dn("Mikel, soy Jarvis."), "Hola, te llamo porque me lo pediste:", "Señor,"):
         if t.lower().startswith(inicio.lower()):
             t = t[len(inicio):].strip()
     if not t:

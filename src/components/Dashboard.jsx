@@ -208,6 +208,8 @@ const HA_DISPONIBLE = Boolean(import.meta.env.VITE_HA_URL);
 const ENTREGAS_MARKER = import.meta.env.VITE_ENTREGAS_MARKER || "📚";
 // Identificador del agente PC, el mismo que manda el heartbeat desde agent/agent.py
 const AGENT_ID = import.meta.env.VITE_AGENT_ID || "pc-mikel";
+// De quién es este dashboard. Cada cuenta tiene su propio despliegue (docs/CUENTAS.md).
+const DUENO = import.meta.env.VITE_DUENO || "Mikel";
 // El backend tal como lo enseña la vista de Jarvis («Enlace»): solo el host.
 const hostDeApi = (() => { try { return new URL(API).host; } catch { return API; } })();
 
@@ -652,7 +654,7 @@ function MomentoDelDia({ momento, onIr }) {
   return (
     <div data-testid="momento" className="header-momento" role="status" aria-live="polite">
       <div className="momento-texto">
-        <span className="momento-saludo">{momento.saludo}, Mikel</span>
+        <span className="momento-saludo">{momento.saludo}, {DUENO}</span>
         {momento.frase && (
           <span className="momento-frase" title={momento.frase}
                 style={{ color: alerta ? "#d4645a" : "var(--text)" }}>
