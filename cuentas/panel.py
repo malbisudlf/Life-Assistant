@@ -646,6 +646,21 @@ def p_web(cuenta, d):
     return {"ok": True, "mensaje": "Guardada. Falta aplicar los cambios"}
 
 
+def p_clave(cuenta, d):
+    """La contraseña de su dashboard, que es también la del Jarvis de escritorio. Solo cifras: la
+    pantalla de entrada (`Dashboard.jsx`) pone teclado numérico y no deja enviar letras."""
+    nueva = _dato(d, "clave", r"[0-9]{8,30}", "Tiene que ser de 8 cifras o más, y solo cifras")
+    if nueva != str(d.get("otra") or "").strip():
+        raise Mal("Las dos no coinciden")
+    if len(set(nueva)) < 3 or nueva in "01234567890123456789" or nueva in "98765432109876543210":
+        raise Mal("Esa se adivina a la primera: elija otra")
+    if trabajo.activo:                   # antes de guardarla: si no, quedaría escrita y sin aplicar
+        raise Mal(f"Espere a que acabe: {trabajo.titulo.lower()}")
+    guardar(cuenta, {"DASHBOARD_PASSWORD": nueva})
+    _desplegar(cuenta)
+    return {"ok": True, "trabajo": True}
+
+
 def p_ver(cuenta, d):
     """Lo que hay que darle a la persona. Los demás secretos no salen por aquí."""
     if d.get("que") not in SE_PUEDEN_VER:

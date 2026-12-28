@@ -298,9 +298,15 @@ const V = {
       h("table",{},h("tbody",{},PASOS.map(([k,t,ob])=>h("tr",{},h("td",{},t),h("td",{},E.pasos[k].hecho?"Funciona":ob?"Falta":"Sin poner"))))),
       E.compartido.length?[h("h3",{},"Prestado por usted"),p(E.compartido.map(g=>(COMPARTIR[g]||[g])[0]).join(", "))]:null,
       h("details",{},h("summary",{},"Prestarle algo más"),h("div",{class:"fila"},Object.entries(COMPARTIR).filter(([g])=>!E.compartido.includes(g)).map(([g,[t,d]])=>boton(t,()=>hacer("prestar",{grupo:g}),{title:d})))),
-      h("h3",{},"Para dárselo a "+E.nombre),p("La contraseña del dashboard y del Jarvis de escritorio:"),verlo("DASHBOARD_PASSWORD","Ver la contraseña")];
+      h("h3",{},"Para dárselo a "+E.nombre),p("La contraseña del dashboard y del Jarvis de escritorio:"),verlo("DASHBOARD_PASSWORD","Ver la contraseña"),
+      h("details",{},h("summary",{},"Cambiar la contraseña"),cambiarClave())];
   },
 };
+function cambiarClave(){
+  const at={type:"password",inputmode:"numeric",autocomplete:"new-password"}, [c1,una]=campo("Contraseña nueva (8 cifras o más)",at), [c2,otra]=campo("Otra vez",at);
+  return [p("Es la misma para el dashboard y para el Jarvis de escritorio. Al cambiarla se reinicia su Jarvis. Donde ya haya entrado, sigue dentro."),c1,c2,
+    boton("Cambiar la contraseña",async()=>{await hacer("clave",{clave:una.value,otra:otra.value});decir("fin","Contraseña guardada. Vale en cuanto su Jarvis termine de reiniciarse");delete S.vistos.DASHBOARD_PASSWORD;una.value=otra.value="";},{class:"b p"})];
+}
 function verlo(que, texto){
   return S.vistos[que]?valor(S.vistos[que]):boton(texto,async()=>{const r=await api("/api/paso",{cuenta:S.cuenta,paso:"ver",datos:{que}});S.vistos[que]=r.valor;pintar();setTimeout(()=>{delete S.vistos[que];pintar();},60000);});
 }

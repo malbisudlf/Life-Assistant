@@ -138,6 +138,12 @@ Lo demás, cuando quiera:
 - **Su PC.** La línea de «Su PC», arriba.
 - **Su reloj.** Health Auto Export a `https://jon.…/health/ingest` con su `HEALTH_INGEST_TOKEN`.
 
+## Cambiar la contraseña
+
+En el asistente, en «Repaso». Es una sola para el dashboard y el Jarvis de escritorio, y solo de
+cifras: la pantalla de entrada no deja enviar letras. Reinicia su backend. Las sesiones ya
+abiertas siguen valiendo hasta que caducan (30 días); para echarlas, cambiar su `SECRET_KEY`.
+
 ## Actualizar
 
 `cuentas/desplegar.sh`, después del despliegue de la principal: usa el código que ya está en el
