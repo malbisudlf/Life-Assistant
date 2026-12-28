@@ -43943,6 +43943,35 @@ def _tmdb_id(valor) -> int:
     return tmdb
 
 
+# Quién pide, en una etiqueta de Radarr/Sonarr: Cartelera (jacobo) avisa a cada uno de lo suyo.
+# Lo que no lleva ninguna es de la cuenta principal, como siempre.
+_PIDE = "pide-"
+
+
+def _arr_quien_pide(servicio: str, obra: dict) -> list:
+    """Las etiquetas de la película o serie, con la de quien la pide ahora. Un fallo aquí no
+    impide pedirla: solo se pierde a quién avisar."""
+    tiene = [t for t in obra.get("tags") or [] if isinstance(t, int)]
+    if not CUENTA and not tiene:
+        return tiene
+    try:
+        ids = {str(e.get("label") or "").casefold(): e["id"]
+               for e in _arr_lista(_arr(servicio, "GET", "/tag")) if isinstance(e.get("id"), int)}
+        ya = {n for n, i in ids.items() if n.startswith(_PIDE) and i in tiene}
+        if not CUENTA and not ya:
+            return tiene
+        poner = {_PIDE + (CUENTA or "principal")}
+        if CUENTA and obra.get("id") and not ya:
+            poner.add(_PIDE + "principal")      # ya estaba, y sin etiqueta: era de la principal
+        for nombre in sorted(poner - ya):
+            if nombre not in ids:
+                ids[nombre] = int(_arr(servicio, "POST", "/tag", cuerpo={"label": nombre})["id"])
+            tiene.append(ids[nombre])
+    except (ArrNoContesta, KeyError, TypeError, ValueError):
+        logger.warning("%s: no he podido apuntar quién la pide", servicio)
+    return tiene
+
+
 def _peli_en_radarr(tmdb: int) -> Optional[dict]:
     return next(iter(_arr_lista(_arr("radarr", "GET", "/movie", {"tmdbId": tmdb}))), None)
 
@@ -44148,9 +44177,11 @@ def _j_pelis_pedir(tmdb_id, titulo: str, en_4k=False) -> dict:
                 perfil = _radarr_perfil_id(en_4k=True)
             elif perfil and perfil == _radarr_perfil_4k_o_nada():
                 perfil = _radarr_perfil_id()
-            if not m.get("monitored") or m.get("qualityProfileId") != perfil:
+            pide = _arr_quien_pide("radarr", m)
+            if (not m.get("monitored") or m.get("qualityProfileId") != perfil
+                    or pide != (m.get("tags") or [])):
                 _arr("radarr", "PUT", f"/movie/{int(m['id'])}",
-                     cuerpo=dict(m, monitored=True, qualityProfileId=perfil))
+                     cuerpo=dict(m, monitored=True, qualityProfileId=perfil, tags=pide))
             _arr("radarr", "POST", "/command", cuerpo={"name": "MoviesSearch",
                                                         "movieIds": [int(m["id"])]})
             if en_4k and m.get("hasFile"):
@@ -44163,6 +44194,7 @@ def _j_pelis_pedir(tmdb_id, titulo: str, en_4k=False) -> dict:
         nueva = {k: v for k, v in m.items() if k != "id"}
         nueva.update(qualityProfileId=_radarr_perfil_id(en_4k), rootFolderPath=_arr_raiz("radarr"),
                      monitored=True, minimumAvailability="released",
+                     tags=_arr_quien_pide("radarr", nueva),
                      addOptions={"searchForMovie": True})
         _arr("radarr", "POST", "/movie", cuerpo=nueva)
     except ArrNoContesta as e:
@@ -44578,7 +44610,8 @@ def _j_series_pedir(tvdb_id, titulo: str, temporada=None, en_4k=False) -> dict:
                           for x in s.get("seasons") or [] if isinstance(x, dict)]
             # Sonarr vigila los episodios de una temporada al marcarla aquí.
             _arr("sonarr", "PUT", f"/series/{sid}",
-                 cuerpo=dict(s, monitored=True, qualityProfileId=perfil, seasons=temporadas))
+                 cuerpo=dict(s, monitored=True, qualityProfileId=perfil, seasons=temporadas,
+                             tags=_arr_quien_pide("sonarr", s)))
             _arr("sonarr", "POST", "/command",
                  cuerpo=({"name": "SeasonSearch", "seriesId": sid, "seasonNumber": t}
                          if t is not None else {"name": "SeriesSearch", "seriesId": sid}))
@@ -44591,6 +44624,7 @@ def _j_series_pedir(tvdb_id, titulo: str, temporada=None, en_4k=False) -> dict:
         nueva.update(
             qualityProfileId=_radarr_perfil_id(en_4k, servicio="sonarr"),
             rootFolderPath=_arr_raiz("sonarr"), monitored=True, seasonFolder=True,
+            tags=_arr_quien_pide("sonarr", nueva),
             monitorNewItems="all" if t is None else "none",
             seasons=[dict(x, monitored=dentro(int(x.get("seasonNumber") or 0)))
                      for x in s.get("seasons") or [] if isinstance(x, dict)],

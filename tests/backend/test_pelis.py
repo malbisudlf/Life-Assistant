@@ -631,3 +631,49 @@ class TestPelisTelefono:
         r = self._llamar(client, "indexadores_probar", {"nombre": "1337x"})
         salida = json.loads(r["result"]["content"][0]["text"])
         assert salida["ok"] is True and salida["funcionan"] == 1
+
+
+class TestQuienPide:
+    """La etiqueta con la que Cartelera sabe a quién avisar (docs/CUENTAS.md)."""
+
+    def _etiquetas(self, arr, *nombres):
+        arr.add("GET", _r("/tag"), FakeResponse([{"id": i, "label": n} for i, n in enumerate(nombres, 1)]))
+        arr.add("POST", _r("/tag"), FakeResponse({"id": 9, "label": "la-nueva"}))
+
+    def test_una_cuenta_firma_lo_que_pide(self, arr, monkeypatch):
+        monkeypatch.setattr(main, "CUENTA", "jon")
+        self._etiquetas(arr)
+        _montar_nueva(arr)
+        assert main._j_pelis_pedir(238, "El padrino")["ok"]
+        (_, _, tag), = arr.called("POST", _r("/tag"))
+        assert tag["json"] == {"label": "pide-jon"}
+        (_, _, kw), = arr.called("POST", _r("/movie"))
+        assert kw["json"]["tags"] == [9]
+
+    def test_si_ya_la_habia_pedido_la_principal_son_de_los_dos(self, arr, monkeypatch):
+        monkeypatch.setattr(main, "CUENTA", "jon")
+        self._etiquetas(arr, "pide-jon", "pide-principal")
+        arr.add("GET", _r("/movie"), FakeResponse([_en_radarr(con_fichero=False, qualityProfileId=4, tags=[])]))
+        assert main._j_pelis_pedir(238, "El padrino")["ok"]
+        (_, _, put), = arr.called("PUT", "/movie/")
+        assert sorted(put["json"]["tags"]) == [1, 2]
+
+    def test_la_principal_solo_firma_si_es_de_otro(self, arr):
+        self._etiquetas(arr, "pide-jon", "pide-principal")
+        arr.add("GET", _r("/movie"), FakeResponse([_en_radarr(con_fichero=False, tags=[1])]))
+        assert main._j_pelis_pedir(238, "El padrino")["ok"]
+        (_, _, put), = arr.called("PUT", "/movie/")
+        assert put["json"]["tags"] == [1, 2]
+
+    def test_la_principal_sin_etiquetas_ni_pregunta(self, arr):
+        _montar_nueva(arr)
+        assert main._j_pelis_pedir(238, "El padrino")["ok"]
+        assert not arr.called("GET", _r("/tag")) and not arr.called("POST", _r("/tag"))
+
+    def test_sin_etiqueta_se_pide_igual(self, arr, monkeypatch):
+        monkeypatch.setattr(main, "CUENTA", "jon")
+        arr.add("GET", _r("/tag"), FakeResponse({}, status_code=500))
+        _montar_nueva(arr)
+        assert main._j_pelis_pedir(238, "El padrino")["ok"]
+        (_, _, kw), = arr.called("POST", _r("/movie"))
+        assert kw["json"]["tags"] == []
