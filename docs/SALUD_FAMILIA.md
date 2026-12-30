@@ -92,7 +92,7 @@ madre.
      daño y fue con lo que entró el primer envío del ciclo.
 3. En la exportación de **métricas, *Resumir datos* activado (por día)** y una ventana
    corta («hoy» o «últimos 2 días»). Sin resumir, el envío lleva cada lectura del pulso
-   suelta, pasa de los 4 MB y el backend contesta **413**. Aunque cupiera, saldría mal:
+   suelta y puede pesar decenas de MB. El backend no le pone tope, pero sale mal:
    para las métricas que no se suman la ingesta guarda un valor por día.
 4. Para el histórico, una vez y a mano, por tramos (una semana cada vez). El del ciclo, con
    varios meses de ventana, para que haya ciclos anteriores con los que comparar.
@@ -113,7 +113,7 @@ y ejecútalo a mano. Lo que se ve:
 | `{"ok": true, "vacio": true}` | No había nada nuevo que exportar. Normal |
 | **200** con `{"ok": false, …}` | **No se ha guardado nada**: el cuerpo traía un bloque que el backend no sabe leer. El 200 engaña, y en el Atajo parece que ha ido bien. Así se vio que el ciclo llegaba en `cycleTracking`, antes de que se le enseñara a leerlo |
 | 403 | El token está mal copiado, o no es el suyo |
-| 413 | Envío de más de 4 MB: métricas sin resumir o ventana demasiado larga |
+| 413 | Demasiado grande: el backend no pone tope a la ingesta, así que o alguien ha puesto `MAX_INGEST_BYTES` o lo ha cortado Cloudflare |
 | Timeout sin que llegue nada | Se ha quedado en el teléfono: una exportación enorme, o el segundo plano de iOS. El registro del backend no tendrá ni una línea |
 
 En el registro del backend, cada envío de la familia sale como `Ingesta de salud (<persona>)`

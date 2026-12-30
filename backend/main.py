@@ -612,7 +612,11 @@ BRIEF_FT_MAX = int(os.getenv("BRIEF_FT_MAX", "8"))
 # cargan en memoria lo que mande el cliente: la VM de Fly tiene 1 GB y bastan unos
 # pocos cuerpos grandes en paralelo para tumbarla.
 MAX_AUDIO_BYTES    = int(os.getenv("MAX_AUDIO_BYTES",    str(8 * 1024 * 1024)))
-MAX_INGEST_BYTES   = int(os.getenv("MAX_INGEST_BYTES",   str(4 * 1024 * 1024)))
+# La ingesta de salud va SIN tope (decisión de Mikel, 30/12/2026): un día de esquí con su
+# ruta GPS son 1-2 MB, el Atajo manda varios días juntos y con 4 MB dejaron de entrar los
+# entrenamientos. Las tres rutas miran su token ANTES de leer el cuerpo, así que un
+# desconocido no puede aprovecharlo. La variable sigue ahí por si hay que volver a poner uno.
+MAX_INGEST_BYTES   = float(os.getenv("MAX_INGEST_BYTES") or "inf")
 # El formulario que manda Twilio al descolgar son unos pocos campos de texto (CallSid,
 # From, To...); nunca ha llegado a los KB. El tope es generoso de todos modos porque es
 # el único de los tres que un desconocido puede disparar sin ningún token previo — la

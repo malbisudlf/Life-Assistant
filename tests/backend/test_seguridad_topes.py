@@ -9,6 +9,7 @@
   pasaba el filtro anti-SSRF de `leer_pagina`.
 - Ningún correo personal ni IP de la LAN en ficheros versionados (repo público).
 """
+import json
 import os
 import re
 import subprocess
@@ -71,6 +72,31 @@ class TestTopeDeCuerpo:
         r = client.post("/health/ingest", json=cuerpo,
                         headers={"X-Auth-Token": "health-token"})
         assert r.status_code != 413
+
+    def test_varios_dias_de_esqui_con_ruta_gps_entran(self, client, mock_requests):
+        """La ruta GPS pesa 1-2 MB por día: con el tope en 4 MB, un envío de varios días se
+        rechazaba entero y en el iPhone parecía un corte de red. Ahora no hay tope."""
+        assert main._tope_de_cuerpo("/health/ingest") == float("inf")
+        punto = {"latitude": 42.123456, "longitude": 0.123456, "speed": 9.5, "relleno": "x" * 250}
+        dias = [{"name": "Downhill Skiing", "start": f"2026-12-{d} 09:10:49 +0100",
+                 "route": [punto] * 4600} for d in (26, 28, 29, 30)]
+        cuerpo = json.dumps({"data": {"workouts": dias}})
+        assert len(cuerpo) > 5 * 1024 * 1024
+        r = client.post("/health/ingest", content=cuerpo,
+                        headers={"X-Auth-Token": "health-token",
+                                 "Content-Type": "application/json"})
+        assert r.status_code == 200
+        assert r.json()["upserted"] == 4
+
+    @pytest.mark.parametrize("ruta", ["/health/ingest", "/health/ingest/simple",
+                                      "/familia/salud/ingest"])
+    def test_sin_tope_el_token_se_mira_antes_de_leer(self, client, monkeypatch, ruta):
+        """Lo que hace aceptable no tener tope: sin token, el cuerpo no se llega a leer."""
+        async def _no_leer(*a, **k):
+            raise AssertionError("se ha leído el cuerpo sin token válido")
+        monkeypatch.setattr(main, "_leer_cuerpo_limitado", _no_leer)
+        r = client.post(ruta, content=b"x" * 500, headers={"X-Auth-Token": "malo"})
+        assert r.status_code == 403
 
     def test_una_excepcion_nunca_baja_el_tope_general(self, monkeypatch):
         monkeypatch.setattr(main, "MAX_INGEST_BYTES", 100)

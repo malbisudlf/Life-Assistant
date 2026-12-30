@@ -206,6 +206,15 @@ Supabase devuelve como mucho 1.000 filas por petición y `/health/metrics` las p
 orden ascendente: lo que se caía era lo más nuevo. Toda lectura de `health_metrics` que
 pueda pasar de ese tope va por `_leer_todas()` (ver `docs/BUGS_HISTORICOS.md`).
 
+**«The network connection was lost» al enviar entrenamientos puede ser un 413** (29-30/12/2026).
+Tras varios días de esquí, el envío pasó del tope de entonces (4 MB): cada bajada va con su
+ruta GPS punto a punto, 1-2 MB por día. El backend contesta 413 con solo ver el
+`Content-Length`, con el iPhone aún subiendo, y lo que se ve en el teléfono parece un fallo
+de cobertura. En el registro sale `POST /health/ingest → 413`; si fuera solo la red, no
+habría línea. Desde el 30/12/2026 la ingesta de salud no
+tiene tope (`MAX_INGEST_BYTES` sin poner); solo queda el que aplique Cloudflare. Con mala cobertura ayuda además quitar la ruta de
+la exportación de entrenamientos o acortar su ventana: nada del backend ni del panel la lee.
+
 #### Pendientes del Shortcut
 
 **1. Sueño con fases** — sustituir el paso actual de `sleep_analysis` por un bucle:
