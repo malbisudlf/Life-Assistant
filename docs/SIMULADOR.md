@@ -133,6 +133,27 @@ contesta cada una es el Jarvis real, con la suscripción de Claude. Seis llamada
 seis turnos son lo de una mañana de llamadas. Por eso el tope (`--max`, 15) sigue mandando,
 y por eso «cientos de llamadas por noche» siguen esperando a un cerebro local.
 
+### Medir al suplente (2027-01-01)
+
+Con un Claude falso que siempre dice que ha agotado el cupo (`CLAUDE_BIN`), cada turno lo piensa el suplente del puente: Qwen y, si no,
+Codex. No gasta nada de Claude; Codex, solo lo que Qwen le pase. Así se midió el parche 67 (`telefono/PARCHES.md`):
+
+```bash
+cat > ~/tmp/claude-agotado <<'FIN'      # y chmod +x
+#!/usr/bin/env node
+let b = ''; const di = (x) => console.log(JSON.stringify(x));
+process.stdin.on('data', (d) => { b += d; let i; while ((i = b.indexOf('\n')) >= 0) { const l = JSON.parse(b.slice(0, i)); b = b.slice(i + 1);
+  if (l.type !== 'control_request') { di({ type: 'system', subtype: 'init' }); di({ type: 'result', is_error: true, session_id: 's', result: "You've hit your 5-hour limit" }); } } });
+process.stdin.on('end', () => process.exit(0));
+FIN
+RESPALDO_AVISO=0 CLAUDE_BIN=~/tmp/claude-agotado node telefono/simulador/simular.js --max 24 --espera 25 \
+  --puente ~/copia/claude-api-server --salida ~/tmp --conservar
+```
+
+`--espera` da tiempo a que Qwen lea sus instrucciones antes de la primera llamada; sin ella, las primeras las contesta Codex.
+`RESPALDO_AVISO=0` quita el «Claude está agotado, sigo con el suplente», que el juez cuenta como una palabra de más al proponer. Con
+`--conservar`, el `puente.log` del directorio que imprime al acabar dice quién contestó cada turno y qué paró el freno.
+
 ### El simulador: qué es de verdad y qué no
 
 ```bash

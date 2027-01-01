@@ -65,6 +65,8 @@ function opciones(argv) {
     // Para medir un cambio antes de instalarlo: otro RUNBOOK, otro catálogo (`tools/list` en un
     // fichero) y las improvisadas que ya se inventaron, con Mikel improvisando otra vez.
     runbook: '', catalogo: '', rejugar: '',
+    // Segundos antes de la primera llamada: el suplente Qwen lee sus instrucciones al arrancar el puente.
+    espera: 0,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -416,6 +418,7 @@ async function principal() {
   let rojo = false;
   try {
     await esperarPuente(urlPuente, puente);
+    if (o.espera) await new Promise(function (r) { setTimeout(r, o.espera * 1000); });
     console.log('Simulador: ' + total + ' llamadas, oído «' + o.ruido + '», ' + catalogo.length + ' herramientas en el catálogo.\n');
     for (const caso of casos) {
       for (let rep = 0; rep < o.repeticiones; rep++) {

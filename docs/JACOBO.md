@@ -74,6 +74,11 @@ caben más: ver abajo):
 - El chat usa siempre `JACOBO_RANURA_CHAT` (0), y **nadie más la toca**.
 - Todo lo demás va fijado a la 1: el fondo (`JACOBO_RANURA_FONDO`), la cartelera, opencode
   y la cuadrilla de programación.
+- La 2 (desde que hay tres) es de las misiones, el router y el cerebro y, con el parche 67 del teléfono, de las
+  instrucciones del suplente de las llamadas: 23.700 tokens que se quedan leídos mientras nadie más la use.
+
+**Las tres comparten 98.304 tokens, y cuando no caben PXA vacía la 0, la del chat** (medido el 2027-01-01). Con el chat
+(~35.500) y el teléfono (23.700) leídos, a la 1 le quedan unos 39.000 antes de que el chat tenga que releerlo todo.
 
 Por qué importa: con este modelo (híbrido, con estado recurrente) la caché no se puede
 recortar a un punto cualquiera, solo volver a uno de los pocos puntos guardados. Si otra
