@@ -64,11 +64,13 @@ def _partido(mensaje, tamano=7):
     trozo y los argumentos repartidos en varios más. Justo eso es lo que el backend tiene
     que saber volver a juntar, así que el cliente falso no se lo pone fácil.
     """
-    def _trozo(content=None, tool_calls=None, motivo=None):
+    def _trozo(content=None, tool_calls=None, motivo=None, pensado=None):
         return SimpleNamespace(choices=[SimpleNamespace(
-            delta=SimpleNamespace(content=content, tool_calls=tool_calls),
-            finish_reason=motivo)])
+            delta=SimpleNamespace(content=content, tool_calls=tool_calls, reasoning_content=pensado),
+            finish_reason=motivo)], timings=getattr(mensaje, "timings", None))
 
+    if getattr(mensaje, "reasoning_content", None):
+        yield _trozo(pensado=mensaje.reasoning_content)
     texto = mensaje.content or ""
     for i in range(0, len(texto), tamano):
         yield _trozo(content=texto[i:i + tamano])
