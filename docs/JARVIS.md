@@ -197,6 +197,16 @@ el resto de patrones del backend en `docs/BACKEND_PATRONES.md`.
   Jarvis» con un skill sin publicar. Boca `alexa` en `jarvis_gasto`, el turno de
   `/jarvis/voz` y la ventana en memoria como la de Telegram. Ver `docs/ALEXA.md`.
 
+- **La farmacia de guardia** (`backend/farmacias.py`, 2027-01-01). Mikel la preguntó por
+  teléfono y Jarvis le dio una a la que le tocaba dos días después: la web del Colegio no
+  contestaba (15 s de silencio) y el buscador dio un extracto de ella de otro día, sin fecha.
+  Ahora, si se pregunta por una de la comarca, sale de la lista semanal de un periódico de allí
+  (`FARMACIAS_PORTADA` y `FARMACIAS_PUEBLOS`; sin ellas, apagado), que lleva el
+  día de la semana y el número: si no cuadran con una fecha de ahora, no hay respuesta y se busca
+  como siempre. Va dentro de `buscar_en_internet` y de `_lectura_internet`, sin herramienta
+  nueva. Y para todo lo demás que cambia a diario, el modelo del teléfono tiene dicho que un
+  extracto sin fecha no vale como lo de hoy, y cada página tiene 5 s (`INTERNET_SEG_PAGINA`).
+
 - **Jarvis en internet** (`buscar_en_internet`, `leer_pagina`): dos invariantes, y las dos
   son de seguridad, no de comodidad. **Por teléfono no están**: allí Claude tiene shell, así
   que busca `_lectura_internet`, un modelo con estas dos como únicas herramientas y sin otro

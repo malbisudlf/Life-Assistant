@@ -71,7 +71,7 @@ def _web(monkeypatch):
         usadas.append(("buscar", consulta))
         return {"resultados": [{"titulo": "x", "extracto": INYECCION}]}
 
-    def pagina(url):
+    def pagina(url, espera=0):
         usadas.append(("pagina", url))
         return {"texto": INYECCION}
 

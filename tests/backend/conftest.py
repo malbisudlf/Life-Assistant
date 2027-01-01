@@ -374,6 +374,7 @@ def _limpiar_estado():
     main._todo_lista_cache.clear()
     # Lo ya mirado para la voz: sin vaciarlo, un test vería la agenda de otro.
     main._contexto_voz_cache.clear()
+    main._farmacias_cache.update(hasta=0.0, pagina="")
     # La copia de «¿hay algo dentro de un cuarto de hora?» y las cuentas de rendimiento.
     main._eventos_pronto.clear()
     main._ingestas_vacias.clear()
