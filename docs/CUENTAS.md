@@ -7,7 +7,7 @@ variables en memoria que dan por hecho de quién son. Con un filtro por usuario,
 olvidarlo en una sola para que uno oyera la agenda del otro. Con dos copias, no hay filtro
 que olvidar. Es el criterio de `docs/SALUD_FAMILIA.md`, llevado al Jarvis entero.
 
-**Estado (2026-12-28): en `main` y desplegado, con su asistente.** Todavía no hay ninguna cuenta creada.
+**Estado (2026-12-28): en `main` y desplegado, con su asistente.** La primera cuenta es de ese mismo día.
 
 ## Qué separa a cada una
 
@@ -80,6 +80,25 @@ tiene el Jarvis de otro, no toca nada.
 por ahí las herramientas de `pc_mcp.py`, con el mismo nivel y los mismos frenos. Así no hay Tailscale,
 ni puertos, ni cortafuegos. A cambio, Jarvis **no puede encender ese PC**, y cerrar el reactor le
 quita las manos.
+
+## Su teléfono
+
+Marca una extensión en la app del 3CX y le contesta su Jarvis. Es **una centralita entera aparte**
+(`compose.telefono.yaml`: drachtio, FreeSWITCH y voice-app con otros puertos) y un puente propio
+(`jarvis-telefono@<cuenta>`) con su sesión de Claude y su backend. No se cuelga de la principal
+porque dos voice-app en el mismo drachtio se repartirían las llamadas.
+
+1. En el 3CX, dos usuarios: el de la persona, para la app de su móvil, y «Jarvis Jon».
+2. En el asistente, «Llamarle por teléfono»: las dos extensiones, y el Authentication ID y la
+   contraseña SIP de la de su Jarvis. Escribe `~/cuentas/jon/telefono/` (`cuentas/telefono.py`).
+
+- **Solo le descuelga a su extensión** (`SOLO_LLAMAN`, parche 66), y la principal, a la suya. Sin ese
+  parche en la imagen, `desplegar.sh` no arranca el teléfono de nadie más.
+- **Lo que sabe** es el RUNBOOK de la principal a su nombre, sin lo de la máquina, la tele, GitHub y la
+  línea fija (`_FUERA` en `telefono.py`).
+- **No se graba ni se guarda su voz**, y no hay suplente si su Claude agota el cupo: Codex y el Qwen
+  del parche 67 van con las cuentas y la ranura de la principal.
+- No llama a terceros: la línea fija es una y es de la principal.
 
 ## Dar de alta una cuenta a mano
 
@@ -167,8 +186,7 @@ Las dos primeras las exige `tests/backend/test_dueno.py`; la separación, `test_
 
 ## Lo que no se replica todavía
 
-- **El teléfono.** Hay una centralita y una voice-app, con su línea y su RUNBOOK. Una segunda
-  extensión pide que la voice-app elija backend según quién llama.
+- **Llamar a otras personas.** Hay una línea fija. Lo demás del teléfono, sí: ver «Su teléfono».
 - **El trato.** «Señor» y de usted, para todas las cuentas.
 - **El turno de noche, el router, el programador y el taller**: trabajan sobre este repositorio o
   esta máquina, y son de la principal.

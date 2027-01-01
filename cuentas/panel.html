@@ -100,7 +100,7 @@ const S = {cuentas:[], cuenta:"", est:null, paso:"", mensajes:{}, casa:null, ele
 const PASOS = [
   ["base","Su base de datos",1],["arrancar","Ponerlo en marcha",1],["direccion","Su dirección en internet",1],
   ["telegram","Telegram",0],["claude","Quién piensa",0],["outlook","Calendario, correo y archivos",0],["pc","Su ordenador",0],
-  ["indice","El buscador de lo suyo",0],["whatsapp","WhatsApp",0],["casa","La casa",0],["salud","Su reloj",0],["web","Su dashboard",0],
+  ["indice","El buscador de lo suyo",0],["whatsapp","WhatsApp",0],["casa","La casa",0],["telefono","Llamarle por teléfono",0],["salud","Su reloj",0],["web","Su dashboard",0],
 ];
 const COMPARTIR = {
   oido:["El oído de jacobo","Entender lo que dice. Gratis, en casa"],
@@ -282,6 +282,19 @@ const V = {
       guia([p("En la app: Automations → REST API, formato JSON v2, con esta URL."),valor("https://"+S.est.host+"/health/ingest")],
         [p("Y una cabecera llamada X-Auth-Token con este valor."),verlo("HEALTH_INGEST_TOKEN","Ver el valor")],
         [p("Pulse «Manual Export» en la app para probar.")])];
+  },
+  telefono(e){
+    const [c1,suya]=campo("La extensión de "+S.est.nombre+" (la de su móvil)",{value:e.suya||"",inputmode:"numeric"}),
+      [c2,ext]=campo("La extensión de su Jarvis",{value:e.jarvis||"",inputmode:"numeric"}),
+      [c3,auth]=campo("Authentication ID de su Jarvis"), [c4,clave]=campo("Authentication Password de su Jarvis",{type:"password"});
+    return ["Marca una extensión en la app del 3CX y le contesta SU Jarvis. Es una centralita aparte: no pasa por la de usted, y solo le coge el teléfono a su extensión.",
+      e.puesto&&!e.hecho?h("div",{class:"aviso"},!e.piensa?"Montado, pero quien contesta no está en marcha.":"Montado, pero su extensión no está registrada en el 3CX: revise las credenciales."):null,
+      e.hecho?h("div",{class:"aviso bien"},"Listo: marcando el "+e.jarvis+" le contesta su Jarvis."):null,
+      guia(
+        [p("En el panel del 3CX, en Users, añada un usuario para "+S.est.nombre+". Le llegará un correo con un QR para entrar en la app del 3CX en su móvil.")],
+        [p("Añada otro usuario que se llame «Jarvis "+S.est.nombre+"». Ábralo y, en la configuración de teléfono SIP, copie el Authentication ID y la contraseña.")],
+        [c1,c2,c3,c4,boton(e.puesto?"Volver a montarlo":"Montar su teléfono",()=>hacer("telefono",{suya:suya.value,extension:ext.value,auth:auth.value,clave:clave.value}),{class:"b p",disabled:!S.est.pasos.claude.hecho})]),
+      S.est.pasos.claude.hecho?null:h("div",{class:"aviso"},"Primero, su Claude: es quien contesta.")];
   },
   web(e){
     const [c1,url]=campo("Su dirección en Vercel",{value:e.url});

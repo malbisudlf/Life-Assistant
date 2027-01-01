@@ -1,0 +1,28 @@
+# Quien piensa las llamadas de una cuenta: el mismo puente que la principal (claude-phone-api),
+# con SU sesión de Claude, en SU carpeta y contra SU backend (docs/CUENTAS.md, «Su teléfono»).
+#
+#   systemctl --user enable --now jarvis-telefono@<cuenta>
+#
+# Solo escucha en 127.0.0.1. La sesión va sin terminal (parche 57) y sin suplentes: Codex es la
+# cuenta de ChatGPT de la principal, y el Qwen (parche 67) cogería su llave de `~/stack/backend.env`
+# y le quitaría de la ranura las instrucciones que tiene leídas.
+[Unit]
+Description=Jarvis: el teléfono con Claude Code (cuenta %i)
+After=network-online.target
+
+[Service]
+EnvironmentFile=%h/cuentas/%i/telefono/puente.env
+Environment=CLAUDE_CONFIG_DIR=%h/cuentas/%i/claude
+Environment=RESPALDO_CODEX=0
+Environment=RESPALDO_QWEN=0
+Environment=SESION_FLACA=1
+Environment=ENABLE_CLAUDEAI_MCP_SERVERS=false
+Environment=CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+Environment=ENABLE_TOOL_SEARCH=false
+WorkingDirectory=%h/cuentas/%i/telefono
+ExecStart=/usr/bin/node %h/.claude-phone-cli/claude-api-server/server.js
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

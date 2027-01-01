@@ -2996,7 +2996,7 @@ index 7447c27..f568659 100644
  
      // Include conversation stats for conversation mode
 diff --git a/voice-app/lib/sip-handler.js b/voice-app/lib/sip-handler.js
-index 3fd7e7b..6d2b3a0 100644
+index 3fd7e7b..640d66a 100644
 --- a/voice-app/lib/sip-handler.js
 +++ b/voice-app/lib/sip-handler.js
 @@ -4,32 +4,49 @@
@@ -3573,6 +3573,46 @@ index 3fd7e7b..6d2b3a0 100644
  
      try {
        await claudeBridge.endSession(callUuid);
+@@ -306,6 +605,16 @@ function stripVideoFromSdp(sdp) {
+   return result.join('\r\n');
+ }
+ 
++/**
++ * Parche 66: las extensiones a las que se les descuelga, separadas por comas. Vacío = a todas,
++ * como antes. Un origen que no se sabe leer («unknown») no está en ninguna lista.
++ */
++function puedeLlamar(callerId, lista) {
++  const permitidas = String(lista === undefined ? process.env.SOLO_LLAMAN || '' : lista)
++    .split(',').map(function (x) { return x.trim(); }).filter(Boolean);
++  return permitidas.length === 0 || permitidas.includes(String(callerId));
++}
++
+ /**
+  * Handle incoming SIP INVITE
+  */
+@@ -315,6 +624,14 @@ async function handleInvite(req, res, options) {
+   const callerId = extractCallerId(req);
+   const dialedExt = extractDialedExtension(req);
+ 
++  // Parche 66: Jarvis solo le coge el teléfono a su dueño. Antes bastaba con tener una
++  // extensión en la centralita para hablar con él, con su correo y su casa delante.
++  if (!puedeLlamar(callerId)) {
++    console.log('[' + new Date().toISOString() + '] CALL Rechazada: ' + callerId + ' no está en SOLO_LLAMAN');
++    try { res.send(403); } catch (e) {}
++    return null;
++  }
++
+   // Look up device config using deviceRegistry.get() (works with name OR extension)
+   let deviceConfig = null;
+   if (deviceRegistry && dialedExt) {
+@@ -359,6 +676,7 @@ async function handleInvite(req, res, options) {
+ }
+ 
+ module.exports = {
++  puedeLlamar,
+   handleInvite: handleInvite,
+   extractCallerId: extractCallerId,
+   extractDialedExtension: extractDialedExtension
 diff --git a/voice-app/lib/tts-service.js b/voice-app/lib/tts-service.js
 index 234b7b5..e5491fd 100644
 --- a/voice-app/lib/tts-service.js

@@ -2949,7 +2949,7 @@ sudo systemctl restart claude-phone-api
 
 ## El parche 67: Qwen, el primer suplente (2027-01-01)
 
-**Aplicado en caja el 2027-01-01** (`.bak-p67`), encima del 65 (el 66 es de otra rama, `jarvis/telefono-de-cada-cuenta`, y no está en `main`).
+**Aplicado en caja el 2027-01-01** (`.bak-p67`), encima del 65 (el 66, aquí abajo, se aplicó después).
 
 Con Claude agotado contestaba Codex, en 3,8-6,7 s. El Qwen4 de jacobo, con las instrucciones ya leídas, lo hace en la mitad.
 Ahora el turno lo intenta Qwen y, si no está listo, no sabe o inventa, Codex. Claude sigue probándose antes en cada frase.
@@ -3041,6 +3041,22 @@ journalctl -u claude-phone-api --since today | grep -E 'QWEN|RESPALDO'      # «
 Después, la foto (`telefono/claude-phone/exportar.sh`). Vuelta atrás: `RESPALDO_QWEN=0` en el servicio (queda Codex, como antes), o
 `patch -R -p1` del mismo `.diff` y reiniciar.
 
+## El parche 66: Jarvis solo le coge el teléfono a su dueño (2026-12-28)
+
+Hasta ahora descolgaba a cualquier extensión de la centralita. Mientras solo estaba la de Mikel daba
+igual; con una segunda persona en el 3CX, bastaba con marcar para hablar con un Jarvis que tiene su
+correo, su agenda y su casa.
+
+- `SOLO_LLAMAN`: las extensiones a las que se descuelga, separadas por comas. A las demás, 403 sin
+  llegar a descolgar. **Vacía = a todas**, como antes: hay que ponerla en `~/.claude-phone/.env`.
+- Vale también para las cuentas (`cuentas/telefono.py`), que la llevan siempre, y `desplegar.sh` no
+  arranca el teléfono de una cuenta si la imagen no trae este parche.
+- Mira el `From` del INVITE, que lo pone la centralita. No protege de quien mande SIP a mano desde la
+  LAN al puerto de drachtio.
+
+```bash
+cd ~/.claude-phone && docker compose up -d --build voice-app      # sin llamadas en curso
+```
 ## Parakeet afinado solo en español: medido y DESCARTADO tal cual (2026-12-24)
 
 **Veredicto del banco, a 4 bits y con el código de `veloz`: no se pone.** Oye muchos más síes, pero también
