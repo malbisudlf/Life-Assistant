@@ -1,8 +1,8 @@
 diff --git a/claude-api-server/server.js b/claude-api-server/server.js
-index c895444..4a7069d 100644
+index c895444..b316b4d 100644
 --- a/claude-api-server/server.js
 +++ b/claude-api-server/server.js
-@@ -24,6 +24,19 @@ const {
+@@ -24,6 +24,21 @@ const {
    validateRequiredFields,
    buildRepairPrompt,
  } = require('./structured');
@@ -16,13 +16,15 @@ index c895444..4a7069d 100644
 +const atajo = require('./atajo');
 +// Parche 63: quién contesta si Claude no puede (el cupo agotado, la sesión caducada).
 +const respaldo = require('./respaldo');
++// Parche 67: el primer suplente, y quien le mantiene leídas las instrucciones.
++const suplenteQwen = require('./suplente-qwen');
 +const { randomUUID } = require('crypto');
 +const SESION_VIVA = process.env.SESION_VIVA !== '0';
 +const SESION_VIVA_MAX = parseInt(process.env.SESION_VIVA_MAX) || 6;
  
  const app = express();
  const PORT = process.env.PORT || 3333;
-@@ -88,6 +101,9 @@ function buildClaudeEnvironment() {
+@@ -88,6 +103,9 @@ function buildClaudeEnvironment() {
      PYENV_ROOT: path.join(HOME, '.pyenv'),
      BUN_INSTALL: path.join(HOME, '.bun'),
      // CRITICAL: These tell Claude Code it's running in the proper environment
@@ -32,7 +34,7 @@ index c895444..4a7069d 100644
      CLAUDECODE: '1',
      CLAUDE_CODE_ENTRYPOINT: 'cli',
    };
-@@ -114,7 +130,79 @@ console.log('[STARTUP] API keys loaded:', apiKeys.join(', '));
+@@ -114,7 +132,83 @@ console.log('[STARTUP] API keys loaded:', apiKeys.join(', '));
  const sessions = new Map();
  
  // Model selection - Sonnet for balanced speed/quality
@@ -87,11 +89,15 @@ index c895444..4a7069d 100644
 +  }
 +}
 +
-+function argsFlacos(callId) {
-+  if (!SESION_FLACA) return [];
++function textoSistema() {
 +  let runbook = '';
 +  try { runbook = fs.readFileSync(path.join(process.cwd(), 'CLAUDE.md'), 'utf8'); } catch { /* sin él, el formato */ }
-+  fs.writeFileSync(FICHERO_SISTEMA, FORMATO_VOZ + '\n\n' + runbook);
++  return FORMATO_VOZ + '\n\n' + runbook;
++}
++
++function argsFlacos(callId) {
++  if (!SESION_FLACA) return [];
++  fs.writeFileSync(FICHERO_SISTEMA, textoSistema());
 +  return [
 +    '--setting-sources', '',
 +    '--strict-mcp-config', '--mcp-config', ficheroMcpLocal(callId),
@@ -113,7 +119,7 @@ index c895444..4a7069d 100644
  
  function parseClaudeStdout(stdout) {
    // Claude Code CLI may output JSONL; when it does, extract the `result` message.
-@@ -136,7 +224,8 @@ function parseClaudeStdout(stdout) {
+@@ -136,7 +230,8 @@ function parseClaudeStdout(stdout) {
        }
      }
  
@@ -123,7 +129,7 @@ index c895444..4a7069d 100644
    } catch {
      response = String(stdout || '').trim();
    }
-@@ -144,13 +233,17 @@ function parseClaudeStdout(stdout) {
+@@ -144,13 +239,17 @@ function parseClaudeStdout(stdout) {
    return { response, sessionId };
  }
  
@@ -143,7 +149,7 @@ index c895444..4a7069d 100644
    ];
  
    if (callId) {
-@@ -168,7 +261,7 @@ function runClaudeOnce({ fullPrompt, callId, timestamp }) {
+@@ -168,7 +267,7 @@ function runClaudeOnce({ fullPrompt, callId, timestamp }) {
      const claude = spawn('claude', args, {
        stdio: ['pipe', 'pipe', 'pipe'],
        shell: false,
@@ -152,7 +158,7 @@ index c895444..4a7069d 100644
      });
  
      let stdout = '';
-@@ -189,6 +282,174 @@ function runClaudeOnce({ fullPrompt, callId, timestamp }) {
+@@ -189,6 +288,174 @@ function runClaudeOnce({ fullPrompt, callId, timestamp }) {
    });
  }
  
@@ -327,7 +333,7 @@ index c895444..4a7069d 100644
  /**
   * Voice Context - Prepended to all voice queries
   *
-@@ -197,6 +458,18 @@ function runClaudeOnce({ fullPrompt, callId, timestamp }) {
+@@ -197,6 +464,18 @@ function runClaudeOnce({ fullPrompt, callId, timestamp }) {
   * - Output COMPLETED for status logging (12 words max)
   * - For Slack delivery requests: do the work, send to Slack, then acknowledge
   */
@@ -346,7 +352,7 @@ index c895444..4a7069d 100644
  const VOICE_CONTEXT = `[VOICE CALL CONTEXT]
  This query comes via voice call. You MUST include BOTH of these lines in your response:
  
-@@ -221,6 +494,39 @@ Example response:
+@@ -221,6 +500,39 @@ Example response:
  
  `;
  
@@ -386,7 +392,7 @@ index c895444..4a7069d 100644
  // Middleware
  app.use(express.json());
  
-@@ -265,8 +571,11 @@ app.post('/ask', async (req, res) => {
+@@ -265,8 +577,11 @@ app.post('/ask', async (req, res) => {
      });
    }
  
@@ -399,7 +405,7 @@ index c895444..4a7069d 100644
  
    console.log(`[${timestamp}] QUERY: "${prompt.substring(0, 100)}..."`);
    console.log(`[${timestamp}] MODEL: ${CLAUDE_MODEL}`);
-@@ -280,33 +589,141 @@ app.post('/ask', async (req, res) => {
+@@ -280,33 +595,141 @@ app.post('/ask', async (req, res) => {
       * 2. VOICE_CONTEXT - general voice call instructions
       * 3. User's prompt - what they actually said
       */
@@ -474,11 +480,11 @@ index c895444..4a7069d 100644
 +      const s = r.usadas || esAvisoSaliente || colgadas.has(callId) ? { response: respaldo.excusa(r.response), hecho: false }
 +        : await respaldo.suplir({
 +          callId, sid, dicho: horaAhora() + prompt, error: r.response, sistema: FICHERO_SISTEMA, ficheroMcp: ficheroMcpLocal(sid),
-+          contexto: cabecera(devicePrompt) + bitacora.contexto(callId) + await contexto.pedir() + avisos,
-+          hasta: startTime + SUPLENTE_HASTA_MS,
++          contexto: cabecera(devicePrompt) + bitacora.contexto(callId) + await contexto.pedir(), avisos,
++          hasta: startTime + SUPLENTE_HASTA_MS, soloCodex: pesado,
 +        });
-+      suplido = s.hecho ? 'codex' : 'nadie';
-+      console.warn(`[${new Date().toISOString()}] RESPALDO: ${s.hecho ? 'contesta Codex' : 'sin suplente'} (${Date.now() - startTime}ms)`);
++      suplido = s.hecho ? s.quien : 'nadie';
++      console.warn(`[${new Date().toISOString()}] RESPALDO: ${s.hecho ? 'contesta ' + s.quien : 'sin suplente'} (${Date.now() - startTime}ms)`);
 +      return { response: s.response, sessionId: null, isError: false, duration_ms: Date.now() - startTime };
 +    };
 +    if (viva) {
@@ -559,7 +565,7 @@ index c895444..4a7069d 100644
  
      res.json({ success: true, response, sessionId, duration_ms });
  
-@@ -389,7 +806,7 @@ app.post('/ask-structured', async (req, res) => {
+@@ -389,7 +812,7 @@ app.post('/ask-structured', async (req, res) => {
  
      for (let attempt = 0; attempt <= retries; attempt++) {
        attemptsMade = attempt + 1;
@@ -568,7 +574,7 @@ index c895444..4a7069d 100644
        totalDuration += duration_ms;
  
        if (code !== 0) {
-@@ -472,14 +889,160 @@ app.post('/end-session', (req, res) => {
+@@ -472,11 +895,157 @@ app.post('/end-session', (req, res) => {
    const { callId } = req.body;
    const timestamp = new Date().toISOString();
  
@@ -603,10 +609,10 @@ index c895444..4a7069d 100644
 +    console.log(`[${timestamp}] SESION-VIVA cerrada: ${callId}`);
 +  }
 +  borrarMcpLlamada(callId);
- 
-   res.json({ success: true });
- });
- 
++
++  res.json({ success: true });
++});
++
 +/**
 + * POST /precalentar (parche 27)
 + *
@@ -695,7 +701,7 @@ index c895444..4a7069d 100644
 +    // Parche 65: lo que se hace aparte también tiene suplente, si Claude no había empezado.
 +    if (r.isError && !r.usadas && respaldo.noPuede(r.response, r.clase)) {
 +      const s = await respaldo.suplir({ callId, sid: id, dicho: texto, error: r.response, sistema: FICHERO_SISTEMA,
-+        ficheroMcp: ficheroMcpLocal(id), contexto: await contexto.pedir(), hasta: Date.now() + 120000 });
++        ficheroMcp: ficheroMcpLocal(id), contexto: await contexto.pedir(), hasta: Date.now() + 120000, soloCodex: true });
 +      if (s.hecho) r = { ...r, isError: false, response: s.response };
 +    }
 +    if (r.isError) throw new Error(r.response.slice(0, 200));
@@ -711,7 +717,7 @@ index c895444..4a7069d 100644
 +  if (!t) return res.json({ success: false, listo: true, bien: false, response: '' });
 +  res.json({ success: true, listo: t.listo, bien: t.bien, response: t.listo ? t.response : '' });
 +});
-+
+ 
 +app.post('/trabajo/:id/contado', (req, res) => {
 +  res.json({ success: trabajos.contado(req.params.id) });
 +});
@@ -723,13 +729,10 @@ index c895444..4a7069d 100644
 + */
 +app.post('/bitacora', (req, res) => {
 +  bitacora.apuntarSaliente(req.body);
-+  res.json({ success: true });
-+});
-+
- /**
-  * GET /health
-  * Health check endpoint
-@@ -503,17 +1066,22 @@ app.get('/', (req, res) => {
+   res.json({ success: true });
+ });
+ 
+@@ -503,19 +1072,27 @@ app.get('/', (req, res) => {
      endpoints: {
        'POST /ask': 'Send a prompt to Claude',
        'POST /ask-structured': 'Send a prompt and return validated JSON (n8n)',
@@ -753,7 +756,12 @@ index c895444..4a7069d 100644
 +  console.log(`\nListening on: http://${HOST}:${PORT}`);
    console.log(`Health check: http://localhost:${PORT}/health`);
    console.log('\nReady to receive Claude queries from voice interface.\n');
++  // Parche 67: con su propio `?llamada=`, para ver el mismo catálogo que una llamada.
++  suplenteQwen.empezar({ sistema: textoSistema, mcp: () => ({ token: contexto.token(),
++    url: (process.env.CONTEXTO_URL || 'http://127.0.0.1:8080') + '/mcp/telefono?llamada=calentar-qwen' }) });
  });
+ 
+ // Graceful shutdown
 diff --git a/cli/lib/docker.js b/cli/lib/docker.js
 index b2f02ad..6e9dea7 100644
 --- a/cli/lib/docker.js

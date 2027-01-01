@@ -2949,7 +2949,7 @@ sudo systemctl restart claude-phone-api
 
 ## El parche 67: Qwen, el primer suplente (2027-01-01)
 
-**Sin aplicar.** Va encima del 65 (el 66 es de otra rama, `jarvis/telefono-de-cada-cuenta`, y no está en `main`).
+**Aplicado en caja el 2027-01-01** (`.bak-p67`), encima del 65 (el 66 es de otra rama, `jarvis/telefono-de-cada-cuenta`, y no está en `main`).
 
 Con Claude agotado contestaba Codex, en 3,8-6,7 s. El Qwen4 de jacobo, con las instrucciones ya leídas, lo hace en la mitad.
 Ahora el turno lo intenta Qwen y, si no está listo, no sabe o inventa, Codex. Claude sigue probándose antes en cada frase.
@@ -2960,9 +2960,9 @@ devuelto una herramienta en ese turno, y lo que está por confirmar nunca se dic
 
 **Cuándo pasa a Codex, y sin silencio largo:**
 
-- Antes de preguntarle se mira su ranura (`/slots`, 0,7 s como mucho, y nada si ya se sabe que no contesta): jacobo apagado,
+- Antes de preguntarle se mira su ranura (`/slots`, 1,5 s como mucho, y nada si ya se sabe que no contesta): jacobo apagado,
   ranura ocupada o instrucciones sin leer es Codex al momento. Leerlas de cero son unos 24 s: a eso no se le espera nunca.
-- Si no empieza en 3 s o no acaba en 12. Si ya había usado algo que cambia cosas, no se repite con otro: se dice.
+- Si no empieza en 3 s (y entonces no se le pregunta en un minuto: esa espera se paga una vez) o no acaba en 12. Si ya había usado algo que cambia cosas, no se repite con otro: se dice.
 - Si le falta la herramienta (`pasar_al_companero`), si da vueltas a lo mismo, si la frase es «piénsalo bien» (va sin pensar y
   falla las cuentas) y en los trabajos aparte, que pelearían con la conversación por la ranura.
 
@@ -3021,6 +3021,9 @@ de verdad y los 24 casos:
 - Con «llama a Erik», «¿qué pelis puedo borrar?» y «cuando acabe la lavadora, avísame», Qwen no lo resolvió solo y fue Codex, en 7-10 s.
   Una vez, antes del último ajuste, propuso un WhatsApp en vez de la llamada; la pregunta de confirmación lo habría delatado.
 - Los casos se afinaron con Claude, son pocos y el freno se ajustó mirándolos: fuera de ellos irá algo peor. **Falta una llamada real.**
+- Al aplicarlo, con un agente encadenando peticiones por la ranura 1, Qwen no llegaba a empezar: la 2 es la última en la cola
+  (`PXA_PROMPT_FAIR=0`). En esos ratos contesta Codex. Contra el backend de verdad se probaron dos lecturas (`clima` y
+  `parking_deusto`), bien las dos; en la primera se inventó antes el pronóstico y lo paró el freno.
 
 **Ajustes** (en el servicio; ninguno hace falta): `RESPALDO_QWEN=0` lo apaga, `RESPALDO_QWEN_HERRAMIENTAS` (`todas` o una lista con
 comas), `RESPALDO_QWEN_RANURA` (2), `RESPALDO_QWEN_PRIMERO_MS` (3000), `RESPALDO_QWEN_TOPE_MS` (12000). La dirección y la clave son

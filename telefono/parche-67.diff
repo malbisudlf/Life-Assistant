@@ -196,10 +196,10 @@ index 4a7069d..b316b4d 100644
  // Graceful shutdown
 diff --git a/claude-api-server/suplente-qwen.js b/claude-api-server/suplente-qwen.js
 new file mode 100644
-index 0000000..f69f79a
+index 0000000..241095e
 --- /dev/null
 +++ b/claude-api-server/suplente-qwen.js
-@@ -0,0 +1,532 @@
+@@ -0,0 +1,535 @@
 +/**
 + * Parche 67: el primer suplente. Si Claude no puede pensar, el turno de la llamada lo piensa el
 + * Qwen de jacobo; si él no está, no está listo o no sabe, sigue Codex (respaldo.js).
@@ -230,9 +230,10 @@ index 0000000..f69f79a
 +
 +const num = (nombre, serie) => { const n = parseInt(process.env[nombre]); return Number.isFinite(n) ? n : serie; };
 +const RANURA = num('RESPALDO_QWEN_RANURA', 2);
-+const ESTADO_MS = num('RESPALDO_QWEN_ESTADO_MS', 700);      // lo que se espera a saber si está listo
++const ESTADO_MS = num('RESPALDO_QWEN_ESTADO_MS', 1500);     // lo que se espera a saber si está listo: leyendo lo de otro, tarda 1 s
 +const LIBRE_MS = num('RESPALDO_QWEN_LIBRE_MS', 1200);       // a que acabe lo nuestro que esté acabando
 +const PRIMERO_MS = num('RESPALDO_QWEN_PRIMERO_MS', 3000);   // y a su primera palabra
++const DESCANSO_MS = num('RESPALDO_QWEN_DESCANSO_MS', 60 * 1000);      // si no empezó, lo que se tarda en volver a intentarlo
 +const TOPE_MS = num('RESPALDO_QWEN_TOPE_MS', 12000);        // y al turno entero
 +const VIGILA_MS = num('RESPALDO_QWEN_VIGILA_MS', 60 * 1000);
 +const CATALOGO_MS = num('RESPALDO_QWEN_CATALOGO_MS', 5 * 60 * 1000);
@@ -301,6 +302,7 @@ index 0000000..f69f79a
 +    ...(cuerpo ? { body: JSON.stringify(cuerpo) } : {}) });
 +}
 +
++let atascado = 0;         // hasta cuándo no se le pregunta: otra ranura lo tiene acaparado (la 2 es la última en la cola)
 +let contesta = true;      // la última vez que se le preguntó: de noche está apagado, y no se paga cada frase
 +
 +/** Cómo está cada ranura, o lanza si jacobo no contesta. */
@@ -549,7 +551,7 @@ index 0000000..f69f79a
 +  const cortar = (porque) => () => control.abort(new Error(porque));
 +  const alColgar = cortar('ha colgado');
 +  if (signal) { if (signal.aborted) alColgar(); else signal.addEventListener('abort', alColgar, { once: true }); }
-+  const primero = setTimeout(cortar('Qwen no empieza en ' + primeroMs + ' ms'), primeroMs);
++  const primero = setTimeout(() => { atascado = Date.now() + DESCANSO_MS; cortar('Qwen no empieza en ' + primeroMs + ' ms')(); }, primeroMs);
 +  const tope = setTimeout(cortar('Qwen no acaba a tiempo'), Math.max(1, topeMs));
 +  try {
 +    const r = await pedir('/v1/chat/completions', { cuerpo: peticion(messages, tools, { stream: true, ...(obliga ? { tool_choice: 'required' } : {}) }), signal: control.signal });
@@ -614,6 +616,7 @@ index 0000000..f69f79a
 +  if (!activo()) throw new Error('Qwen no está configurado');
 +  if (!prefijo) throw new Error('Qwen aún no tiene su prefijo');
 +  if (!mcp) throw new Error('sin el MCP de la llamada');
++  if (Date.now() < atascado) throw new Error('Qwen no empezaba hace un momento');
 +  if (!contesta && !enUso) throw new Error('jacobo no contestaba hace un momento');
 +  // Volver a dejar el prefijo tras una llamada es menos de un segundo; leerlo de cero, no se espera.
 +  for (const t0 = Date.now(); (enUso || calentando) && Date.now() - t0 < LIBRE_MS;) await new Promise((r) => setTimeout(r, 50));
@@ -734,10 +737,10 @@ index 0000000..f69f79a
 +  _poner: (x) => { ({ nuestra = nuestra, firmaCaliente = firmaCaliente, prefijo = prefijo } = x); } };
 diff --git a/claude-api-server/test/parche67.test.js b/claude-api-server/test/parche67.test.js
 new file mode 100644
-index 0000000..0198fb2
+index 0000000..8f60dcb
 --- /dev/null
 +++ b/claude-api-server/test/parche67.test.js
-@@ -0,0 +1,286 @@
+@@ -0,0 +1,290 @@
 +/**
 + * Parche 67: Qwen, el primer suplente; Codex, el segundo. `node --test test/parche67.test.js` desde
 + * claude-api-server/, en Linux y sin red: Claude, Codex, Qwen y el backend son falsos.
@@ -984,7 +987,11 @@ index 0000000..0198fb2
 +    assert.strictEqual(await decir('¿y ahora?'), V('Ya estoy.'));
 +  });
 +  assert.match(ultimo(v.qwen[0].messages).content, /Soy Codex/, 'sabe lo que contestó el otro');
-+  await conPuente('callado', { piensa: () => 'cuelga' }, async (decir) => { assert.ok(await rapido(decir) < 5000); });
++  await conPuente('callado', { piensa: () => 'cuelga' }, async (decir, x) => {
++    assert.ok(await rapido(decir) < 5000);
++    await rapido(decir, '¿y ahora?');
++    assert.strictEqual(x.qwen.length, 1, 'esos segundos se pagan una vez, no en cada frase');
++  });
 +  await conPuente('pasa', { piensa: () => ({ usa: ['pasar_al_companero'] }) }, async (decir) => { await rapido(decir); });
 +  v = await conPuente('no-la-tiene', { piensa: () => ({ usa: ['pelis_limpiar'] }) }, async (decir) => { await rapido(decir); });
 +  assert.strictEqual(v.qwen.length, 1);
