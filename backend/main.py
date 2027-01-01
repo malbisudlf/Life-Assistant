@@ -55294,6 +55294,8 @@ def _jarvis_turno_bruto(body: JarvisIn, destilar_luego: list):
     modelo_cierre = modelo if sala else JARVIS_MODEL
     # Lo que el modelo razonó antes de contestar (Qwen con esfuerzo «pensar» o «a fondo»).
     razonado = []
+    # Los `timings` de llama.cpp de cada llamada del turno, para decir a cuántos t/s escribe.
+    tiempos  = []
     vueltas       = JACOBO_MAX_VUELTAS if con_jacobo else JARVIS_MAX_VUELTAS
 
     def _pensar(modelo_usado, con_herramientas=True, techo_usado=None):
@@ -55316,6 +55318,7 @@ def _jarvis_turno_bruto(body: JarvisIn, destilar_luego: list):
         pensado = getattr(completa.choices[0].message, "reasoning_content", None)
         if isinstance(pensado, str) and pensado.strip():
             razonado.append(pensado.strip())
+        tiempos.append(getattr(completa, "timings", None))
         # Una fila por LLAMADA y no por turno: un turno con tres vueltas de herramientas
         # y un relevo de modelo son cuatro llamadas de precios distintos, y agregarlas
         # aquí perdería justo lo que se quiere mirar.
@@ -55492,6 +55495,9 @@ def _jarvis_turno_bruto(body: JarvisIn, destilar_luego: list):
             cierre["modelo"] = modelo_usado or modelo
             if razonado:
                 cierre["razonamiento"] = "\n\n".join(razonado)[-20000:]
+            velocidad = jacobo.tokens_por_segundo(tiempos)
+            if velocidad:
+                cierre["tokens_s"] = velocidad
         if voz:
             # Solo por voz: por escrito no significa nada, y no hay motivo para que el
             # chat reciba un campo que no va a mirar.
@@ -55809,7 +55815,8 @@ def jacobo_chat(
 ):
     """Un turno de la sección Jacobo, retransmitido según ocurre (SSE, como `/jarvis/voz`):
     `herramienta` antes de usar cada una, `aviso` si jacobo no contesta y responde OpenAI,
-    y `fin` con la respuesta, `mensaje_enviado`, `modelo` y, si pensó, `razonamiento`."""
+    y `fin` con la respuesta, `mensaje_enviado`, `modelo`, `tokens_s` (si contesta jacobo) y,
+    si pensó, `razonamiento`."""
     _check_rate("jarvis", _client_ip(request), JARVIS_MAX_REQUESTS, JARVIS_WINDOW_SECONDS)
     if not body.mensaje.strip() and not body.adjuntos:
         raise HTTPException(status_code=400, detail="El mensaje está vacío")

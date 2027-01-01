@@ -26,7 +26,8 @@ blanco o negro (`src/components/jacobo/`):
   imágenes las describe un modelo con visión (`_describir_imagen`), porque Qwen no ve.
   Todo entra en el mensaje marcado como DATO, y vuelve en el historial (`mensaje_enviado`).
 - **Retransmitido**: `POST /jacobo/chat` es SSE como `/jarvis/voz`: `herramienta` antes
-  de usar cada una, `aviso` si jacobo no contesta y responde OpenAI, y `fin`.
+  de usar cada una, `aviso` si jacobo no contesta y responde OpenAI, y `fin` (con `tokens_s`, la velocidad
+  de escritura del turno, que sale en el pie de cada respuesta).
 
 Por dentro es el MISMO bucle de Jarvis (`_jarvis_turno_bruto` con `motor` jacobo u
 openai), con:
