@@ -17,8 +17,13 @@ const { spawn, execFile } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+// Parche 67: antes que Codex, el Qwen de jacobo.
+const qwen = require('./suplente-qwen');
 
-const ACTIVO = process.env.RESPALDO_CODEX !== '0';
+const CON_CODEX = process.env.RESPALDO_CODEX !== '0';
+const ACTIVO = CON_CODEX || qwen.activo();
+// El simulador mide lo que contesta el suplente, no el aviso de que es él.
+const AVISO = process.env.RESPALDO_AVISO === '0' ? '' : 'Claude está agotado, sigo con el suplente. ';
 const BIN = process.env.CODEX_BIN || path.join(os.homedir(), '.local', 'bin', 'codex');
 const MODELO = process.env.RESPALDO_CODEX_MODELO ?? 'gpt-6-luna';      // el del chat (JARVIS_CODEX_MODELO)
 // La voice-app se cansa a los 30 s: antes de eso hay que haber dicho algo.
@@ -67,7 +72,7 @@ function excusa(error) {
 
 /** La respuesta de Codex, con la línea que se oye; la primera vez avisa de quién contesta. */
 function paraVoz(texto, primera) {
-  const aviso = primera ? 'Claude está agotado, sigo con el suplente. ' : '';
+  const aviso = primera ? AVISO : '';
   const t = String(texto || '').trim();
   if (/VOICE_RESPONSE:/.test(t)) return t.replace(/VOICE_RESPONSE:\s*/, () => 'VOICE_RESPONSE: ' + aviso);
   // Parche 65: sin la línea de voz, las demás marcas (✅ CONFIRMAR…) siguen en la suya: ni se
@@ -185,7 +190,7 @@ const llamadas = new Map();
 const MAX_LLAMADAS = 20;      // si nadie avisa de que ha colgado, se olvidan las más viejas
 const de = (callId) => {
   while (!llamadas.has(callId) && llamadas.size >= MAX_LLAMADAS) llamadas.delete(llamadas.keys().next().value);
-  if (!llamadas.has(callId)) llamadas.set(callId, { turnos: [], suplidos: [] });
+  if (!llamadas.has(callId)) llamadas.set(callId, { turnos: [], suplidos: [], n: 0, hilo: [], sabe: 0 });
   return llamadas.get(callId);
 };
 // Parche 65: visto con el Codex real: a «abre el garaje» contestaba «De acuerdo.» con un id inventado
@@ -193,6 +198,9 @@ const de = (callId) => {
 const REGLA = '[Para hacer o proponer algo, llama SIEMPRE antes a su herramienta, también si hay que confirmarlo: '
   + 'es ella quien lo propone. La línea ✅ CONFIRMAR se copia del `linea_para_la_llamada` que devuelva en este turno; '
   + 'sin ese resultado, ni la pongas ni digas «De acuerdo.».]\n';
+// Parche 67: la hora que va delante de cada frase no lleva el año. Qwen ponía el de antes y el aviso
+// quedaba en el pasado.
+const hoy = () => '[Hoy es ' + new Date().toLocaleDateString('sv-SE', { timeZone: 'Europe/Madrid' }) + '] ';
 const limpio = (t) => String(t || '').replace(/[[\]«»]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300);
 
 /** Claude ha contestado: se apunta, y lo suplido ya lo sabe. */
@@ -200,10 +208,15 @@ function apuntar(callId, dicho, respuesta) {
   if (!ACTIVO || !callId) return;
   const l = de(callId);
   l.turnos = [...l.turnos, { dicho: limpio(dicho), respuesta: limpio(respuesta) }].slice(-MAX_TURNOS);
+  l.n++;
   l.suplidos = [];
 }
 
-function olvidar(callId) { llamadas.delete(callId); }
+function olvidar(callId) {
+  const l = llamadas.get(callId);
+  llamadas.delete(callId);
+  if (l && l.hilo.length) qwen.soltar();
+}
 
 // Parche 65: el Codex en marcha de cada sesión, para matarlo al colgar.
 const enMarcha = new Map();
@@ -224,23 +237,50 @@ function contar(callId) {
 /**
  * El turno que Claude no ha podido contestar. Nunca lanza: sin suplente, dice qué pasa.
  * `hasta`: la hora límite (la voice-app cuenta desde que preguntó, no desde que falla Claude).
- * @returns {Promise<{response: string, hecho: boolean}>}
+ * Parche 67: primero Qwen y, si no está listo, no sabe o inventa, Codex. `soloCodex`: lo que hay que
+ * pensar despacio (Qwen va sin pensar y falla las cuentas) y lo que se hace aparte.
+ * @returns {Promise<{response: string, hecho: boolean, quien?: string}>}
  */
-async function suplir({ callId, sid = callId, dicho, contexto = '', error, sistema, ficheroMcp, hasta }) {
+async function suplir({ callId, sid = callId, dicho, contexto = '', avisos = '', error, sistema, ficheroMcp, hasta, soloCodex = false }) {
   if (!ACTIVO) return { response: excusa(error), hecho: false };
   const control = new AbortController();
   enMarcha.set(sid, control);
   const l = de(callId);
-  const antes = l.turnos.map((t) => 'Él: ' + t.dicho + '\nTú: ' + t.respuesta).join('\n');
+  const hablado = (turnos) => (turnos.length ? '[Lo hablado en esta llamada]\n'
+    + turnos.map((t) => 'Él: ' + t.dicho + '\nTú: ' + t.respuesta).join('\n') + '\n[Fin]\n\n' : '');
   try {
-    const texto = await correr(contexto + (antes ? '[Lo hablado en esta llamada]\n' + antes + '\n[Fin]\n\n' : '') + REGLA + dicho,
-      { sistema, ficheroMcp, signal: control.signal, topeMs: hasta ? Math.max(1000, hasta - Date.now()) : TOPE_MS });
+    let texto, quien = 'qwen';
+    try {
+      if (soloCodex || !qwen.activo()) throw new Error('');
+      // Qwen lleva su propio hilo: el contexto, una vez; después, solo lo que contestaron otros.
+      const nuevo = !l.hilo.length;
+      const mensaje = (nuevo ? contexto : '') + avisos + hablado(nuevo ? l.turnos : l.n > l.sabe ? l.turnos.slice(l.sabe - l.n) : []) + hoy() + dicho;
+      const t0 = Date.now();
+      const r = await qwen.turno({ hilo: l.hilo, mensaje, mcp: mcpDe(ficheroMcp), hasta, signal: control.signal });
+      texto = r.texto;
+      l.sabe = l.n + 1;
+      console.log('[RESPALDO] Qwen en ' + (Date.now() - t0) + ' ms' + (r.usadas.length ? ', con ' + r.usadas.join(', ') : ''));
+    } catch (e) {
+      if (e.message) console.warn('[RESPALDO] Qwen no: ' + e.message);
+      if (control.signal.aborted) throw e;
+      if (e.hecho) {
+        // Ya había cambiado algo: otro lo haría dos veces.
+        texto = '🗣️ VOICE_RESPONSE: Me he quedado a medias, señor, y no sé si ha llegado a hacerse. Compruébelo antes de repetirlo.';
+      } else {
+        if (!soloCodex && qwen.activo()) qwen.preparar();
+        if (!CON_CODEX) throw new Error('y Codex está apagado');
+        quien = 'codex';
+        texto = await correr(contexto + avisos + hablado(l.turnos) + REGLA + hoy() + dicho,
+          { sistema, ficheroMcp, signal: control.signal, topeMs: hasta ? Math.max(1000, hasta - Date.now()) : TOPE_MS });
+      }
+    }
     const response = paraVoz(texto, !l.avisado);
     l.avisado = true;
     const turno = { dicho: limpio(dicho), respuesta: limpio(texto) };
     l.turnos = [...l.turnos, turno].slice(-MAX_TURNOS);
+    l.n++;
     l.suplidos = [...l.suplidos, turno].slice(-MAX_TURNOS);
-    return { response, hecho: true };
+    return { response, hecho: true, quien };
   } catch (e) {
     console.warn('[RESPALDO] ' + e.message);
     return { response: excusa(error), hecho: false };
@@ -249,6 +289,6 @@ async function suplir({ callId, sid = callId, dicho, contexto = '', error, siste
   }
 }
 
-if (ACTIVO) conocidas();
+if (CON_CODEX) conocidas();
 
 module.exports = { noPuede, vuelveA, excusa, paraVoz, argumentos, suplir, apuntar, olvidar, contar, cancelar, ACTIVO };

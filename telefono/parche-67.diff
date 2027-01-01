@@ -1,0 +1,1033 @@
+diff --git a/claude-api-server/respaldo.js b/claude-api-server/respaldo.js
+index 713e5bc..e77ba55 100644
+--- a/claude-api-server/respaldo.js
++++ b/claude-api-server/respaldo.js
+@@ -17,8 +17,13 @@ const { spawn, execFile } = require('child_process');
+ const fs = require('fs');
+ const os = require('os');
+ const path = require('path');
++// Parche 67: antes que Codex, el Qwen de jacobo.
++const qwen = require('./suplente-qwen');
+ 
+-const ACTIVO = process.env.RESPALDO_CODEX !== '0';
++const CON_CODEX = process.env.RESPALDO_CODEX !== '0';
++const ACTIVO = CON_CODEX || qwen.activo();
++// El simulador mide lo que contesta el suplente, no el aviso de que es él.
++const AVISO = process.env.RESPALDO_AVISO === '0' ? '' : 'Claude está agotado, sigo con el suplente. ';
+ const BIN = process.env.CODEX_BIN || path.join(os.homedir(), '.local', 'bin', 'codex');
+ const MODELO = process.env.RESPALDO_CODEX_MODELO ?? 'gpt-6-luna';      // el del chat (JARVIS_CODEX_MODELO)
+ // La voice-app se cansa a los 30 s: antes de eso hay que haber dicho algo.
+@@ -67,7 +72,7 @@ function excusa(error) {
+ 
+ /** La respuesta de Codex, con la línea que se oye; la primera vez avisa de quién contesta. */
+ function paraVoz(texto, primera) {
+-  const aviso = primera ? 'Claude está agotado, sigo con el suplente. ' : '';
++  const aviso = primera ? AVISO : '';
+   const t = String(texto || '').trim();
+   if (/VOICE_RESPONSE:/.test(t)) return t.replace(/VOICE_RESPONSE:\s*/, () => 'VOICE_RESPONSE: ' + aviso);
+   // Parche 65: sin la línea de voz, las demás marcas (✅ CONFIRMAR…) siguen en la suya: ni se
+@@ -185,7 +190,7 @@ const llamadas = new Map();
+ const MAX_LLAMADAS = 20;      // si nadie avisa de que ha colgado, se olvidan las más viejas
+ const de = (callId) => {
+   while (!llamadas.has(callId) && llamadas.size >= MAX_LLAMADAS) llamadas.delete(llamadas.keys().next().value);
+-  if (!llamadas.has(callId)) llamadas.set(callId, { turnos: [], suplidos: [] });
++  if (!llamadas.has(callId)) llamadas.set(callId, { turnos: [], suplidos: [], n: 0, hilo: [], sabe: 0 });
+   return llamadas.get(callId);
+ };
+ // Parche 65: visto con el Codex real: a «abre el garaje» contestaba «De acuerdo.» con un id inventado
+@@ -193,6 +198,9 @@ const de = (callId) => {
+ const REGLA = '[Para hacer o proponer algo, llama SIEMPRE antes a su herramienta, también si hay que confirmarlo: '
+   + 'es ella quien lo propone. La línea ✅ CONFIRMAR se copia del `linea_para_la_llamada` que devuelva en este turno; '
+   + 'sin ese resultado, ni la pongas ni digas «De acuerdo.».]\n';
++// Parche 67: la hora que va delante de cada frase no lleva el año. Qwen ponía el de antes y el aviso
++// quedaba en el pasado.
++const hoy = () => '[Hoy es ' + new Date().toLocaleDateString('sv-SE', { timeZone: 'Europe/Madrid' }) + '] ';
+ const limpio = (t) => String(t || '').replace(/[[\]«»]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300);
+ 
+ /** Claude ha contestado: se apunta, y lo suplido ya lo sabe. */
+@@ -200,10 +208,15 @@ function apuntar(callId, dicho, respuesta) {
+   if (!ACTIVO || !callId) return;
+   const l = de(callId);
+   l.turnos = [...l.turnos, { dicho: limpio(dicho), respuesta: limpio(respuesta) }].slice(-MAX_TURNOS);
++  l.n++;
+   l.suplidos = [];
+ }
+ 
+-function olvidar(callId) { llamadas.delete(callId); }
++function olvidar(callId) {
++  const l = llamadas.get(callId);
++  llamadas.delete(callId);
++  if (l && l.hilo.length) qwen.soltar();
++}
+ 
+ // Parche 65: el Codex en marcha de cada sesión, para matarlo al colgar.
+ const enMarcha = new Map();
+@@ -224,23 +237,50 @@ function contar(callId) {
+ /**
+  * El turno que Claude no ha podido contestar. Nunca lanza: sin suplente, dice qué pasa.
+  * `hasta`: la hora límite (la voice-app cuenta desde que preguntó, no desde que falla Claude).
+- * @returns {Promise<{response: string, hecho: boolean}>}
++ * Parche 67: primero Qwen y, si no está listo, no sabe o inventa, Codex. `soloCodex`: lo que hay que
++ * pensar despacio (Qwen va sin pensar y falla las cuentas) y lo que se hace aparte.
++ * @returns {Promise<{response: string, hecho: boolean, quien?: string}>}
+  */
+-async function suplir({ callId, sid = callId, dicho, contexto = '', error, sistema, ficheroMcp, hasta }) {
++async function suplir({ callId, sid = callId, dicho, contexto = '', avisos = '', error, sistema, ficheroMcp, hasta, soloCodex = false }) {
+   if (!ACTIVO) return { response: excusa(error), hecho: false };
+   const control = new AbortController();
+   enMarcha.set(sid, control);
+   const l = de(callId);
+-  const antes = l.turnos.map((t) => 'Él: ' + t.dicho + '\nTú: ' + t.respuesta).join('\n');
++  const hablado = (turnos) => (turnos.length ? '[Lo hablado en esta llamada]\n'
++    + turnos.map((t) => 'Él: ' + t.dicho + '\nTú: ' + t.respuesta).join('\n') + '\n[Fin]\n\n' : '');
+   try {
+-    const texto = await correr(contexto + (antes ? '[Lo hablado en esta llamada]\n' + antes + '\n[Fin]\n\n' : '') + REGLA + dicho,
+-      { sistema, ficheroMcp, signal: control.signal, topeMs: hasta ? Math.max(1000, hasta - Date.now()) : TOPE_MS });
++    let texto, quien = 'qwen';
++    try {
++      if (soloCodex || !qwen.activo()) throw new Error('');
++      // Qwen lleva su propio hilo: el contexto, una vez; después, solo lo que contestaron otros.
++      const nuevo = !l.hilo.length;
++      const mensaje = (nuevo ? contexto : '') + avisos + hablado(nuevo ? l.turnos : l.n > l.sabe ? l.turnos.slice(l.sabe - l.n) : []) + hoy() + dicho;
++      const t0 = Date.now();
++      const r = await qwen.turno({ hilo: l.hilo, mensaje, mcp: mcpDe(ficheroMcp), hasta, signal: control.signal });
++      texto = r.texto;
++      l.sabe = l.n + 1;
++      console.log('[RESPALDO] Qwen en ' + (Date.now() - t0) + ' ms' + (r.usadas.length ? ', con ' + r.usadas.join(', ') : ''));
++    } catch (e) {
++      if (e.message) console.warn('[RESPALDO] Qwen no: ' + e.message);
++      if (control.signal.aborted) throw e;
++      if (e.hecho) {
++        // Ya había cambiado algo: otro lo haría dos veces.
++        texto = '🗣️ VOICE_RESPONSE: Me he quedado a medias, señor, y no sé si ha llegado a hacerse. Compruébelo antes de repetirlo.';
++      } else {
++        if (!soloCodex && qwen.activo()) qwen.preparar();
++        if (!CON_CODEX) throw new Error('y Codex está apagado');
++        quien = 'codex';
++        texto = await correr(contexto + avisos + hablado(l.turnos) + REGLA + hoy() + dicho,
++          { sistema, ficheroMcp, signal: control.signal, topeMs: hasta ? Math.max(1000, hasta - Date.now()) : TOPE_MS });
++      }
++    }
+     const response = paraVoz(texto, !l.avisado);
+     l.avisado = true;
+     const turno = { dicho: limpio(dicho), respuesta: limpio(texto) };
+     l.turnos = [...l.turnos, turno].slice(-MAX_TURNOS);
++    l.n++;
+     l.suplidos = [...l.suplidos, turno].slice(-MAX_TURNOS);
+-    return { response, hecho: true };
++    return { response, hecho: true, quien };
+   } catch (e) {
+     console.warn('[RESPALDO] ' + e.message);
+     return { response: excusa(error), hecho: false };
+@@ -249,6 +289,6 @@ async function suplir({ callId, sid = callId, dicho, contexto = '', error, siste
+   }
+ }
+ 
+-if (ACTIVO) conocidas();
++if (CON_CODEX) conocidas();
+ 
+ module.exports = { noPuede, vuelveA, excusa, paraVoz, argumentos, suplir, apuntar, olvidar, contar, cancelar, ACTIVO };
+diff --git a/claude-api-server/server.js b/claude-api-server/server.js
+index 4a7069d..b316b4d 100644
+--- a/claude-api-server/server.js
++++ b/claude-api-server/server.js
+@@ -34,6 +34,8 @@ const { Trabajos } = require('./trabajos');
+ const atajo = require('./atajo');
+ // Parche 63: quién contesta si Claude no puede (el cupo agotado, la sesión caducada).
+ const respaldo = require('./respaldo');
++// Parche 67: el primer suplente, y quien le mantiene leídas las instrucciones.
++const suplenteQwen = require('./suplente-qwen');
+ const { randomUUID } = require('crypto');
+ const SESION_VIVA = process.env.SESION_VIVA !== '0';
+ const SESION_VIVA_MAX = parseInt(process.env.SESION_VIVA_MAX) || 6;
+@@ -180,11 +182,15 @@ function ficheroMcpLocal(callId) {
+   }
+ }
+ 
+-function argsFlacos(callId) {
+-  if (!SESION_FLACA) return [];
++function textoSistema() {
+   let runbook = '';
+   try { runbook = fs.readFileSync(path.join(process.cwd(), 'CLAUDE.md'), 'utf8'); } catch { /* sin él, el formato */ }
+-  fs.writeFileSync(FICHERO_SISTEMA, FORMATO_VOZ + '\n\n' + runbook);
++  return FORMATO_VOZ + '\n\n' + runbook;
++}
++
++function argsFlacos(callId) {
++  if (!SESION_FLACA) return [];
++  fs.writeFileSync(FICHERO_SISTEMA, textoSistema());
+   return [
+     '--setting-sources', '',
+     '--strict-mcp-config', '--mcp-config', ficheroMcpLocal(callId),
+@@ -645,11 +651,11 @@ app.post('/ask', async (req, res) => {
+       const s = r.usadas || esAvisoSaliente || colgadas.has(callId) ? { response: respaldo.excusa(r.response), hecho: false }
+         : await respaldo.suplir({
+           callId, sid, dicho: horaAhora() + prompt, error: r.response, sistema: FICHERO_SISTEMA, ficheroMcp: ficheroMcpLocal(sid),
+-          contexto: cabecera(devicePrompt) + bitacora.contexto(callId) + await contexto.pedir() + avisos,
+-          hasta: startTime + SUPLENTE_HASTA_MS,
++          contexto: cabecera(devicePrompt) + bitacora.contexto(callId) + await contexto.pedir(), avisos,
++          hasta: startTime + SUPLENTE_HASTA_MS, soloCodex: pesado,
+         });
+-      suplido = s.hecho ? 'codex' : 'nadie';
+-      console.warn(`[${new Date().toISOString()}] RESPALDO: ${s.hecho ? 'contesta Codex' : 'sin suplente'} (${Date.now() - startTime}ms)`);
++      suplido = s.hecho ? s.quien : 'nadie';
++      console.warn(`[${new Date().toISOString()}] RESPALDO: ${s.hecho ? 'contesta ' + s.quien : 'sin suplente'} (${Date.now() - startTime}ms)`);
+       return { response: s.response, sessionId: null, isError: false, duration_ms: Date.now() - startTime };
+     };
+     if (viva) {
+@@ -1012,7 +1018,7 @@ app.post('/trabajo', async (req, res) => {
+     // Parche 65: lo que se hace aparte también tiene suplente, si Claude no había empezado.
+     if (r.isError && !r.usadas && respaldo.noPuede(r.response, r.clase)) {
+       const s = await respaldo.suplir({ callId, sid: id, dicho: texto, error: r.response, sistema: FICHERO_SISTEMA,
+-        ficheroMcp: ficheroMcpLocal(id), contexto: await contexto.pedir(), hasta: Date.now() + 120000 });
++        ficheroMcp: ficheroMcpLocal(id), contexto: await contexto.pedir(), hasta: Date.now() + 120000, soloCodex: true });
+       if (s.hecho) r = { ...r, isError: false, response: s.response };
+     }
+     if (r.isError) throw new Error(r.response.slice(0, 200));
+@@ -1084,6 +1090,9 @@ app.listen(PORT, HOST, () => {
+   console.log(`\nListening on: http://${HOST}:${PORT}`);
+   console.log(`Health check: http://localhost:${PORT}/health`);
+   console.log('\nReady to receive Claude queries from voice interface.\n');
++  // Parche 67: con su propio `?llamada=`, para ver el mismo catálogo que una llamada.
++  suplenteQwen.empezar({ sistema: textoSistema, mcp: () => ({ token: contexto.token(),
++    url: (process.env.CONTEXTO_URL || 'http://127.0.0.1:8080') + '/mcp/telefono?llamada=calentar-qwen' }) });
+ });
+ 
+ // Graceful shutdown
+diff --git a/claude-api-server/suplente-qwen.js b/claude-api-server/suplente-qwen.js
+new file mode 100644
+index 0000000..241095e
+--- /dev/null
++++ b/claude-api-server/suplente-qwen.js
+@@ -0,0 +1,535 @@
++/**
++ * Parche 67: el primer suplente. Si Claude no puede pensar, el turno de la llamada lo piensa el
++ * Qwen de jacobo; si él no está, no está listo o no sabe, sigue Codex (respaldo.js).
++ *
++ * Por qué delante: en caliente contesta en 1-2,5 s y Codex en 4-9. Por qué con tanto freno:
++ * medido el 2027-01-01 con el simulador, decía «el grupo está, señor» sin haberlo buscado.
++ *
++ * Lo que no se puede perder:
++ *  - **Los mismos frenos que Claude**: las herramientas son las del MCP del teléfono con su
++ *    `?llamada=`, así que el «sí» y la frontera de lo ajeno los sigue poniendo el backend.
++ *  - **No se espera a un Qwen que no está listo.** Antes de preguntarle se mira su ranura
++ *    (`/slots`): apagado, ocupado o frío (leer el prefijo son de 20 a 40 s) es Codex al momento.
++ *  - **Lo que dice haber hecho, lo ha hecho** (`finge`), y los datos que da salen de algún sitio
++ *    (`sinApoyo`): sin herramienta en el turno, no se dice.
++ *  - **Nada se hace dos veces**: si ya ha usado una que cambia algo, Codex no repite el turno.
++ *  - **La ranura 0 es la del chat de Jacobo** y no se toca (docs/JACOBO.md).
++ *
++ * Se apaga con RESPALDO_QWEN=0. La dirección y la clave son las del backend (JACOBO_URL y
++ * JACOBO_CLAVE): se leen de su fichero para no tener otro sitio donde rotarlas.
++ */
++'use strict';
++
++const crypto = require('crypto');
++const fs = require('fs');
++const os = require('os');
++const path = require('path');
++const atajo = require('./atajo');
++
++const num = (nombre, serie) => { const n = parseInt(process.env[nombre]); return Number.isFinite(n) ? n : serie; };
++const RANURA = num('RESPALDO_QWEN_RANURA', 2);
++const ESTADO_MS = num('RESPALDO_QWEN_ESTADO_MS', 1500);     // lo que se espera a saber si está listo: leyendo lo de otro, tarda 1 s
++const LIBRE_MS = num('RESPALDO_QWEN_LIBRE_MS', 1200);       // a que acabe lo nuestro que esté acabando
++const PRIMERO_MS = num('RESPALDO_QWEN_PRIMERO_MS', 3000);   // y a su primera palabra
++const DESCANSO_MS = num('RESPALDO_QWEN_DESCANSO_MS', 60 * 1000);      // si no empezó, lo que se tarda en volver a intentarlo
++const TOPE_MS = num('RESPALDO_QWEN_TOPE_MS', 12000);        // y al turno entero
++const VIGILA_MS = num('RESPALDO_QWEN_VIGILA_MS', 60 * 1000);
++const CATALOGO_MS = num('RESPALDO_QWEN_CATALOGO_MS', 5 * 60 * 1000);
++const MAX_VUELTAS = 6;
++const MAX_RESULTADO = 6000;       // caracteres de un resultado: más no cabe en 40 palabras
++const MAX_MENSAJES = 60;
++
++// Lo que se pide por teléfono. El catálogo entero son 26.700 tokens de los 98.304 que comparten
++// las tres ranuras, y cuando no caben PXA le quita la memoria a la 0, la del chat. Para lo demás
++// está PASAR, que deja el turno a Codex, que las tiene todas. RESPALDO_QWEN_HERRAMIENTAS=todas
++// (o una lista con comas) lo cambia.
++const DE_SERIE = ['agenda', 'huecos_libres', 'clima', 'trafico', 'parking_deusto', 'tareas', 'cumpleanos', 'salud', 'sueno',
++  'entrenamiento', 'donde_estoy', 'finanzas', 'moodle_entregas', 'leer_briefing', 'crear_evento', 'editar_evento', 'borrar_evento',
++  'no_voy', 'anadir_sesion_entrenamiento', 'crear_tarea', 'guardar_idea', 'ideas', 'recordar', 'recordarme', 'recordarme_en_un_lugar',
++  'mis_recordatorios', 'cancelar_recordatorio', 'poner_alarma', 'mis_alarmas', 'cancelar_alarma', 'dejame_dormir', 'vida_buscar',
++  'whatsapp_chats', 'whatsapp_leer', 'whatsapp_enviar', 'whatsapp_programar', 'whatsapp_programados', 'whatsapp_cancelar_programado',
++  'encargos_lote', 'llamar_a_alguien', 'casa_dispositivos', 'casa_leer', 'casa_ordenar', 'casa_anunciar', 'garaje', 'camaras_mirar', 'camaras_detecciones',
++  'tele', 'musica_poner', 'musica_control', 'musica_que_suena', 'jellyfin_buscar', 'jellyfin_reproducir', 'jellyfin_seguir',
++  'pelis_buscar', 'pelis_pedir', 'estado_pc', 'encender_pc', 'suspender_pc', 'apagar_pc', 'caja_estado', 'diagnostico'];
++
++const PASAR = 'pasar_al_companero';
++// Sin la lista de lo que falta: con ella, medido, Qwen llamaba peor a las que sí tiene.
++const pasar = { type: 'function', function: { name: PASAR,
++  description: 'Deja esta frase a un compañero que tiene el resto de herramientas. Úsala cuando haga falta una que este documento '
++    + 'nombra y tú no tienes (recados, misiones, «cuando pase algo en casa», borrar películas, GitHub…), en vez de decir que no se puede.',
++  parameters: { type: 'object', properties: {} } } };
++
++// Va detrás del RUNBOOK, en el prefijo, para no releerla en cada turno.
++const REGLAS = `
++
++## Lo que no se te puede pasar
++
++- Lo que no esté en el contexto del principio o en el resultado de una herramienta **de esta llamada**, no lo sabes. Antes de
++  decir que has encontrado, mirado, apuntado o hecho algo, llama a su herramienta. También para decir que algo NO está.
++- Otro día que no sea hoy o mañana, una entrega, un mensaje, un plan suyo: míralo siempre, sin preguntarle si quiere que lo mires.
++- El tiempo del contexto es el de hoy. Para mañana u otro día, \`clima\`.
++- Si te pregunta si ubicas un chat, un contacto o un grupo, búscalo con \`whatsapp_chats\` y di el nombre que salga.
++- Para hacer o proponer algo, llama a su herramienta aunque haya que confirmarlo: es ella quien lo propone. La línea
++  \`✅ CONFIRMAR\` se copia de su resultado; no la inventes.
++- Si en la misma frase te pregunta una cosa y te encarga otra, haz las dos y contesta a la pregunta en \`VOICE_RESPONSE\`.
++- Si te falta una herramienta que este documento nombra, \`pasar_al_companero\`.`;
++
++// ── Dónde está ────────────────────────────────────────────────────────────────────
++
++let conf;
++function config() {
++  if (conf !== undefined) return conf;
++  let url = process.env.RESPALDO_QWEN_URL || '', clave = process.env.RESPALDO_QWEN_CLAVE || '';
++  if (!url) {
++    try {
++      const env = fs.readFileSync(process.env.RESPALDO_QWEN_ENV || path.join(os.homedir(), 'stack', 'backend.env'), 'utf8');
++      const de = (n) => ((new RegExp('^' + n + '=(.*)$', 'm').exec(env) || [])[1] || '').trim().replace(/^(["'])(.*)\1$/, '$2');
++      url = de('JACOBO_URL');
++      clave = de('JACOBO_CLAVE');
++    } catch { /* sin él no hay suplente: sigue Codex */ }
++  }
++  conf = process.env.RESPALDO_QWEN !== '0' && url ? { url: url.replace(/\/+$/, '').replace(/\/v1$/, ''), clave } : null;
++  return conf;
++}
++const activo = () => Boolean(config());
++
++function pedir(ruta, { cuerpo, signal } = {}) {
++  const c = config();
++  return fetch(c.url + ruta, { method: cuerpo ? 'POST' : 'GET', signal,
++    headers: { 'Content-Type': 'application/json', ...(c.clave ? { Authorization: 'Bearer ' + c.clave } : {}) },
++    ...(cuerpo ? { body: JSON.stringify(cuerpo) } : {}) });
++}
++
++let atascado = 0;         // hasta cuándo no se le pregunta: otra ranura lo tiene acaparado (la 2 es la última en la cola)
++let contesta = true;      // la última vez que se le preguntó: de noche está apagado, y no se paga cada frase
++
++/** Cómo está cada ranura, o lanza si jacobo no contesta. */
++async function ranuras(ms = ESTADO_MS) {
++  const r = await pedir('/slots', { signal: AbortSignal.timeout(ms) }).catch((e) => { contesta = false; throw new Error('jacobo no contesta (' + e.name + ')'); });
++  contesta = true;
++  if (!r.ok) throw new Error('/slots: HTTP ' + r.status);
++  const todas = await r.json();
++  const mia = todas.find((s) => s.id === RANURA);
++  // Pedir una que no existe cuelga la petición para siempre.
++  if (!mia) throw new Error('no hay ranura ' + RANURA);
++  return { mia: { tarea: mia.id_task, ocupada: Boolean(mia.state) }, otras: todas.some((s) => s.id !== RANURA && s.state) };
++}
++
++// ── El MCP del teléfono ───────────────────────────────────────────────────────────
++
++async function mcpPedir(mcp, metodo, params, { signal, sesion } = {}) {
++  const r = await fetch(mcp.url, { method: 'POST', signal, headers: { 'Content-Type': 'application/json',
++    Accept: 'application/json, text/event-stream', Authorization: 'Bearer ' + mcp.token, ...(sesion ? { 'Mcp-Session-Id': sesion } : {}) },
++  body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: metodo, params }) });
++  if (!r.ok) throw new Error('el MCP contestó ' + r.status);
++  return { datos: await r.json(), sesion: r.headers.get('mcp-session-id') || '' };
++}
++const mcpAbrir = async (mcp, signal) => (await mcpPedir(mcp, 'initialize',
++  { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'suplente-qwen', version: '1' } }, { signal })).sesion;
++
++/** Las herramientas que ve Qwen, siempre en el mismo orden: el prefijo tiene que ser idéntico. */
++function recortar(catalogo, cuales = process.env.RESPALDO_QWEN_HERRAMIENTAS || '') {
++  const lista = cuales === 'todas' ? null : new Set(cuales ? cuales.split(',').map((x) => x.trim()) : DE_SERIE);
++  const tiene = (t) => !lista || lista.has(t.name);
++  return catalogo.filter(tiene).map((t) => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.inputSchema } }))
++    .concat(pasar);
++}
++
++// ── El prefijo caliente ───────────────────────────────────────────────────────────
++//
++// Instrucciones y herramientas, leídas ya en la ranura. Está caliente si la última tarea de la
++// ranura es nuestra: otro que entre en ella (misiones, router, el cerebro) se lo lleva.
++
++let prefijo = null;               // { sistema, tools, leen, firma }
++let nuestra = null;               // la última tarea nuestra en la ranura…
++let firmaCaliente = '';           // …y con qué prefijo
++let enUso = 0;                    // turnos en marcha
++let calentando = null;
++let fuentes = null;               // { sistema(), mcp() }, de server.js
++let catalogoDe = 0;
++let ajena = null;                 // la tarea de otro vista en la ronda anterior
++let ultimoAviso = '';
++
++function avisar(texto) {
++  if (texto !== ultimoAviso) console.log('[QWEN] ' + texto);
++  ultimoAviso = texto;
++}
++
++const peticion = (messages, tools, mas) => ({ model: 'qwen', messages, tools, id_slot: RANURA, cache_prompt: true,
++  temperature: 0, max_tokens: 400, chat_template_kwargs: { enable_thinking: false }, ...mas });
++
++/** Vuelve a mirar el RUNBOOK y, si toca, el catálogo. */
++async function refrescar(ahora = Date.now()) {
++  const sistema = fuentes.sistema() + REGLAS;
++  let { tools, leen } = prefijo || {};
++  if (!tools || ahora - catalogoDe >= CATALOGO_MS) {
++    const mcp = fuentes.mcp();
++    const signal = AbortSignal.timeout(10000);
++    const lista = ((await mcpPedir(mcp, 'tools/list', {}, { signal, sesion: await mcpAbrir(mcp, signal) })).datos.result || {}).tools;
++    if (!Array.isArray(lista) || !lista.length) throw new Error('el catálogo ha venido vacío');
++    tools = recortar(lista);
++    leen = new Set(lista.filter((t) => (t.annotations || {}).readOnlyHint === true).map((t) => t.name).concat(LEEN_AJENO));
++    catalogoDe = ahora;
++  }
++  const firma = crypto.createHash('sha256').update(JSON.stringify([sistema, tools])).digest('hex');
++  prefijo = { sistema, tools, leen, firma };
++}
++
++/** Apunta que la última tarea de la ranura es nuestra. */
++async function marcar(firma) {
++  try {
++    nuestra = (await ranuras(3000)).mia.tarea;
++    firmaCaliente = firma;
++  } catch { nuestra = null; }
++}
++
++/** Lee el prefijo en la ranura. Una a la vez; no lanza. */
++function calentar(porque) {
++  if (!calentando) {
++    calentando = (async () => {
++      const t0 = Date.now(), p = prefijo;
++      const r = await pedir('/v1/chat/completions', { signal: AbortSignal.timeout(120000),
++        cuerpo: peticion([{ role: 'system', content: p.sistema }, { role: 'user', content: 'listo' }], p.tools, { max_tokens: 1 }) });
++      const datos = await r.json();
++      if (!r.ok) throw new Error('HTTP ' + r.status);
++      await marcar(p.firma);
++      avisar('prefijo caliente (' + porque + '): ' + ((datos.usage || {}).prompt_tokens || '?') + ' tokens, leídos '
++        + ((datos.timings || {}).prompt_n ?? '?') + ' en ' + (Date.now() - t0) + ' ms');
++    })().catch((e) => avisar('no se ha podido calentar: ' + e.message)).finally(() => { calentando = null; });
++  }
++  return calentando;
++}
++
++/**
++ * ¿Hay que calentar ahora? Nunca en medio de lo de otro: si la ranura la ha usado otro, se espera
++ * a verla quieta dos rondas, y con alguien trabajando no se empieza (frenaría su chat).
++ */
++function toca(estado, antes) {
++  if (estado.mia.ocupada || estado.otras) return '';
++  if (nuestra === null) return 'arranque';
++  if (estado.mia.tarea !== nuestra) return estado.mia.tarea < nuestra ? 'qwen ha vuelto a arrancar' : antes === estado.mia.tarea ? 'la ranura la usó otro' : '';
++  return firmaCaliente !== prefijo.firma ? 'ha cambiado el RUNBOOK o el catálogo' : '';
++}
++
++async function vigilar(yaMismo = false) {
++  if (enUso || calentando) return;
++  try {
++    await refrescar();
++    const estado = await ranuras(3000);
++    const porque = toca(estado, yaMismo ? estado.mia.tarea : ajena);
++    ajena = estado.mia.tarea;
++    if (porque && !enUso) await calentar(porque);
++  } catch (e) {
++    avisar('sin suplente de momento: ' + e.message);
++  }
++}
++
++function empezar(de) {
++  fuentes = de;
++  if (!activo()) return;
++  const ronda = () => vigilar().finally(() => { const r = setTimeout(ronda, VIGILA_MS); if (r.unref) r.unref(); });
++  ronda();
++}
++
++// ── El freno contra inventar ──────────────────────────────────────────────────────
++
++const HECHO = '(?:encontrado|mirado|comprobado|revisado|visto|buscado|consultado|localizado|apuntado|anotado|guardado|creado|mandado|enviado|puesto|'
++  + 'encendido|apagado|abierto|cerrado|programado|cancelado|borrado|cambiado|movido|anadido|quitado|avisado|activado|pedido|subido|bajado|preparado|'
++  + 'reiniciado|leido|hecho|pausado|parado|agendado|reservado|recordado)';
++const PARTICIPIO = '(?:apuntad|anotad|hech|enviad|mandad|encendid|apagad|programad|puest|guardad|cread|cancelad|borrad|avisad|localizad|ubicad|'
++  + 'activad|agendad|anadid|reservad|cambiad|movid|quitad)[oa]s?';
++const FINGE = [
++  '\\b(?:he|hemos) ' + HECHO + '\\b', '\\bacabo de [a-z]+r', '\\b(?:ya esta|ya estan|queda|quedan) (?:ya )?' + PARTICIPIO + '\\b',
++  '\\b(?:esta|estan) (?!encendid|apagad)' + PARTICIPIO + '\\b',
++  '^(?:ya )?(?:hecho|listo|' + PARTICIPIO + ')\\b',
++  '^(?!.*\\besta)(?:\\S+ ){1,4}' + PARTICIPIO + '$',
++  '\\b(?:lo|la|los|las) (?:tengo|encuentro|ubico|veo|localizo)\\b', '\\btengo (?:localizad|ubicad|aqui)',
++  '\\b(?:el|la|ese|esa|su) (?:grupo|chat|contacto|conversacion)\\b.{0,60}\\b(?:esta|existe|aparece|figura|sale)\\b',
++  '\\bno (?:lo |la |le |me )?(?:encuentro|aparece|sale|consta|figura|localizo|ubico)\\b',
++  '\\bno hay nadie\\b', '\\bse (?:ve|ven|oye)\\b', '\\bhay alguien\\b',
++  '^(?:busco|miro|compruebo|encontre|acabo de)\\b',
++  // Lo que promete sin haberlo dejado puesto: «se lo recuerdo mañana», «lo busco».
++  '\\b(?:se lo|se la|le|lo|la) (?:recuerdo|recordare|aviso|avisare|apunto|apuntare|anoto|mando|mandare|envio|enviare|pongo|pondre|busco|miro|compruebo|'
++  + 'enciendo|apago|abro|cierro|programo|guardo)\\b',
++].map((x) => new RegExp(x));
++// Estas líneas las cumple la llamada: «Lo busco, señor» con `📖 LEER: internet` es verdad.
++const LA_LLAMADA = /^\s*(?:📖|🎙|🔊|⏳|📞)/mu;
++const CONFIRMAR = /^\s*✅\s*CONFIRMAR:\s*(\S+).*$/gmu;      // solo para replace: con /g, test() recuerda
++const PIDE_CONFIRMAR = /✅\s*CONFIRMAR:/u;
++
++const voz = (texto) => { const m = /VOICE_RESPONSE:\s*([^\n]*)/.exec(texto); return (m ? m[1] : String(texto || '')).trim(); };
++
++// Todo lo que escribe menos las marcas: a veces lo inventado va fuera de la línea de voz.
++const escrito = (texto) => String(texto || '').split('\n').filter((l) => !/^\s*(?:✅|📖|🎙|🔊|⏳|📞|🎭|🎯)/u.test(l))
++  .map((l) => l.replace(/^.*?VOICE_RESPONSE:/, '').trim()).filter(Boolean).join('. ');
++const llano = (t) => String(t || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
++
++/** ¿Dice haber encontrado, mirado o hecho algo? Solo tiene sentido sin herramientas en el turno. */
++function finge(texto) {
++  if (LA_LLAMADA.test(texto)) return false;
++  return llano(escrito(texto).replace(/¿[^?]*\?/g, ' ')).split(/[.;:!]+/)
++    .map((f) => f.replace(/^[\s¡,]*(?:(?:si|claro|por supuesto|de acuerdo|perfecto|muy bien|vale|senor),? ?)*[\s,]*/, ' ').trim())
++    .some((f) => FINGE.some((x) => x.test(f)));
++}
++
++// Lo que a veces sí está en el contexto («hoy no le queda nada», «la luz está encendida») y a veces
++// no lo ha mirado nadie. Se le pregunta una vez; si lo repite, se le cree.
++const DUDA = [
++  '\\bno (?:le |me |lo )?(?:tengo|tiene|hay|queda|consta) (?:nada|ningun|constancia|apuntad)', '\\bno (?:se|dispongo|tengo acceso)\\b',
++  '\\b(?:esta|estan) (?:encendid|apagad|abiert|cerrad|libre|vaci)', '\\btiene (?:el dia |la tarde |la manana )?libre\\b',
++].map((x) => new RegExp(x));
++const OFRECE_MIRAR = /¿[^?]*\b(?:busque|mire|compruebe|consulte|revise)\b[^?]*\?/i;
++const duda = (texto) => !LA_LLAMADA.test(texto) && (OFRECE_MIRAR.test(escrito(texto)) || DUDA.some((x) => x.test(llano(escrito(texto)))));
++
++const UNIDADES = ['cero', 'uno', 'dos', 'tres', 'cuatro', 'cinco', 'seis', 'siete', 'ocho', 'nueve', 'diez', 'once', 'doce', 'trece', 'catorce', 'quince',
++  'dieciseis', 'diecisiete', 'dieciocho', 'diecinueve', 'veinte', 'veintiuno', 'veintidos', 'veintitres', 'veinticuatro', 'veinticinco', 'veintiseis',
++  'veintisiete', 'veintiocho', 'veintinueve'];
++const DECENAS = { treinta: 30, cuarenta: 40, cincuenta: 50, sesenta: 60, setenta: 70, ochenta: 80, noventa: 90 };
++/** Las cifras de un texto, también las escritas con letra. «9:00» es 9; «uno» no cuenta: casi nunca es un número. */
++function cifras(texto) {
++  const t = llano(texto).replace(new RegExp('\\b(' + Object.keys(DECENAS).join('|') + ')(?: y (' + UNIDADES.slice(1, 10).join('|') + '))?\\b', 'g'),
++    (_, d, u) => DECENAS[d] + (u ? UNIDADES.indexOf(u) : 0))
++    .replace(/\b[a-z]{3,}\b/g, (p) => (UNIDADES.indexOf(p) > 1 ? UNIDADES.indexOf(p) : p));
++  return new Set((t.match(/\d+/g) || []).map(Number));
++}
++
++/**
++ * Los datos que da y no salen de ningún sitio: cifras y nombres propios que no están en `sabido` (el
++ * contexto, lo que ha dicho él y lo que han contestado las herramientas). Visto el 2027-01-01: a «¿qué
++ * tengo el viernes?» contestó «Física a las 8:00, Redes a las 9:30…» sin abrir la agenda.
++ */
++function sinApoyo(texto, sabido) {
++  // «Tiene libre todo el día»: solo si el contexto habla de eso.
++  const dice = escrito(texto).replace(/¿[^?]*\?/g, '. ');
++  const conocidas = cifras(sabido), base = llano(sabido);
++  for (const n of [...conocidas]) if (n < 24) conocidas.add((n + 12) % 24);      // las 18 son las seis, y al revés
++  // «Tiene dos cosas»: contarlas no es un dato nuevo. «A las dos», sí.
++  const nuevos = [...cifras(dice.replace(/(?<!\blas |[:.,\d])\b(?:dos|tres|cuatro|cinco|seis|[2-6])\b(?! y |[:.,]?\d)/gi, ''))].filter((n) => n > 1 && !conocidas.has(n)).map(String);
++  if (/\b(?:libre|nada apuntad|no (?:le )?(?:tiene|queda|hay) nada)/.test(llano(dice)) && !/\b(?:libre|nada|ningun|sin tareas)/.test(base)) nuevos.push('nada');
++  // Mayúscula en medio de una frase: un nombre.
++  for (const m of dice.matchAll(/(?<=[\p{L}\p{N},;]\s+[«"“]?)\p{Lu}[\p{L}]{2,}/gu)) if (!base.includes(llano(m[0])) && !/^(?:Mikel|Jarvis|Claude|Señor)$/.test(m[0])) nuevos.push(m[0]);
++  return nuevos;
++}
++
++/**
++ * ¿Casi nada de lo que dice sale de lo que sabe? «En la sala no hay nadie, solo el sofá y la mesa», sin
++ * mirar la cámara: ni cifras ni nombres. Lo corto («A su servicio, señor.») es cortesía.
++ */
++function deOidas(texto, sabido) {
++  const base = llano(sabido);
++  const largas = (llano(escrito(texto).replace(/¿[^?]*\?/g, ' ')).match(/[a-zñ]{4,}/g) || []).filter((p) => !/^(?:senor|para|pero|como|esta|este|esto|todo|nada|usted)$/.test(p));
++  return largas.length >= 4 && largas.filter((p) => !base.includes(p.slice(0, 5))).length > largas.length / 2;
++}
++
++/**
++ * La respuesta con la confirmación en su sitio: la que ha devuelto una herramienta en este turno, y
++ * ninguna otra. La pregunta la hace la llamada, una y corta: él dice «De acuerdo.» salvo que además
++ * haya mirado algo que le preguntaban (`algoMas`), y nunca que ya está hecho.
++ */
++function conConfirmacion(texto, propuestas, algoMas = false) {
++  let hay = false;
++  let t = String(texto || '').replace(CONFIRMAR, (l, id) => { const si = !hay && propuestas.includes(id); hay = hay || si; return si ? l.trim() : ''; })
++    .replace(/\n{2,}/g, '\n').trim();
++  if (!propuestas.length) return t;
++  if (!hay) t += '\n✅ CONFIRMAR: ' + propuestas[propuestas.length - 1];
++  if (!algoMas || finge(t) || !voz(t)) t = '🗣️ VOICE_RESPONSE: De acuerdo.\n' + t.split('\n').filter((l) => /^\s*✅/u.test(l)).join('\n');
++  return t;
++}
++
++const AVISO_FINGE = '[Eso no se lo he dicho: no has usado ninguna herramienta en esta frase, así que ni lo has mirado ni está hecho. Llama ahora a la '
++  + 'que toca y contéstale con lo que salga. Si te falta la herramienta, `pasar_al_companero`.]';
++const AVISO_DUDA = '[Eso aún no se lo he dicho: no has usado ninguna herramienta en esta frase. Si está en el contexto del principio o no hay nada que mirar, '
++  + 'repite la respuesta igual. Si no, míralo ahora tú con su herramienta, sin preguntarle.]';
++
++// ── Un turno ──────────────────────────────────────────────────────────────────────
++
++/** Una vuelta al modelo, leída según llega. Lanza si no empieza en `primeroMs` o no acaba en `topeMs`. */
++async function completar(messages, tools, { signal, primeroMs, topeMs, obliga = false }) {
++  const control = new AbortController();
++  const cortar = (porque) => () => control.abort(new Error(porque));
++  const alColgar = cortar('ha colgado');
++  if (signal) { if (signal.aborted) alColgar(); else signal.addEventListener('abort', alColgar, { once: true }); }
++  const primero = setTimeout(() => { atascado = Date.now() + DESCANSO_MS; cortar('Qwen no empieza en ' + primeroMs + ' ms')(); }, primeroMs);
++  const tope = setTimeout(cortar('Qwen no acaba a tiempo'), Math.max(1, topeMs));
++  try {
++    const r = await pedir('/v1/chat/completions', { cuerpo: peticion(messages, tools, { stream: true, ...(obliga ? { tool_choice: 'required' } : {}) }), signal: control.signal });
++    if (!r.ok) throw new Error('Qwen contestó HTTP ' + r.status);
++    let buffer = '', texto = '', fin = '';
++    const usos = [];
++    const lector = new TextDecoder();
++    for await (const trozo of r.body) {
++      buffer += lector.decode(trozo, { stream: true });
++      let i;
++      while ((i = buffer.indexOf('\n')) >= 0) {
++        const linea = buffer.slice(0, i).trim();
++        buffer = buffer.slice(i + 1);
++        if (!linea.startsWith('data:') || linea === 'data: [DONE]') continue;
++        const d = JSON.parse(linea.slice(5));
++        if (d.error) throw new Error('Qwen: ' + String(d.error.message || d.error).slice(0, 200));
++        const c = (d.choices || [])[0];
++        if (!c) continue;
++        const delta = c.delta || {};
++        if (delta.content || delta.tool_calls) clearTimeout(primero);
++        texto += delta.content || '';
++        for (const t of delta.tool_calls || []) {
++          const u = usos[t.index || 0] || (usos[t.index || 0] = { id: '', type: 'function', function: { name: '', arguments: '' } });
++          if (t.id) u.id = t.id;
++          u.function.name += (t.function || {}).name || '';
++          u.function.arguments += (t.function || {}).arguments || '';
++        }
++        fin = c.finish_reason || fin;
++      }
++    }
++    if (!fin) throw new Error('Qwen se cortó a medias');
++    return { texto: texto.trim(), usos: usos.filter(Boolean).map((u, i) => ({ ...u, id: u.id || 'u' + i })) };
++  } catch (e) {
++    throw control.signal.aborted ? control.signal.reason : e;
++  } finally {
++    clearTimeout(primero);
++    clearTimeout(tope);
++    if (signal) signal.removeEventListener('abort', alColgar);
++  }
++}
++
++// Solo sirven para sacar un id: no son algo que él haya preguntado.
++const BUSCAN = new Set(['whatsapp_chats', 'casa_dispositivos', 'casa_leer', 'agenda', 'mis_recordatorios', 'mis_alarmas', 'whatsapp_programados',
++  'jellyfin_buscar', 'pelis_buscar', 'ideas', 'huecos_libres']);
++
++// El backend no las declara de solo lectura porque traen texto de otros, pero no cambian nada.
++const LEEN_AJENO = ['vida_buscar', 'whatsapp_leer'];
++
++/** El id de lo que una herramienta ha dejado por confirmar, o ''. */
++function porConfirmar(contenido) {
++  let datos;
++  try { datos = JSON.parse(contenido); } catch { return ''; }
++  return (/^✅ CONFIRMAR: (\S+)$/u.exec((datos && datos.linea_para_la_llamada) || '') || [])[1] || '';
++}
++
++/**
++ * El turno entero. `hilo` es la conversación de esta llamada con Qwen (sin el sistema) y solo crece
++ * por el final, que es lo que mantiene caliente la ranura; si el turno falla, vuelve a como estaba.
++ * Devuelve { texto, usadas }. Lanza con `hecho: true` si no se puede repetir con otro.
++ */
++async function turno({ hilo, mensaje, mcp, hasta, signal }) {
++  if (!activo()) throw new Error('Qwen no está configurado');
++  if (!prefijo) throw new Error('Qwen aún no tiene su prefijo');
++  if (!mcp) throw new Error('sin el MCP de la llamada');
++  if (Date.now() < atascado) throw new Error('Qwen no empezaba hace un momento');
++  if (!contesta && !enUso) throw new Error('jacobo no contestaba hace un momento');
++  // Volver a dejar el prefijo tras una llamada es menos de un segundo; leerlo de cero, no se espera.
++  for (const t0 = Date.now(); (enUso || calentando) && Date.now() - t0 < LIBRE_MS;) await new Promise((r) => setTimeout(r, 50));
++  if (enUso || calentando) throw new Error('Qwen está ocupado con otro turno');
++  enUso++;
++  const largo = hilo.length;
++  const cambiadas = [], propuestas = [];
++  let empezado = false, bien = false;
++  const p = prefijo;
++  try {
++    const estado = await ranuras();
++    if (estado.mia.ocupada) throw new Error('la ranura de Qwen está ocupada');
++    if (estado.mia.tarea !== nuestra || firmaCaliente !== p.firma) throw new Error('Qwen está frío');
++    const limite = Math.min(hasta || Infinity, Date.now() + TOPE_MS);
++    const sesion = await mcpAbrir(mcp, AbortSignal.timeout(2000));
++    const usadas = [], pedidas = new Map();
++    let corregido = false, obliga = false, repetidas = 0;
++    hilo.push({ role: 'user', content: mensaje });
++    for (let vuelta = 0; vuelta < MAX_VUELTAS; vuelta++) {
++      empezado = true;
++      const r = await completar([{ role: 'system', content: p.sistema }, ...hilo], p.tools, { signal, primeroMs: PRIMERO_MS, topeMs: limite - Date.now(), obliga });
++      obliga = false;
++      hilo.push({ role: 'assistant', content: r.texto, ...(r.usos.length ? { tool_calls: r.usos } : {}) });
++      if (!r.usos.length) {
++        if (!r.texto) throw new Error('Qwen no dijo nada');
++        if (/\b(?:the user|I should|I found)\b/.test(r.texto)) throw new Error('Qwen se ha puesto a pensar en voz alta');
++        if (!usadas.length) {
++          const sabido = hilo.filter((m) => m.role !== 'assistant').map((m) => m.content).join('\n');
++          const inventado = sinApoyo(r.texto, sabido);
++          const firme = finge(r.texto) || PIDE_CONFIRMAR.test(r.texto) || inventado.length > 0;
++          if (!corregido && (firme || duda(r.texto) || (!LA_LLAMADA.test(r.texto) && deOidas(r.texto, sabido)))) {
++            console.warn('[QWEN] FRENO: ' + (inventado.length ? 'da datos que no salen de ningún sitio (' + inventado.join(', ') + ')' : firme ? 'dice haberlo hecho sin usar nada' : 'no ha mirado')
++              + ': «' + r.texto.replace(/\s+/g, ' ').slice(0, 200) + '»');
++            corregido = true;
++            // Sin nada hecho antes en la llamada no hay otra salida: la vuelta siguiente tiene que ser una herramienta.
++            obliga = firme && !hilo.slice(0, largo).some((m) => m.role === 'tool');
++            hilo.push({ role: 'user', content: firme ? AVISO_FINGE : AVISO_DUDA });
++            continue;
++          }
++          // Puede referirse a algo que sí hizo antes en la llamada: a la segunda se le cree solo entonces.
++          if (firme && (inventado.length || PIDE_CONFIRMAR.test(r.texto) || !hilo.slice(0, largo).some((m) => m.role === 'tool'))) {
++            throw new Error('Qwen insiste en algo que no ha mirado ni hecho');
++          }
++        }
++        bien = true;
++        return { texto: conConfirmacion(r.texto, propuestas, !usadas.every((n) => BUSCAN.has(n) || !p.leen.has(n))), usadas };
++      }
++      let corto = null;
++      for (const u of r.usos) {
++        const nombre = u.function.name;
++        // El RUNBOOK nombra herramientas que él no ve: pedirlas es pasárselo a quien las tiene.
++        if (nombre === PASAR || !p.tools.some((t) => t.function.name === nombre)) {
++          throw new Error('Qwen se lo pasa a quien tiene más herramientas (' + nombre + ')');
++        }
++        if (signal && signal.aborted) throw new Error('ha colgado');
++        // Lo que ya ha pedido en esta frase no se hace dos veces. Visto el 2027-01-01: sin `casa_cuando`,
++        // miraba la lavadora una y otra vez hasta agotar el tope.
++        const igual = nombre + ' ' + u.function.arguments;
++        if (pedidas.has(igual)) {
++          if (++repetidas > 1) throw new Error('Qwen repite ' + nombre + ': no sale de ahí');
++          hilo.push({ role: 'tool', tool_call_id: u.id, content: '[Ya lo habías pedido en esta frase y es esto. No lo repitas: contesta con ello.] ' + pedidas.get(igual) });
++          continue;
++        }
++        let contenido;
++        let args = null;
++        try { args = JSON.parse(u.function.arguments || '{}'); } catch { /* se le dice */ }
++        if (!args || typeof args !== 'object') contenido = 'Los argumentos no eran JSON: repítela bien.';
++        else {
++          if (!p.leen.has(nombre)) cambiadas.push(nombre);      // antes de llamarla: si se corta, quizá ya esté hecho
++          const ms = Math.max(1, Math.min(20000, (hasta || Infinity) - Date.now()));
++          const { datos } = await mcpPedir(mcp, 'tools/call', { name: nombre, arguments: args }, { sesion,
++            signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(ms)]) : AbortSignal.timeout(ms) });
++          contenido = datos.error ? 'Error: ' + datos.error.message : atajo.textoDe((datos.result || {}).content);
++          usadas.push(nombre);
++          const id = porConfirmar(contenido);
++          if (id) propuestas.push(id);
++          if (!datos.error && atajo.activo() && r.usos.length === 1) corto = atajo.respuestaDe(contenido);
++        }
++        contenido = contenido.slice(0, MAX_RESULTADO);
++        pedidas.set(igual, contenido);
++        hilo.push({ role: 'tool', tool_call_id: u.id, content: contenido });
++      }
++      // Parche 61: la respuesta ya se sabe. Salvo que antes haya mirado algo que él preguntó y
++      // que con el atajo no se diría («¿cuándo es el cumple de Ane? Y mándale…»).
++      if (corto && usadas.slice(0, -1).every((n) => BUSCAN.has(n))) {
++        hilo.push({ role: 'assistant', content: corto });
++        bien = true;
++        return { texto: corto, usadas };
++      }
++    }
++    throw new Error('Qwen no acaba: ' + MAX_VUELTAS + ' vueltas');
++  } catch (e) {
++    // Lo propuesto no está hecho y ya se puede preguntar. Lo demás que cambie algo no se repite con otro.
++    if (propuestas.length && !(signal && signal.aborted)) return { texto: conConfirmacion('🗣️ VOICE_RESPONSE: De acuerdo.', propuestas), usadas: cambiadas };
++    throw Object.assign(e, { hecho: cambiadas.length > 0 });
++  } finally {
++    if (!bien) hilo.length = largo;
++    if (hilo.length > MAX_MENSAJES) hilo.length = 0;       // el siguiente empieza con lo hablado, como si fuera nuevo
++    // La tarea de la ranura es ahora la nuestra; lo último es saber cuál, sin hacerle esperar.
++    if (empezado) marcar(p.firma).finally(() => { enUso--; });
++    else enUso--;
++  }
++}
++
++/** Claude no puede y Qwen estaba frío: que esté listo para la frase siguiente, sin esperar a la ronda. */
++function preparar() {
++  if (activo() && fuentes) vigilar(true);
++}
++
++/** Al colgar se deja la ranura otra vez en el prefijo, sin la conversación. */
++function soltar() {
++  if (activo() && prefijo && !enUso && nuestra !== null) {
++    ranuras(3000).then((e) => { if (e.mia.tarea === nuestra && !e.mia.ocupada && !enUso) return calentar('ha colgado'); }).catch(() => {});
++  }
++}
++
++module.exports = { activo, empezar, turno, preparar, soltar, finge, duda, sinApoyo, deOidas, conConfirmacion, recortar, toca, DE_SERIE,
++  _poner: (x) => { ({ nuestra = nuestra, firmaCaliente = firmaCaliente, prefijo = prefijo } = x); } };
+diff --git a/claude-api-server/test/parche67.test.js b/claude-api-server/test/parche67.test.js
+new file mode 100644
+index 0000000..8f60dcb
+--- /dev/null
++++ b/claude-api-server/test/parche67.test.js
+@@ -0,0 +1,290 @@
++/**
++ * Parche 67: Qwen, el primer suplente; Codex, el segundo. `node --test test/parche67.test.js` desde
++ * claude-api-server/, en Linux y sin red: Claude, Codex, Qwen y el backend son falsos.
++ */
++'use strict';
++
++const test = require('node:test');
++const assert = require('node:assert');
++const fs = require('node:fs');
++const http = require('node:http');
++const os = require('node:os');
++const path = require('node:path');
++const { spawn } = require('node:child_process');
++const qwen = require('../suplente-qwen');
++
++const RAIZ = path.join(__dirname, '..');
++const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'parche67-'));
++test.after(() => fs.rmSync(dir, { recursive: true, force: true }));
++const V = (t) => '🗣️ VOICE_RESPONSE: ' + t;
++const ID = '11111111-2222-3333-4444-555555555555';
++
++test('finge: lo que solo puede decir quien lo ha mirado o hecho', () => {
++  for (const t of ['El grupo está, señor. ¿Qué quiere que diga?', 'Hecho, señor.', 'Sí, señor, lo tengo.', 'He mirado y no hay nadie.', 'Ya está apuntado.',
++    'No encuentro a nadie con ese nombre.', 'Listo, señor: a las nueve.', 'Se lo recuerdo mañana a las nueve.', 'Sí, el chat de Ane aparece en su lista.',
++    'Señor, luz encendida.', 'Acabo de mandarlo.', 'Lo busco, señor.', 'De acuerdo, apuntado queda.']) assert.ok(qwen.finge(V(t)), t);
++  for (const t of ['Mañana tiene dentista a las diez, señor.', '¿Lo apunto para mañana?', 'A su servicio, señor.', '¿Ha encontrado usted las llaves?',
++    'Está en casa, señor.', 'Hoy no le queda nada en la agenda.', 'Catorce grados y nubes.', 'De nada, señor.', '¿Qué le digo al grupo?']) assert.ok(!qwen.finge(V(t)), t);
++  assert.ok(qwen.finge(V('Un momento, señor.') + '\nEncontré la fiesta del 26.'), 'también fuera de la línea de voz');
++  assert.ok(!qwen.finge(V('Lo busco, señor.') + '\n📖 LEER: internet pregunta=x'), 'eso lo hace la llamada');
++});
++
++test('sinApoyo: cifras y nombres que no están en lo que sabe', () => {
++  const sabe = '[CONTEXTO] Hoy le queda: 18:00 Pádel con Unai. Mañana: 10:00 Dentista; 16:30 Tutoría. 12 grados. [Ahora: viernes, 1 de enero, 21:40] ¿qué tengo?';
++  for (const t of ['Mañana, dentista a las diez y tutoría a las cuatro y media: 16:30.', 'Pádel con Unai a las seis, señor.', 'Doce grados, señor.', 'Son las 21:40.',
++    'Tiene dos cosas, Señor: dentista y tutoría.', 'Tiene 2 citas.', 'A su servicio, señor.', '¿Lo apunto a las nueve, con Ane?']) assert.deepStrictEqual(qwen.sinApoyo(V(t), sabe), [], t);
++  assert.deepStrictEqual(qwen.sinApoyo(V('Tiene Física a las 8:00 y Redes a las 9:30.'), sabe), ['8', 'Física', 'Redes'], 'las 9 son las 21');
++  assert.ok(qwen.sinApoyo(V('Pide una topología en Packet Tracer.'), sabe).length);
++  assert.deepStrictEqual(qwen.sinApoyo(V('Tiene médico a las dos.'), sabe), ['2']);
++  assert.deepStrictEqual(qwen.sinApoyo(V('Tiene médico a las 2:15.'), sabe), ['2', '15']);
++  assert.ok(qwen.sinApoyo(V('Tiene cena a las 21:15; miro lo demás.') + '\n⏳ APARTE: x', sabe).length, 'dejar algo aparte no da permiso');
++  assert.deepStrictEqual(qwen.sinApoyo(V('El viernes tiene libre, señor.'), sabe), ['nada']);
++  assert.deepStrictEqual(qwen.sinApoyo(V('Hoy tiene libre, señor.'), sabe + ' Hoy no le queda nada.'), []);
++  assert.ok(qwen.sinApoyo(V('Calcule veintiséis minutos.'), sabe).length);
++});
++
++test('duda: lo que quizá no ha mirado nadie', () => {
++  for (const t of ['No tiene nada más, señor.', 'No tengo nada apuntado del destino. ¿Quiere que busque en los mensajes?', 'La luz está encendida.']) assert.ok(qwen.duda(V(t)), t);
++  for (const t of ['A su servicio, señor.', '¿Qué le digo?', 'Mañana, dentista a las diez.']) assert.ok(!qwen.duda(V(t)), t);
++});
++
++test('deOidas: casi nada de lo que dice sale de lo que sabe', () => {
++  const sabe = '[CONTEXTO] Mañana: 10:00 Dentista; 16:30 Tutoría. Tiempo: lluvia por la tarde. ¿puedes ver si hay alguien en la sala?';
++  assert.ok(qwen.deOidas(V('En la sala hay un sofá, una lámpara y dos sillas vacías.'), sabe));
++  for (const t of ['Mañana, dentista a las diez y tutoría por la tarde, con lluvia.', 'A su servicio, señor.', 'Buenas noches, señor.']) assert.ok(!qwen.deOidas(V(t), sabe), t);
++});
++
++test('la confirmación es la de la herramienta, y lo que está por confirmar no está hecho', () => {
++  assert.strictEqual(qwen.conConfirmacion(V('De acuerdo.') + '\n✅ CONFIRMAR: garaje', [ID]), V('De acuerdo.') + '\n✅ CONFIRMAR: ' + ID);
++  assert.strictEqual(qwen.conConfirmacion(V('Hecho, señor, enviado.'), [ID], true), V('De acuerdo.') + '\n✅ CONFIRMAR: ' + ID);
++  assert.strictEqual(qwen.conConfirmacion(V('El 3 de marzo.') + '\n✅ CONFIRMAR: ' + ID, [ID], true), V('El 3 de marzo.') + '\n✅ CONFIRMAR: ' + ID);
++  assert.strictEqual(qwen.conConfirmacion(V('Está listo. ¿Se lo envío?'), [ID]), V('De acuerdo.') + '\n✅ CONFIRMAR: ' + ID, 'una sola pregunta, la de la llamada');
++  assert.strictEqual(qwen.conConfirmacion(V('Son las tres.') + '\n✅ CONFIRMAR: x', []), V('Son las tres.'));
++});
++
++test('el catálogo va recortado, en su orden y con a quién pasarle lo demás', () => {
++  const cat = ['clima', 'pelis_limpiar', 'agenda'].map((name) => ({ name, description: 'd', inputSchema: { type: 'object' } }));
++  const nombres = (x) => x.map((t) => t.function.name);
++  assert.deepStrictEqual(nombres(qwen.recortar(cat, '')), ['clima', 'agenda', 'pasar_al_companero']);
++  assert.deepStrictEqual(nombres(qwen.recortar(cat, 'todas')), ['clima', 'pelis_limpiar', 'agenda', 'pasar_al_companero']);
++});
++
++test('cuándo se calienta: al arrancar qwen o cambiar las instrucciones, y nunca en medio de lo de otro', () => {
++  const e = (tarea, mas) => ({ mia: { tarea, ocupada: false }, otras: false, ...mas });
++  qwen._poner({ nuestra: null, prefijo: { firma: 'a' } });
++  assert.strictEqual(qwen.toca(e(7), null), 'arranque');
++  qwen._poner({ nuestra: 7, firmaCaliente: 'a' });
++  assert.strictEqual(qwen.toca(e(7), 7), '');
++  assert.match(qwen.toca(e(-1), 7), /vuelto a arrancar/);
++  assert.strictEqual(qwen.toca(e(9), 7), '', 'otro acaba de usarla: se espera una ronda');
++  assert.match(qwen.toca(e(9), 9), /otro/);
++  assert.strictEqual(qwen.toca(e(9, { otras: true }), 9), '', 'con alguien trabajando, no');
++  qwen._poner({ prefijo: { firma: 'b' } });
++  assert.match(qwen.toca(e(7), 7), /RUNBOOK/);
++  qwen._poner({ nuestra: null, firmaCaliente: '', prefijo: null });
++});
++
++const escuchar = (atender) => new Promise((bien) => {
++  const s = http.createServer((req, res) => {
++    let b = '';
++    req.on('data', (d) => { b += d; }).on('end', () => atender(req, res, b ? JSON.parse(b) : {}));
++  }).listen(0, '127.0.0.1', () => bien({ url: 'http://127.0.0.1:' + s.address().port, cerrar: () => { s.closeAllConnections(); s.close(); } }));
++});
++const json = (res, x, estado = 200) => { res.writeHead(estado, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(x)); };
++
++/** Un puente con todo falso. `piensa(mensajes, n)` es Qwen: { texto } | { usa: [nombre, args] } | 'cuelga' | 'muere'. */
++async function conPuente(nombre, { piensa, entorno = {}, ranura = {}, sinQwen = false }, hacer) {
++  const casa = path.join(dir, nombre), cwd = path.join(casa, 'trabajo');
++  fs.mkdirSync(cwd, { recursive: true });
++  const v = { qwen: [], mcp: [], codex: [], calentado: 0, tarea: 100, ocupada: false, ...ranura };
++  const q = await escuchar((req, res, b) => {
++    if (req.url === '/slots') return json(res, [0, 1, 2].map((id) => ({ id, id_task: id === 2 ? v.tarea : 5, state: id === 2 && v.ocupada ? 1 : 0 })));
++    v.tarea++;
++    if (!b.stream) { v.calentado++; v.calienta = b; return json(res, { usage: { prompt_tokens: 10 }, timings: { prompt_n: 10 } }); }
++    v.qwen.push(b);
++    const r = piensa(b.messages, v.qwen.length);
++    if (r === 'cuelga') return undefined;
++    if (r === 'muere') return res.destroy();
++    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
++    const di = (delta, fin) => res.write('data: ' + JSON.stringify({ choices: [{ delta, finish_reason: fin || null }] }) + '\n\n');
++    if (r.usa) {
++      di({ tool_calls: [{ index: 0, id: 'u', function: { name: r.usa[0], arguments: '' } }] });
++      di({ tool_calls: [{ index: 0, function: { arguments: JSON.stringify(r.usa[1] || {}) } }] });
++    } else di({ content: r.texto });
++    di({}, r.usa ? 'tool_calls' : 'stop');
++    return res.end('data: [DONE]\n\n');
++  });
++  const lee = { readOnlyHint: true };
++  const backend = await escuchar((req, res, b) => {
++    if (!req.url.startsWith('/mcp/')) return json(res, req.url === '/telefono/contexto' ? { texto: 'Está en casa.' } : { ok: true });
++    if (b.method === 'initialize') return json(res, { result: {} });
++    if (b.method === 'tools/list') {
++      return json(res, { result: { tools: [['agenda', lee], ['cumpleanos', lee], ['whatsapp_chats', lee], ['garaje'], ['guardar_idea'], ['pelis_limpiar']]
++        .map(([name, annotations = {}]) => ({ name, description: 'd', inputSchema: { type: 'object' }, annotations })) } });
++    }
++    const n = b.params.name;
++    v.mcp.push({ url: req.url, nombre: n, args: b.params.arguments, auth: req.headers.authorization });
++    const propone = { ok: true, linea_para_la_llamada: '✅ CONFIRMAR: ' + ID, atajo: { decir: 'De acuerdo.', confirmar: ID } };
++    const dice = { garaje: propone, whatsapp_chats: { resultados: ['Remo'] }, cumpleanos: { cuando: '3 de marzo' } }[n] || { ok: true };
++    return json(res, { result: { content: [{ type: 'text', text: JSON.stringify(dice) }] } });
++  });
++  const visto = path.join(casa, 'codex.jsonl');
++  const guion = (f, cuerpo) => { fs.writeFileSync(path.join(casa, f), `#!${process.execPath}\nconst di = (x) => console.log(JSON.stringify(x));\n${cuerpo}`, { mode: 0o755 }); return path.join(casa, f); };
++  const claude = guion('claude', `let buf = ''; process.stdin.on('data', (d) => { buf += d; let i;
++  while ((i = buf.indexOf('\\n')) >= 0) { const l = JSON.parse(buf.slice(0, i)); buf = buf.slice(i + 1); if (l.type === 'control_request') continue;
++    const bien = String(l.message.content).split('[Ahora:').pop().includes('<claude>');
++    di({ type: 'system', subtype: 'init' }); di({ type: 'result', is_error: !bien, session_id: 's', result: bien ? '${V('Soy Claude.')}' : "You've hit your 5-hour limit · resets 3pm" }); } });
++process.stdin.on('end', () => process.exit(0));`);
++  const codex = guion('codex', `if (process.argv[2] === 'features') { console.log('shell_tool stable true\\nunified_exec stable true'); process.exit(0); }
++let e = ''; process.stdin.on('data', (d) => { e += d; }).on('end', () => { require('fs').appendFileSync(${JSON.stringify(visto)}, JSON.stringify(e) + '\\n');
++  di({ type: 'item.completed', item: { type: 'agent_message', text: '${V('Soy Codex.')}' } }); di({ type: 'turn.completed' }); });`);
++  fs.writeFileSync(path.join(cwd, 'CLAUDE.md'), 'runbook');
++  fs.writeFileSync(path.join(cwd, '.mcp.json'), JSON.stringify({ mcpServers: { j: { type: 'http', url: 'https://x/mcp/telefono', headers: { Authorization: 'Bearer de-mentira' } } } }));
++  // La dirección y la clave, del fichero del backend, como en caja.
++  fs.mkdirSync(path.join(casa, 'stack'));
++  fs.writeFileSync(path.join(casa, 'stack', 'backend.env'), sinQwen ? '' : `OTRA=1\nJACOBO_URL=${q.url}/v1\nJACOBO_CLAVE="k"\n`);
++  const registro = path.join(casa, 'log');
++  const fd = fs.openSync(registro, 'a');
++  const puerto = await new Promise((r) => { const s = http.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
++  const p = spawn(process.execPath, [path.join(RAIZ, 'server.js')], { cwd, stdio: ['ignore', fd, fd], env: { ...process.env, HOME: casa, PORT: String(puerto), HOST: '127.0.0.1',
++    CONTEXTO_URL: backend.url, CONTEXTO_TOKEN: '', BITACORA_PATH: path.join(cwd, 'b.json'), CODEX_BIN: codex, CLAUDE_BIN: claude, RESPALDO_AVISO: '0',
++    RESPALDO_QWEN_VIGILA_MS: '150', RESPALDO_QWEN_PRIMERO_MS: '1500', RESPALDO_QWEN_ESTADO_MS: '2000', RESPALDO_QWEN_LIBRE_MS: '3000', ...entorno } });
++  const url = 'http://127.0.0.1:' + puerto;
++  const hasta = async (f) => { for (let i = 0; i < 100 && !f(); i++) await new Promise((r) => setTimeout(r, 40)); };
++  const post = async (ruta, b) => (await fetch(url + ruta, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b) })).json();
++  try {
++    await hasta(() => /Ready to receive/.test(fs.readFileSync(registro, 'utf8')));
++    if (!sinQwen && !v.ocupada) { await hasta(() => v.calentado); await hasta(() => /prefijo caliente/.test(fs.readFileSync(registro, 'utf8'))); }
++    await hacer(async (prompt, callId = 'c1') => (await post('/ask', { prompt, callId })).response, v, hasta, () => post('/end-session', { callId: 'c1' }));
++  } finally {
++    p.kill('SIGTERM');
++    q.cerrar();
++    backend.cerrar();
++    fs.closeSync(fd);
++  }
++  v.codex = fs.existsSync(visto) ? fs.readFileSync(visto, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : [];
++  v.log = fs.readFileSync(registro, 'utf8');
++  return v;
++}
++const ultimo = (m) => m[m.length - 1];
++
++test('en caliente contesta Qwen: el MCP de la llamada, el hilo solo crece y nunca en la ranura del chat', async () => {
++  const v = await conPuente('bien', { piensa: (m) => (ultimo(m).role === 'tool' ? { texto: V('Nada hoy, señor.') } : { usa: ['agenda', { dias: 1 }] }) }, async (decir) => {
++    assert.match(await decir('<claude> buenas'), /Soy Claude/);
++    assert.strictEqual(await decir('¿qué tengo hoy?'), V('Nada hoy, señor.'));
++    assert.match(await decir('<claude> ya estás'), /Soy Claude/);
++    assert.strictEqual(await decir('¿y mañana?'), V('Nada hoy, señor.'));
++  });
++  assert.strictEqual(v.codex.length, 0);
++  assert.deepStrictEqual(v.mcp[0], { url: '/mcp/telefono?llamada=c1', nombre: 'agenda', args: { dias: 1 }, auth: 'Bearer de-mentira' });
++  const [a, , c, d] = v.qwen;
++  assert.match(a.messages[1].content, /Está en casa[\s\S]*Él: <claude> buenas[\s\S]*¿qué tengo hoy\?/);
++  assert.deepStrictEqual(d.messages.slice(0, c.messages.length), c.messages);
++  assert.deepStrictEqual(c.messages.slice(0, a.messages.length), a.messages, 'lo de antes no se toca: la ranura sigue caliente');
++  assert.match(ultimo(c.messages).content, /Él: <claude> ya estás/);
++  assert.match(ultimo(c.messages).content, new RegExp('\\[Hoy es ' + new Date().getFullYear() + '-'), 'con el año');
++  assert.doesNotMatch(ultimo(c.messages).content, /Está en casa|buenas/, 'lo que ya sabe no se repite');
++  for (const b of [v.calienta, ...v.qwen]) assert.strictEqual(b.id_slot, 2);
++  assert.deepStrictEqual(v.calienta.tools, a.tools);
++  assert.strictEqual(v.calienta.messages[0].content, a.messages[0].content, 'se calienta justo lo que luego se pide');
++  assert.ok(!v.log.includes('de-mentira'));
++});
++
++test('al proponer, el atajo; y si además preguntaba algo, se contesta', async () => {
++  await conPuente('propone', { piensa: () => ({ usa: ['garaje', {}] }) }, async (decir, v) => {
++    assert.strictEqual(await decir('abre el garaje'), V('De acuerdo.') + '\n✅ CONFIRMAR: ' + ID);
++    assert.strictEqual(v.qwen.length, 1);
++  });
++  await conPuente('pregunta', { piensa: (m, n) => [{ usa: ['cumpleanos'] }, { usa: ['garaje'] }, { texto: V('El 3 de marzo.') }][n - 1] }, async (decir) => {
++    assert.strictEqual(await decir('¿cuándo es el cumple de Ane? Y abre el garaje'), V('El 3 de marzo.') + '\n✅ CONFIRMAR: ' + ID);
++  });
++});
++
++test('si dice haberlo mirado sin mirar, se le corrige; si insiste, lo hace Codex', async () => {
++  const v = await conPuente('finge', { piensa: (m, n) => [{ texto: V('El grupo está, señor.') }, { usa: ['whatsapp_chats'] }, { texto: V('Es «Remo», señor.') }][n - 1] }, async (decir) => {
++    assert.strictEqual(await decir('¿ubicas el grupo de remo?'), V('Es «Remo», señor.'));
++  });
++  assert.match(ultimo(v.qwen[1].messages).content, /no has usado ninguna herramienta/);
++  assert.deepStrictEqual(v.qwen.map((b) => b.tool_choice), [undefined, 'required', undefined], 'y no se le deja otra salida');
++  const w = await conPuente('insiste', { piensa: () => ({ texto: V('De acuerdo.') + '\n✅ CONFIRMAR: garaje' }) }, async (decir) => {
++    assert.strictEqual(await decir('abre el garaje'), V('Soy Codex.'));
++  });
++  assert.strictEqual(w.qwen.length, 2);
++});
++
++test('si da datos de ningún sitio, no se dicen; si duda y lo repite, sí', async () => {
++  const v = await conPuente('datos', { piensa: () => ({ texto: V('Tiene Física a las 8:00, señor.') }) }, async (decir) => {
++    assert.strictEqual(await decir('¿qué tengo el viernes?'), V('Soy Codex.'));
++  });
++  assert.match(v.log, /FRENO: da datos que no salen de ningún sitio \(8, Física\)/);
++  const w = await conPuente('duda', { piensa: () => ({ texto: V('La luz está encendida, señor.') }) }, async (decir) => {
++    assert.strictEqual(await decir('¿la luz?'), V('La luz está encendida, señor.'));
++  });
++  assert.match(ultimo(w.qwen[1].messages).content, /repite la respuesta igual/);
++});
++
++test('lo que hizo en una frase anterior sí lo puede decir', async () => {
++  const a = await conPuente('antes', { piensa: (m, n) => [{ usa: ['guardar_idea'] }, { texto: V('Apuntada, señor.') }][n - 1] || { texto: V('Sí, ya está apuntada.') } }, async (decir) => {
++    assert.strictEqual(await decir('apunta una idea'), V('Apuntada, señor.'));
++    assert.strictEqual(await decir('¿la has apuntado?'), V('Sí, ya está apuntada.'));
++  });
++  assert.ok(a.qwen.every((b) => !b.tool_choice));
++});
++
++test('frío, ocupado, callado, sin la herramienta o para pensar: Codex, y pronto', async () => {
++  const rapido = async (decir, frase = 'hola') => { const t0 = Date.now(); assert.strictEqual(await decir(frase), V('Soy Codex.')); return Date.now() - t0; };
++  const nada = () => ({ texto: V('no debería') });
++  let v = await conPuente('ocupado', { piensa: nada, ranura: { ocupada: true } }, async (decir) => { assert.ok(await rapido(decir) < 2500); });
++  assert.strictEqual(v.qwen.length + v.calentado, 0, 'ni se le pregunta ni se calienta encima de otro');
++  v = await conPuente('frio', { piensa: () => ({ texto: V('Ya estoy.') }), entorno: { RESPALDO_QWEN_VIGILA_MS: '60000' } }, async (decir, x, hasta) => {
++    x.tarea += 50;                       // otro ha entrado en la ranura
++    await rapido(decir);
++    await hasta(() => x.calentado === 2);      // y se calienta para la siguiente, sin esperar a la ronda
++    await new Promise((r) => setTimeout(r, 100));
++    assert.strictEqual(await decir('¿y ahora?'), V('Ya estoy.'));
++  });
++  assert.match(ultimo(v.qwen[0].messages).content, /Soy Codex/, 'sabe lo que contestó el otro');
++  await conPuente('callado', { piensa: () => 'cuelga' }, async (decir, x) => {
++    assert.ok(await rapido(decir) < 5000);
++    await rapido(decir, '¿y ahora?');
++    assert.strictEqual(x.qwen.length, 1, 'esos segundos se pagan una vez, no en cada frase');
++  });
++  await conPuente('pasa', { piensa: () => ({ usa: ['pasar_al_companero'] }) }, async (decir) => { await rapido(decir); });
++  v = await conPuente('no-la-tiene', { piensa: () => ({ usa: ['pelis_limpiar'] }) }, async (decir) => { await rapido(decir); });
++  assert.strictEqual(v.qwen.length, 1);
++  assert.strictEqual(v.mcp.length, 0);
++  v = await conPuente('vueltas', { piensa: () => ({ usa: ['agenda', { dias: 3 }] }) }, async (decir) => { await rapido(decir); });
++  assert.strictEqual(v.mcp.length, 1, 'lo mismo no se hace dos veces, y a la tercera se pasa');
++  assert.match(ultimo(v.qwen[2].messages).content, /Ya lo habías pedido/);
++  v = await conPuente('pensar', { piensa: nada }, async (decir) => { await rapido(decir, 'piénsalo bien, ¿a qué hora salgo?'); });
++  assert.strictEqual(v.qwen.length, 0);
++  // Apagado: se aprende en la ronda, no en cada frase.
++  v = await conPuente('apagado', { piensa: nada, ranura: { ocupada: true }, entorno: { RESPALDO_QWEN_URL: 'http://127.0.0.1:9/v1' } }, async (decir) => { await rapido(decir); });
++  assert.match(v.log, /Qwen no: (?:jacobo no contest|Qwen aún no)/);
++  v = await conPuente('sin', { piensa: nada, sinQwen: true }, async (decir) => { await rapido(decir); });
++  assert.doesNotMatch(v.log, /\[QWEN\]/, 'sin configurar no se nota');
++});
++
++test('si ya había cambiado algo y se corta, Codex no lo repite; si solo había mirado, sí sigue', async () => {
++  const corta = (h) => (m) => (ultimo(m).role === 'tool' ? 'muere' : { usa: [h] });
++  const v = await conPuente('amedias', { piensa: corta('guardar_idea') }, async (decir) => {
++    assert.match(await decir('apunta una idea'), /quedado a medias/);
++    await decir('¿y eso?');
++  });
++  assert.strictEqual(v.codex.length, 0);
++  assert.match(v.qwen[2].messages[1].content, /quedado a medias/, 'y consta en lo hablado');
++  await conPuente('propuesto', { piensa: (m, n) => [{ usa: ['cumpleanos'] }, { usa: ['garaje'] }][n - 1] || 'muere' }, async (decir) => {
++    assert.strictEqual(await decir('el cumple de Ane, y abre el garaje'), V('De acuerdo.') + '\n✅ CONFIRMAR: ' + ID);
++  });
++  await conPuente('mirando', { piensa: corta('agenda') }, async (decir) => { assert.strictEqual(await decir('¿qué tengo?'), V('Soy Codex.')); });
++});
++
++test('al colgar se deja la ranura en el prefijo', async () => {
++  await conPuente('colgar', { piensa: () => ({ texto: V('Buenas.') }), entorno: { RESPALDO_QWEN_VIGILA_MS: '60000' } }, async (decir, v, hasta, colgar) => {
++    await decir('hola');
++    await new Promise((r) => setTimeout(r, 100));
++    await colgar();
++    assert.strictEqual(await decir('hola otra vez', 'c2'), V('Buenas.'), 'se espera a que acabe de dejarla');
++    assert.strictEqual(v.calentado, 2);
++  });
++});

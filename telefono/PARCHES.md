@@ -2947,6 +2947,100 @@ cd ~/.claude-phone-cli && patch -p1 --dry-run < $P/parche-65.diff && patch -p1 -
 sudo systemctl restart claude-phone-api
 ```
 
+## El parche 67: Qwen, el primer suplente (2027-01-01)
+
+**Aplicado en caja el 2027-01-01** (`.bak-p67`), encima del 65 (el 66 es de otra rama, `jarvis/telefono-de-cada-cuenta`, y no está en `main`).
+
+Con Claude agotado contestaba Codex, en 3,8-6,7 s. El Qwen4 de jacobo, con las instrucciones ya leídas, lo hace en la mitad.
+Ahora el turno lo intenta Qwen y, si no está listo, no sabe o inventa, Codex. Claude sigue probándose antes en cada frase.
+
+**Los mismos frenos.** `claude-api-server/suplente-qwen.js` es un bucle de herramientas contra el mismo MCP del teléfono, con
+su `?llamada=`: el «sí» y la frontera de lo ajeno los pone el backend. La línea `✅ CONFIRMAR` solo puede ser la que haya
+devuelto una herramienta en ese turno, y lo que está por confirmar nunca se dice como hecho.
+
+**Cuándo pasa a Codex, y sin silencio largo:**
+
+- Antes de preguntarle se mira su ranura (`/slots`, 1,5 s como mucho, y nada si ya se sabe que no contesta): jacobo apagado,
+  ranura ocupada o instrucciones sin leer es Codex al momento. Leerlas de cero son unos 24 s: a eso no se le espera nunca.
+- Si no empieza en 3 s (y entonces no se le pregunta en un minuto: esa espera se paga una vez) o no acaba en 12. Si ya había usado algo que cambia cosas, no se repite con otro: se dice.
+- Si le falta la herramienta (`pasar_al_companero`), si da vueltas a lo mismo, si la frase es «piénsalo bien» (va sin pensar y
+  falla las cuentas) y en los trabajos aparte, que pelearían con la conversación por la ranura.
+
+**El freno contra inventar.** Mira los turnos en los que no ha usado **ninguna** herramienta. Nada de esto se dice tal cual:
+
+- `finge`: dice haber encontrado, mirado, apuntado o hecho algo, lo promete («se lo recuerdo») o escribe un `✅ CONFIRMAR` suyo.
+- `sinApoyo`: da una hora, una cifra o un nombre propio que no está en el contexto ni en lo hablado, o dice que tiene libre sin que
+  nada hable de eso. Hizo falta: con solo lo anterior, a «¿qué tengo el viernes?» contestó «Física a las 8:00, Redes a las 9:30…» sin
+  abrir la agenda, y se inventó el enunciado de una entrega.
+- `duda` y `deOidas`: puede estar en el contexto o no («la luz está encendida», «¿quiere que lo busque?», o casi ninguna palabra sale
+  de lo que sabe). Se le pregunta una vez y, si lo repite, vale.
+
+En los dos primeros, la vuelta siguiente va con `tool_choice: required`: tiene que llamar a una herramienta. Si aun así insiste,
+contesta Codex. Salta en unos 5 de cada 27 turnos y cuesta entre medio segundo y uno. `journalctl … | grep FRENO` enseña lo que paró.
+
+**No cubre** que use una herramienta y cuente mal lo que le ha devuelto, ni algo inventado que no lleve cifras, nombres ni ninguna
+de esas frases y que repita cuando se le pregunta.
+
+**El prefijo caliente.** Instrucciones y catálogo van leídos de antemano en la ranura 2. El puente lo mira cada minuto y lo vuelve
+a leer si `qwen` ha arrancado de nuevo, si cambian el RUNBOOK o el catálogo, o si otro ha usado la ranura (misiones, router o el
+cerebro) y lleva dos rondas quieta. Nunca con alguien trabajando en jacobo, y nunca en la 0, la del chat.
+
+**Lo que ocupa, medido.** Las tres ranuras comparten 98.304 tokens:
+
+| | Tokens | En frío |
+|---|---|---|
+| RUNBOOK y formato de voz | 9.450 | |
+| Catálogo entero (140 herramientas) | 26.700 | |
+| Prefijo entero | 36.200 | 42 s |
+| **Prefijo con el catálogo recortado (62 herramientas)** | **23.700** | **24 s** |
+
+Cuando no caben, PXA le quita la memoria **a la ranura 0, la del chat de Jacobo** (visto en su registro: `reclaimed idle slot prompt
+cache id_slot=0`), que son unos 35.500 tokens; su mensaje siguiente lo relee todo. Con el prefijo entero eso pasaba en cuanto otro
+trabajo pasaba de unos 27.000 tokens; con el recortado, de unos 39.000. Por eso va recortado (`DE_SERIE`), y lo demás lo hace Codex.
+
+**La fecha.** La hora que va delante de cada frase no lleva el año, y Qwen apuntó un aviso para 2026. Los dos suplentes la reciben
+ahora entera.
+
+**Medido con el simulador** (`docs/SIMULADOR.md`, «Medir al suplente»), con un Claude que siempre dice estar agotado, el Qwen y el Codex
+de verdad y los 24 casos:
+
+| | Bien | Turno mediano | p90 | Turnos que acabó Codex |
+|---|---|---|---|---|
+| Qwen sin este freno, catálogo entero (1/1/2027, antes) | 19, 19 y 18 de 24 | 2,1-2,5 s | | |
+| **Este parche, tres pasadas** | **23, 22 y 22 de 24** | **2,4, 2,5 y 2,6 s** | 3,8-4,2 s | 5 de 81 (3, los de «piénsalo bien») |
+| Claude Sonnet 5.6 | 24 y 24 de 24 | 2,5-2,9 s | | |
+| Con otra ranura escribiendo a la vez | 6 de 6 | 3,7 s | 4,6 s | 0 de 6 |
+| Con otra leyendo textos largos | 6 de 6 | 7,5 s, hasta 13,6 | | 4 de 6 |
+| Con jacobo apagado (Codex) | 3 de 3 | 5,4 s | | 3 de 3 |
+
+- Cinco fallos en total. Tres son el mismo y de forma: dice «veintiséis» y el caso busca «26». Los otros dos: mandó un WhatsApp sin buscar
+  antes el chat (queda pendiente del «sí», y el backend comprueba el chat) y, con la
+  cámara diciéndole que había una persona, contó que no había nadie: eso el freno no lo ve.
+- Los segundos son desde que pregunta la llamada hasta la respuesta, sin voz ni oído. El turno más lento fue de 13,9 s: Qwen dio
+  vueltas y luego contestó Codex.
+- Con «llama a Erik», «¿qué pelis puedo borrar?» y «cuando acabe la lavadora, avísame», Qwen no lo resolvió solo y fue Codex, en 7-10 s.
+  Una vez, antes del último ajuste, propuso un WhatsApp en vez de la llamada; la pregunta de confirmación lo habría delatado.
+- Los casos se afinaron con Claude, son pocos y el freno se ajustó mirándolos: fuera de ellos irá algo peor. **Falta una llamada real.**
+- Al aplicarlo, con un agente encadenando peticiones por la ranura 1, Qwen no llegaba a empezar: la 2 es la última en la cola
+  (`PXA_PROMPT_FAIR=0`). En esos ratos contesta Codex. Contra el backend de verdad se probaron dos lecturas (`clima` y
+  `parking_deusto`), bien las dos; en la primera se inventó antes el pronóstico y lo paró el freno.
+
+**Ajustes** (en el servicio; ninguno hace falta): `RESPALDO_QWEN=0` lo apaga, `RESPALDO_QWEN_HERRAMIENTAS` (`todas` o una lista con
+comas), `RESPALDO_QWEN_RANURA` (2), `RESPALDO_QWEN_PRIMERO_MS` (3000), `RESPALDO_QWEN_TOPE_MS` (12000). La dirección y la clave son
+`JACOBO_URL` y `JACOBO_CLAVE`, leídas de `~/stack/backend.env`: no hay otro sitio donde rotarlas. `RESPALDO_CODEX=0` ya solo apaga Codex.
+
+**Tests:** `claude-api-server/test/parche67.test.js` (15; con los demás del puente, 58), en Linux.
+
+```bash
+P=~/stack/Life-Assistant/telefono      # tras el git pull, sin llamadas en curso
+cd ~/.claude-phone-cli && patch -p1 --dry-run < $P/parche-67.diff && patch -p1 -b -z .bak-p67 < $P/parche-67.diff
+sudo systemctl restart claude-phone-api
+journalctl -u claude-phone-api --since today | grep -E 'QWEN|RESPALDO'      # «prefijo caliente (arranque): 23… tokens»
+```
+
+Después, la foto (`telefono/claude-phone/exportar.sh`). Vuelta atrás: `RESPALDO_QWEN=0` en el servicio (queda Codex, como antes), o
+`patch -R -p1` del mismo `.diff` y reiniciar.
+
 ## Parakeet afinado solo en español: medido y DESCARTADO tal cual (2026-12-24)
 
 **Veredicto del banco, a 4 bits y con el código de `veloz`: no se pone.** Oye muchos más síes, pero también
