@@ -55258,10 +55258,8 @@ def _jarvis_turno_bruto(body: JarvisIn, destilar_luego: list):
         mensajes.append({"role": "system", "content": ahora_y_contexto})
         mensajes.append({"role": "user", "content": mensaje})
 
-    # Con `motor: jacobo` piensa el Qwen de casa. Ve un núcleo de ~35 herramientas más
-    # dos para buscar y usar cualquiera de las demás: con las 160 a la vista, cada turno
-    # en frío serían ~20.000 tokens de lectura (~100 s en la P100) y un modelo de 27B
-    # elige peor entre tantas parecidas.
+    # Con `motor: jacobo` piensa el Qwen de casa. Ve todas las herramientas, más dos para
+    # buscar y usar por nombre (`JACOBO_NUCLEO=corto` le deja solo unas pocas: ver jacobo.py).
     if con_jacobo:
         cliente        = jacobo.cliente()
         esquema_entero = jacobo.aplicar_ajustes(_jarvis_esquema())

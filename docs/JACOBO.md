@@ -38,11 +38,11 @@ openai), con:
 
 Cambia el cliente (`jacobo.cliente()`), el modelo, más vueltas (`JACOBO_MAX_VUELTAS`) y más techo (`JACOBO_MAX_TOKENS`), y una nota al prompt que le dice que se llama Jacobo.
 
-## Las herramientas: núcleo + buscar y usar
+## Las herramientas: todas, más buscar y usar
 
-Qwen ve ~8 herramientas (`jacobo.NUCLEO`) más `buscar_herramientas` y `usar_herramienta`, con las que llega a TODAS las de Jarvis (más de 150).
+Desde el 2027-01-01 (Qwen4-35B) ve TODAS las herramientas de Jarvis, más `buscar_herramientas` y `usar_herramienta`. En el examen de 125 casos acierta 99-101 así y 72 con el núcleo corto: Qwen4 no busca, tira de la primera que ve (`agenda`, 26 veces). Qwen3.8 con el núcleo corto sacaba 90. Mediana, 2,5 s por caso frente a 23 s.
 
-**Por qué**: llama.cpp no reutiliza la caché entre turnos con este modelo, así que cada turno relee el prompt entero. Medido contra el Qwen real: con 35 herramientas, unos 7.900 tokens de prompt y ~59 s por mensaje; con 8, unos 3.000. Qwen ya demostró que encuentra el resto con `buscar_herramientas`.
+**El núcleo corto** (`JACOBO_NUCLEO=corto`: las ~8 de `jacobo.NUCLEO` y el resto buscando) se queda para modelos que leen despacio, como Qwen3.8 si se vuelve a él. **Por qué existía**: llama.cpp no reutiliza la caché entre turnos con este modelo, así que cada turno relee el prompt entero. Medido contra el Qwen real: con 35 herramientas, unos 7.900 tokens de prompt y ~59 s por mensaje; con 8, unos 3.000. Qwen ya demostró que encuentra el resto con `buscar_herramientas`.
 
 - `usar_herramienta` se desenvuelve (`jacobo.desenvolver`) ANTES de la confirmación, el bloqueo tras texto ajeno y el despacho: la frontera ve la herramienta de verdad, nunca la envoltura.
 - `buscar_herramientas` se contesta en el bucle y no cuenta como herramienta usada.
@@ -109,7 +109,7 @@ Contesta OpenAI y la respuesta lo dice (`motor_aviso`).
 | `JACOBO_PAUSA_CAIDO` | Segundos sin intentar jacobo tras un fallo (600) |
 | `JACOBO_MAX_VUELTAS` | Vueltas del bucle herramienta→modelo (12) |
 | `JACOBO_MAX_TOKENS` | Techo de la respuesta (1200) |
-| `JACOBO_NUCLEO` | Lista de herramientas del núcleo separadas por comas (si no está, usa `NUCLEO`) |
+| `JACOBO_NUCLEO` | Herramientas a la vista: vacío = todas, `corto` = `NUCLEO`, o una lista separada por comas |
 | `JACOBO_MAX_HISTORIAL` | Mensajes de historial que admite la sección (40) |
 | `JACOBO_MAX_TEXTO` | Caracteres por mensaje, adjuntos incluidos (120.000) |
 | `JACOBO_MAX_CUERPO` | Bytes de una petición a `/jacobo/chat` (8 MB) |
