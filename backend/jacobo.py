@@ -363,6 +363,15 @@ def con_esfuerzo(parametros: dict, esfuerzo: str) -> dict:
             "extra_body": extra}
 
 
+def tokens_por_segundo(tiempos: list) -> float | None:
+    """A cuántos tokens por segundo ha escrito en el turno: los de todas sus llamadas (lo
+    pensado y las herramientas también) entre lo que tardó en escribirlos. None si el servidor
+    no lo dice, como OpenAI: los `timings` son de llama.cpp."""
+    con_datos = [t for t in tiempos if isinstance(t, dict) and t.get("predicted_n") and t.get("predicted_ms")]
+    ms = sum(t["predicted_ms"] for t in con_datos)
+    return round(sum(t["predicted_n"] for t in con_datos) * 1000 / ms, 1) if ms else None
+
+
 # ── La hora, dentro del mensaje ───────────────────────────────────────────────
 # Ver `_jarvis_turno_bruto`: con la hora en un mensaje aparte, cada turno se releía entero.
 _HORA_RE = re.compile(r"\A\[Ahora son las [^\]\n]*\]\n")

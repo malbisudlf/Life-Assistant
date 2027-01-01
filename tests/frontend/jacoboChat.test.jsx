@@ -67,7 +67,7 @@ describe("JacoboChat", () => {
       ["/jacobo/chat", () => sse([
         ["herramienta", { nombre: "agenda" }],
         ["fin", { respuesta: "Mañana tiene **dentista**.", herramientas: ["agenda"], motor: "jacobo",
-                  modelo: "qwen3.8-27b", mensaje_enviado: "[Ahora son las 10:00]\n¿Qué tengo mañana?" }],
+                  modelo: "qwen3.8-27b", tokens_s: 140.6, mensaje_enviado: "[Ahora son las 10:00]\n¿Qué tengo mañana?" }],
       ])],
     ]);
     render(<JacoboChat onSalir={() => {}} />);
@@ -77,7 +77,7 @@ describe("JacoboChat", () => {
     const cuerpo = JSON.parse(llamadas.find(l => l.url.includes("/jacobo/chat")).opciones.body);
     expect(cuerpo).toMatchObject({ mensaje: "¿Qué tengo mañana?", motor: "jacobo", modelo: "qwen3.8-27b",
                                    esfuerzo: "rapido", historial: [], adjuntos: [] });
-    expect(screen.getByText((_, el) => el?.tagName === "SPAN" && /^Qwen 3.8 27B( · [\d,]+ s)? · agenda$/.test(el.textContent))).toBeTruthy();
+    expect(screen.getByText((_, el) => el?.tagName === "SPAN" && /^Qwen 3.8 27B( · [\d,]+ s)? · 141 t\/s · agenda$/.test(el.textContent))).toBeTruthy();
     await waitFor(() => {
       const [s] = cargarSesiones();
       expect(s.titulo).toBe("¿Qué tengo mañana?");

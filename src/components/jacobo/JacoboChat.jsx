@@ -275,7 +275,7 @@ export default function JacoboChat({ onSalir }) {
             ms.push({ rol: "assistant", texto: datos.respuesta || "(sin respuesta)",
                       herramientas: datos.herramientas || [], razonamiento: datos.razonamiento || "",
                       modelo: datos.modelo || elegido.id, motor: datos.motor || elegido.motor,
-                      segundos: Math.round((Date.now() - inicio) / 100) / 10 });
+                      segundos: Math.round((Date.now() - inicio) / 100) / 10, tokensS: datos.tokens_s || 0 });
             return { mensajes: ms };
           });
           setPendiente(datos.pendiente || null);
@@ -498,6 +498,7 @@ export default function JacoboChat({ onSalir }) {
                     {(m.modelo || m.segundos) && (
                       <span style={{ marginLeft: 6 }}>
                         {m.motor === "jacobo" ? nombreModelo(m.modelo) : m.modelo}{m.segundos ? ` · ${String(m.segundos).replace(".", ",")} s` : ""}
+                        {m.tokensS ? ` · ${Math.round(m.tokensS)} t/s` : ""}
                         {!!m.herramientas?.length && ` · ${m.herramientas.join(", ")}`}
                       </span>
                     )}

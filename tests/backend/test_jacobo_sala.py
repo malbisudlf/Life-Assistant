@@ -250,3 +250,29 @@ def test_modelos_caida(client, auth_headers, monkeypatch):
     datos = r.json()
     assert datos["jacobo"]["encendido"] is False
     assert datos["jacobo"]["modelos"] == [jacobo.JACOBO_MODELO]
+
+
+# Velocidad de escritura
+def test_tokens_por_segundo_suma_las_llamadas_del_turno():
+    t = [{"predicted_n": 100, "predicted_ms": 1000.0}, None, {"predicted_n": 300, "predicted_ms": 2000.0},
+         {"predicted_n": 0, "predicted_ms": 0}]
+    assert jacobo.tokens_por_segundo(t) == 133.3
+    assert jacobo.tokens_por_segundo([None, {}]) is None
+
+
+def test_fin_dice_los_tokens_por_segundo(client, auth_headers, monkeypatch):
+    falso = _jacobo_cliente(monkeypatch, [_mensaje("Hola")])
+    crear = falso.chat.completions.create
+
+    def con_tiempos(**kw):
+        r = crear(**kw)
+        r.timings = {"predicted_n": 70, "predicted_ms": 500.0}
+        return r
+    monkeypatch.setattr(falso.chat.completions, "create", con_tiempos)
+    assert _fin(_req(client, auth_headers, {"mensaje": "hola", "motor": "jacobo"}))["tokens_s"] == 140.0
+
+
+def test_fin_sin_tiempos_no_inventa_velocidad(client, auth_headers, monkeypatch):
+    _con_modelo(monkeypatch, [_mensaje("Hola")])
+    datos = _fin(_req(client, auth_headers, {"mensaje": "hola", "motor": "openai", "modelo": "gpt-5-mini"}))
+    assert "tokens_s" not in datos
