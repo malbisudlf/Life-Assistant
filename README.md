@@ -23,7 +23,7 @@ un producto.
 
 | | |
 |---|---|
-| **~177** herramientas que Jarvis puede usar | **~190** endpoints en el backend |
+| **~177** herramientas que Jarvis puede usar | **~210** endpoints en el backend |
 | **5.300+** tests de backend, más frontend y E2E con Playwright | **6** canales para hablar con él |
 | **3** máquinas propias en casa (servidor, GPU, domótica) | **55+** parches al sistema telefónico, versionados |
 
