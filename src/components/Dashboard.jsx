@@ -67,6 +67,7 @@ import {
   etiquetaAccion, tonoFase, acuseActivar, CASA_MAX_FAVORITOS,
 } from "../lib/casa";
 import { momentoDelDia, destinoDeWidget } from "../lib/momento";
+import { PREFIJO, conPropios, coloresSanos, documentoDe, leerMensaje, leerVariables } from "../lib/widgetsPropios";
 import { lugarDePresencia, ordenarPorLugar, reordenaEn, NOMBRES_LUGAR, notaPresenciaAhora } from "../lib/lugares";
 import { leerEstadoSistema } from "../lib/estadoSistema";
 import { detalleAsignatura, ordenarAsignaturas, avisoIncompleto, notaUni } from "../lib/uni";
@@ -1509,6 +1510,73 @@ class WidgetProtegido extends React.Component {
   }
 }
 
+// Un widget hecho a su gusto (docs/WIDGETS.md). Su código corre en un iframe sin nuestro
+// origen: aquí solo se contesta a lo que pide y se le da el alto. Memorizado: el dashboard se
+// repinta con cada tic del reloj, y el iframe no tiene por qué enterarse.
+const LECTURAS_PROPIOS = new Map();     // ruta → { t, p }: un widget en bucle no machaca al backend
+function leerParaWidget(ruta) {
+  const hay = LECTURAS_PROPIOS.get(ruta);
+  if (hay && Date.now() - hay.t < 60_000) return hay.p;
+  const p = apiFetch(`${API}${ruta}`, { headers: authHeaders() }).then(r => {
+    if (!r.ok) throw new Error(`No se ha podido leer (${r.status})`);
+    return r.json();
+  });
+  LECTURAS_PROPIOS.set(ruta, { t: Date.now(), p });
+  p.catch(() => LECTURAS_PROPIOS.delete(ruta));
+  return p;
+}
+const WidgetPropio = React.memo(function WidgetPropio({ widget, estilo, fijo, tema }) {
+  const marco = useRef(null);
+  const datos = useRef(widget.datos ?? null);
+  const [alto, setAlto]   = useState(120);
+  const [fallo, setFallo] = useState(null);     // con el documento que lo dio: al arreglarlo, se va
+  const documento = useMemo(() => {
+    const vars = { ...leerVariables(getComputedStyle(document.documentElement)), ...tema };
+    return documentoDe(widget, vars);
+  }, [widget, tema]);
+
+  useEffect(() => {
+    async function alLlegar(e) {
+      if (!marco.current || e.source !== marco.current.contentWindow) return;
+      const m = leerMensaje(e.data, widget);
+      if (!m) return;
+      if (m.tipo === "alto")  { setAlto(m.alto); return; }
+      if (m.tipo === "error") { setFallo({ documento, texto: m.texto }); return; }
+      let r = {};
+      try {
+        if (m.tipo === "no") throw new Error(m.motivo);
+        if (m.tipo === "datos") r = { valor: datos.current };
+        if (m.tipo === "leer") r = { valor: await leerParaWidget(m.ruta) };
+        if (m.tipo === "guardar") {
+          const resp = await apiFetch(`${API}/widgets/${widget.clave}/datos`, {
+            method: "PUT", headers: jsonHeaders(), body: JSON.stringify({ datos: m.datos }),
+          });
+          if (!resp.ok) throw new Error("No se ha podido guardar");
+          datos.current = m.datos;
+          r = { valor: true };
+        }
+      } catch (x) { r = { error: String(x?.message || x) }; }
+      // «*» porque el iframe no tiene origen; va directo a su ventana, no a otra.
+      marco.current?.contentWindow?.postMessage({ jarvis: 1, id: m.id, ...r }, "*");
+    }
+    window.addEventListener("message", alLlegar);
+    return () => window.removeEventListener("message", alLlegar);
+  }, [widget, documento]);
+
+  return (
+    <div style={estilo} data-card={PREFIJO + widget.clave}>
+      <div style={s.sectionLabel}>{widget.titulo}</div>
+      <iframe ref={marco} title={widget.titulo} sandbox="allow-scripts" srcDoc={documento} referrerPolicy="no-referrer"
+        style={{ width: "100%", height: fijo ? "calc(100% - 28px)" : alto, border: "none", display: "block", marginTop: 8, colorScheme: "normal" }} />
+      {fallo?.documento === documento && (
+        <div role="status" style={{ color: "var(--muted)", fontSize: 12, marginTop: 6 }}>
+          Este widget ha dado un error: {fallo.texto}. Dígaselo a Jarvis y lo arregla.
+        </div>
+      )}
+    </div>
+  );
+});
+
 // Carga una config de widgets desde localStorage, fusionándola con los defaults
 // (para incorporar widgets nuevos que aún no estén guardados, en su sitio y no al
 // final: ver `fusionarConfigWidgets`) y saneando cada entrada. Se usa tanto para el
@@ -2314,6 +2382,10 @@ export default function Dashboard() {
   const [widgetConfig, setWidgetConfig]             = useState(() => loadWidgetConfig("la_widget_config"));
   const [simpleWidgetConfig, setSimpleWidgetConfig] = useState(() => loadWidgetConfig("la_simple_widget_config"));
 
+  // Los widgets que se ha hecho él y sus colores (docs/WIDGETS.md). `null` = aún sin leer: la
+  // configuración guardada no se toca hasta saber cuáles hay.
+  const [propios, setPropios] = useState(null);
+
   const mediaRecorderRef = useRef(null);
   const chunksRef        = useRef([]);
   // Eventos de los que ya se ha lanzado la notificación de "en 15 min".
@@ -2693,6 +2765,34 @@ export default function Dashboard() {
     setOrdenPorLugar(nv);
     try { localStorage.setItem("la_orden_por_lugar", nv ? "1" : "0"); } catch { /* sin almacenamiento, vale para esta sesión */ }
   }
+
+  // Los widgets propios: al entrar, al volver a la pestaña y cada 45 s, para que lo que se le
+  // acaba de pedir a Jarvis salga sin recargar. Sin cambios de versión no se toca nada: volver
+  // a pintarlos reiniciaría los iframes.
+  useEffect(() => {
+    if (!token) return;
+    let vivo = true;
+    const pedir = () => {
+      if (document.visibilityState !== "visible") return;
+      apiFetch(`${API}/widgets`, { headers: authHeaders() })
+        .then(r => (r.ok ? r.json() : null))
+        .then(d => { if (vivo && Array.isArray(d?.widgets)) setPropios(p => (p?.version === d.version ? p : d)); })
+        .catch(() => { /* sin leerlos, se queda lo que haya */ });
+    };
+    pedir();
+    const t = setInterval(pedir, 45_000);
+    document.addEventListener("visibilitychange", pedir);
+    return () => { vivo = false; clearInterval(t); document.removeEventListener("visibilitychange", pedir); };
+  }, [token]);
+  const temaPropio = useMemo(() => coloresSanos(propios?.aspecto), [propios]);
+  useEffect(() => {
+    if (!propios) return undefined;
+    setWidgetConfig(c => conPropios(c, propios.widgets));
+    setSimpleWidgetConfig(c => conPropios(c, propios.widgets));
+    const raiz = document.documentElement.style;
+    for (const [k, v] of Object.entries(temaPropio)) raiz.setProperty(k, v);
+    return () => { for (const k of Object.keys(temaPropio)) raiz.removeProperty(k); };
+  }, [propios, temaPropio]);
 
   // El mando de la casa, con el mismo criterio que «El día»: si está oculto, no pregunta.
   const casaVisible = useMemo(
@@ -5896,7 +5996,7 @@ export default function Dashboard() {
   // completo, modo simple, el modal de salud) pasan por aquí.
   function renderWidget(id, cfg = {}) {
     const cardStyle = typeof cfg.height === "number" ? estilosTarjeta.fija : estilosTarjeta.libre;
-    const titulo = ALL_DEFAULT_WIDGETS.find(w => w.id === id)?.label || id;
+    const titulo = (ALL_DEFAULT_WIDGETS.find(w => w.id === id) || widgetConfig.find(w => w.id === id))?.label || id;
     return (
       <WidgetProtegido key={id} id={id} titulo={titulo} estilo={cardStyle}>
         <Pintar render={() => pintarWidget(id, cfg)} />
@@ -5907,6 +6007,12 @@ export default function Dashboard() {
   function pintarWidget(id, cfg = {}) {
     const fixedH = typeof cfg.height === "number";
     const cardStyle = fixedH ? estilosTarjeta.fija : estilosTarjeta.libre;
+
+    if (id.startsWith(PREFIJO)) {
+      const widget = propios?.widgets.find(w => PREFIJO + w.clave === id);
+      if (!widget) return null;
+      return <WidgetPropio key={id} widget={widget} estilo={cardStyle} fijo={fixedH} tema={temaPropio} />;
+    }
 
     // Si /health/metrics falló, los siete widgets de salud lo dicen con su «Reintentar»
     // en vez de pintarse vacíos: «Sin datos aún» con el histórico entero en Supabase era

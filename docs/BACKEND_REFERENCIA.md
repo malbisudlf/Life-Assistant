@@ -30,6 +30,8 @@ falla si alguna ruta de `main.py` no aparece en este fichero.
 | `GET /export` | JWT | Exportación de datos |
 | `GET/POST /clothing`, `DELETE /clothing/{item_id}` | JWT | Widget **temporal** de conteo de ropa (ver `docs/FRONTEND.md`) |
 | `GET/POST /libros`, `PATCH/DELETE /libros/{libro_id}` | JWT | Widget de libros leídos: una fila por lectura con `empezado`/`terminado` (el PATCH con `null` borra la fecha) |
+| `GET /widgets` | JWT | Los widgets que se ha hecho esta persona y sus colores, con una `version` que solo cambia si cambia lo que se pinta. Ver `docs/WIDGETS.md` |
+| `PUT /widgets/{clave}/datos` | JWT | `{datos}`: lo que un widget propio recuerda de sí mismo, hasta 20.000 caracteres |
 | `GET /libros/buscar?q=` | JWT | Sugerencias de título: tus libros + Open Library (sin clave). Con límite por IP; si Open Library cae, solo los tuyos |
 | `GET /ha/events/soon` | servicio | Próximos eventos para las notificaciones de Alexa |
 | `POST /ha/presencia` | servicio | HA empuja dónde estás (zona, `en_casa`, lat/lon). Acumula la serie diaria `time_at_home` y los tramos, y procesa las llegadas y salidas de los lugares (casa, gimnasio, uni; ver «Lugares» en `docs/JARVIS.md`). Devuelve también el `lugar` |
