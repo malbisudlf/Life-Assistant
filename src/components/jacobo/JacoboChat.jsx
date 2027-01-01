@@ -4,12 +4,15 @@
 // Sesiones en la barra lateral (en este navegador, ver sesiones.js), archivos adjuntos
 // (adjuntos.js), selector de modelo con «Gestionar modelos», esfuerzo (rápido, pensar, a
 // fondo) y el turno retransmitido por `/jacobo/chat`: se ve cada herramienta según se usa.
+// Se le ve escribir, y si lo que escribe es un programa, sale al lado funcionando (Lienzo.jsx).
 // Blanco o negro, sin colores: lo pidió Mikel (2026-12-02).
 import { useState, useEffect, useRef, useMemo, useCallback } from "react";
 import { API, apiFetch, authHeaders, jsonHeaders } from "../../lib/api";
 import { ventanaHistorial } from "./ventanaHistorial";
 import Markdown from "./Markdown";
 import { leerEventos } from "./flujo";
+import Lienzo from "./Lienzo";
+import { paginaDe, versionesDe, esPrograma } from "./programa";
 import { prepararAdjunto, paraEnviar, MAX_ARCHIVOS } from "./adjuntos";
 import { cargarSesiones, guardarSesiones, nuevaSesion, tituloDe, agruparPorFecha,
          cargarPrefs, guardarPrefs, nombreModelo, admiteEsfuerzo } from "./sesiones";
@@ -22,7 +25,7 @@ const TEMAS = {
 };
 
 const ESFUERZOS = [["rapido", "Rápido"], ["pensar", "Pensar"], ["a_fondo", "A fondo"]];
-const SUGERENCIAS = ["¿Qué tengo mañana?", "Resume este archivo", "¿Cómo está la casa?", "Busca en internet…"];
+const SUGERENCIAS = ["¿Qué tengo mañana?", "Resume este archivo", "¿Cómo está la casa?", "Prográmame un juego de…"];
 const claveModelo = m => `${m.motor}:${m.id}`;
 
 // Fuera del componente: la regla de pureza de React no deja llamar a Date.now() en él.
@@ -70,6 +73,8 @@ export default function JacoboChat({ onSalir }) {
   const [preparando, setPreparando] = useState(0);
   const [trabajando, setTrabajando] = useState(null);   // { inicio, pasos: [] }
   const [segundos, setSegundos] = useState(0);
+  const [vivo, setVivo] = useState(null);               // lo que va escribiendo: { texto, pensado, tokensS }
+  const [lienzo, setLienzo] = useState(null);           // { sesion, indice } abierto, { cerrado } si lo cerró a mitad, o null
   const [pendiente, setPendiente] = useState(null);
   const [catalogo, setCatalogo] = useState(null);       // lo de /jacobo/modelos
   const [menuModelo, setMenuModelo] = useState(false);
@@ -127,6 +132,14 @@ export default function JacoboChat({ onSalir }) {
 
   useEffect(() => { finRef.current?.scrollIntoView?.({ behavior: "smooth", block: "end" }); },
             [mensajes.length, trabajando?.pasos.length, pendiente]);
+  // Escribiendo se sigue sin animar: diez desplazamientos suaves por segundo se pisan.
+  useEffect(() => { if (vivo) finRef.current?.scrollIntoView?.({ block: "end" }); }, [vivo]);
+
+  // ── El lienzo ────────────────────────────────────────────────────────────
+  const versiones = useMemo(() => versionesDe(mensajes), [mensajes]);
+  const escribiendo = useMemo(() => (vivo ? paginaDe(vivo.texto) : null), [vivo]);
+  const lienzoAbierto = escribiendo ? !lienzo?.cerrado : lienzo?.sesion === sesion.id && versiones.length > 0;
+  const indiceLienzo = Math.min(lienzo?.indice ?? versiones.length - 1, versiones.length - 1);
 
   // El menú de modelos se cierra con Escape o pulsando fuera de él.
   useEffect(() => {
@@ -237,12 +250,19 @@ export default function JacoboChat({ onSalir }) {
     });
     if (!repitiendo) { setTexto(""); setAdjuntos([]); }
     setPendiente(null);
+    setLienzo(l => (l?.cerrado ? null : l));
     const inicio = ahoraMs();
     setTrabajando({ inicio, pasos: [] });
     setSegundos(0);
     const control = new AbortController();
     abortRef.current = control;
     const anadir = (...extra) => actualizarSesion(id, s => ({ mensajes: [...s.mensajes, ...extra] }));
+    // Lo que llega se junta aquí y se pinta diez veces por segundo: a 140 t/s, una vez por
+    // trozo sería rehacer el chat entero 140 veces por segundo.
+    const llegando = { texto: "", pensado: "", tokensS: 0, sucio: false };
+    const pintar = setInterval(() => {
+      if (llegando.sucio) { llegando.sucio = false; setVivo({ ...llegando }); }
+    }, 100);
     try {
       const r = await apiFetch(`${API}/jacobo/chat`, {
         method: "POST", headers: jsonHeaders(), signal: control.signal,
@@ -257,7 +277,12 @@ export default function JacoboChat({ onSalir }) {
         return;
       }
       for await (const [tipo, datos] of leerEventos(r)) {
-        if (tipo === "herramienta") {
+        if (tipo === "texto" || tipo === "pensando") {
+          const donde = tipo === "texto" ? "texto" : "pensado";
+          llegando[donde] = (datos.nuevo ? "" : llegando[donde]) + (datos.delta || "");
+          llegando.tokensS = datos.tokens_s || llegando.tokensS;
+          llegando.sucio = true;
+        } else if (tipo === "herramienta") {
           setTrabajando(w => w && { ...w, pasos: [...w.pasos, datos.nombre || datos.herramienta || "herramienta"] });
         } else if (tipo === "adjuntos") {
           setTrabajando(w => w && { ...w, pasos: [...w.pasos, "adjuntos leídos"] });
@@ -266,6 +291,9 @@ export default function JacoboChat({ onSalir }) {
         } else if (tipo === "error") {
           anadir({ rol: "aviso", texto: "No se pudo: " + (datos.detalle || "error") });
         } else if (tipo === "fin") {
+          clearInterval(pintar);
+          setVivo(null);
+          if (paginaDe(datos.respuesta)) setLienzo(l => (l?.cerrado ? null : { sesion: id }));
           actualizarSesion(id, s => {
             const ms = [...s.mensajes];
             // El texto tal como llegó al modelo (hora y adjuntos dentro): es el que vuelve
@@ -282,9 +310,13 @@ export default function JacoboChat({ onSalir }) {
         }
       }
     } catch (e) {
+      // Lo que ya había escrito no se pierde al detenerlo.
+      if (llegando.texto.trim()) anadir({ rol: "assistant", texto: llegando.texto, motor: elegido.motor, modelo: elegido.id, tokensS: llegando.tokensS });
       anadir({ rol: "aviso", texto: e?.name === "AbortError" ? "Detenido." : "No se pudo: sin conexión con el servidor" });
     } finally {
       abortRef.current = null;
+      clearInterval(pintar);
+      setVivo(null);
       setTrabajando(null);
     }
   }
@@ -319,6 +351,23 @@ export default function JacoboChat({ onSalir }) {
   const grupos = agruparPorFecha(sesiones.filter(s => !consulta
     || (s.titulo + " " + s.mensajes.map(m => m.texto).join(" ")).toLowerCase().includes(consulta)));
   const puedeEnviar = (texto.trim() || adjuntos.length) && !preparando;
+
+  // Donde iría el código de un programa, una tarjeta que abre el lienzo.
+  const tarjeta = mensaje => (lenguaje, codigo, clave) => {
+    if (!/^html$/i.test(lenguaje) || !esPrograma(codigo)) return null;
+    const indice = versiones.findIndex(v => v.mensaje === mensaje);
+    const p = mensaje < 0 ? escribiendo : versiones[indice];
+    if (!p) return null;
+    return (
+      <button key={clave} type="button" disabled={mensaje < 0} onClick={() => setLienzo({ sesion: sesion.id, indice })}
+              style={{ display: "block", width: "100%", textAlign: "left", background: t.codigo, color: t.texto, border: `1px solid ${t.borde}`,
+                       borderRadius: 12, padding: "11px 14px", margin: "10px 0", cursor: mensaje < 0 ? "default" : "pointer", fontFamily: "inherit" }}>
+        <span style={{ display: "block", fontSize: 14, fontWeight: 600 }}>{p.titulo}</span>
+        <span style={{ fontSize: 12.5, color: t.suave }}>
+          {mensaje < 0 ? `Escribiendo · ${p.lineas} líneas` : `${p.lineas} líneas${versiones.length > 1 ? ` · v${indice + 1}` : ""} · Abrir en el lienzo`}</span>
+      </button>
+    );
+  };
 
   return (
     <div style={{ position: "fixed", inset: 0, zIndex: 96, background: t.fondo, color: t.texto, display: "flex",
@@ -491,7 +540,7 @@ export default function JacoboChat({ onSalir }) {
                       <div style={{ whiteSpace: "pre-wrap", borderLeft: `2px solid ${t.borde}`, paddingLeft: 12, marginTop: 6 }}>{m.razonamiento}</div>
                     </details>
                   )}
-                  <Markdown texto={m.texto} t={t} />
+                  <Markdown texto={m.texto} t={t} bloque={tarjeta(i)} />
                   <div style={{ ...fila, gap: 2, color: t.suave, fontSize: 12, marginTop: 4, flexWrap: "wrap" }}>
                     <button onClick={() => navigator.clipboard?.writeText(m.texto)} style={{ ...botonIcono, padding: 4 }} title="Copiar" aria-label="Copiar respuesta"><Icono d={I.copiar} tam={15} /></button>
                     {ultimo && !trabajando && <button onClick={repetir} style={{ ...botonIcono, padding: 4 }} title="Volver a generar" aria-label="Volver a generar"><Icono d={I.repetir} tam={15} /></button>}
@@ -510,10 +559,15 @@ export default function JacoboChat({ onSalir }) {
             {trabajando && (
               <div style={{ color: t.suave, fontSize: 13.5, margin: "10px 0 18px" }} aria-live="polite">
                 {trabajando.pasos.map((p, j) => <div key={j} style={{ margin: "2px 0" }}>✓ {p}</div>)}
+                {vivo?.texto && <div aria-live="off" style={{ color: t.texto, fontSize: 15, lineHeight: 1.65 }}><Markdown texto={vivo.texto} t={t} bloque={tarjeta(-1)} /></div>}
+                {vivo?.pensado && !vivo.texto && (
+                  <div aria-live="off" style={{ borderLeft: `2px solid ${t.borde}`, paddingLeft: 12, margin: "4px 0 8px", whiteSpace: "pre-wrap" }}>{vivo.pensado.slice(-400)}</div>
+                )}
                 {/* El latido va con el contador y no con una animación CSS: infinita, repintaba la ventana a los
                     165 Hz del monitor mientras Jacobo piensa, con YouTube en la otra pantalla. */}
                 <div style={{ opacity: segundos % 2 ? 0.55 : 1 }}>
-                  {admiteEsfuerzo(elegido) && prefs.esfuerzo !== "rapido" ? "Pensando" : "Trabajando"}… {segundos} s
+                  {vivo?.texto ? "Escribiendo" : admiteEsfuerzo(elegido) && prefs.esfuerzo !== "rapido" ? "Pensando" : "Trabajando"}… {segundos} s
+                  {vivo?.tokensS ? ` · ${Math.round(vivo.tokensS)} t/s` : ""}
                 </div>
               </div>
             )}
@@ -580,6 +634,15 @@ export default function JacoboChat({ onSalir }) {
                         border: `2px dashed ${t.suave}`, fontSize: 16, pointerEvents: "none" }}>Suelte los archivos para adjuntarlos</div>
         )}
       </main>
+
+      {lienzoAbierto && (
+        <div style={estrecho ? { position: "absolute", inset: 0, zIndex: 4 } : { flex: "1.25 1 0", minWidth: 0, borderLeft: `1px solid ${t.borde}` }}>
+          <Lienzo t={t} versiones={versiones} indice={indiceLienzo} alElegir={indice => setLienzo({ sesion: sesion.id, indice })}
+                  escribiendo={escribiendo} tokensS={vivo?.tokensS} ocupado={!!trabajando}
+                  alArreglar={fallo => enviar(`El programa da este error al ejecutarse: «${fallo}». Arréglalo.`, mensajes)}
+                  alCerrar={() => setLienzo(escribiendo ? { cerrado: true } : null)} />
+        </div>
+      )}
 
       {gestionar && (
         <GestionarModelos t={t} todos={todos} prefs={prefs} cambiarPrefs={cambiarPrefs} catalogo={catalogo}

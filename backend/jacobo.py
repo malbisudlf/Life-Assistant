@@ -359,7 +359,8 @@ def con_esfuerzo(parametros: dict, esfuerzo: str) -> dict:
         return parametros
     extra = dict(parametros.get("extra_body") or {})
     extra["chat_template_kwargs"] = {"enable_thinking": True}
-    return {**parametros, "max_tokens": max(int(parametros.get("max_tokens") or 0), tope),
+    # El tope se SUMA: si lo pensado saliera del mismo sitio, a fondo se comería el programa.
+    return {**parametros, "max_tokens": int(parametros.get("max_tokens") or 0) + tope,
             "extra_body": extra}
 
 

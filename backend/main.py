@@ -671,7 +671,9 @@ JARVIS_MAX_VUELTAS   = int(os.getenv("JARVIS_MAX_VUELTAS", "6"))
 # que puede dar más vueltas y escribir más largo. Lo que lo limita es el tiempo: escribe
 # a ~25 t/s.
 JACOBO_MAX_VUELTAS   = int(os.getenv("JACOBO_MAX_VUELTAS", "12"))
-JACOBO_MAX_TOKENS    = int(os.getenv("JACOBO_MAX_TOKENS", "1200"))
+# Sitio para un programa entero de un archivo (el lienzo): un Tetris son 3.000-6.000 tokens y
+# con 1.200 se cortaba. Es un techo, no un objetivo: una respuesta corta sigue siendo corta.
+JACOBO_MAX_TOKENS    = int(os.getenv("JACOBO_MAX_TOKENS", "16000"))
 # La sección Jacobo es un chat de verdad (sesiones, archivos): más historial y mensajes más
 # largos que el chat de Jarvis, que viaja con 10 turnos de 2.000 caracteres.
 JACOBO_MAX_HISTORIAL = int(os.getenv("JACOBO_MAX_HISTORIAL", "40"))
@@ -688,13 +690,21 @@ JACOBO_MODELOS_OPENAI = os.getenv("JACOBO_MODELOS_OPENAI", "gpt-5-mini,gpt-6-lun
 JACOBO_NOTA_SISTEMA  = (
     "\n\nEN ESTA CONVERSACIÓN ERES JACOBO, no Jarvis: el mismo mayordomo, pero pensando en "
     "jacobo, el servidor de casa (un Qwen en su P100). Si te saludan como Jacobo, eres tú; "
-    "preséntate como Jacobo. Ves solo tus herramientas más usadas: para todo lo demás "
-    "(cámaras, garaje, alarmas, PC, tele, recados, llamadas, GitHub, finanzas…) usa "
+    "preséntate como Jacobo. Si no ves la herramienta que necesitas, usa "
     "buscar_herramientas y luego usar_herramienta. Nunca digas que no puedes hacer algo "
     "sin haberlo buscado antes. Usa SOLO nombres de herramienta que hayas visto o que "
     "te haya devuelto buscar_herramientas. Y NUNCA inventes datos: lo que cuentes de "
     "mensajes, cámaras, agenda o la casa tiene que estar literalmente en lo que te "
     "devolvió una herramienta; si no lo trae, dilo así («no me ha devuelto los mensajes»)."
+    "\n\nEL LIENZO. Si te piden un juego, una página, una animación, una calculadora o "
+    "cualquier programa que quepa en un archivo, lo escribes TÚ aquí mismo, sin herramientas: "
+    "un solo bloque ```html con el archivo completo, CSS y JavaScript dentro, sin nada de "
+    "internet (ni CDN, ni fuentes, ni imágenes externas) y sin alert, confirm ni prompt. Se abre solo al lado del chat y "
+    "funcionando. Ponle <title>, que se adapte al ancho, y controles de teclado y táctiles si "
+    "es un juego. Fuera del bloque, una o dos frases, sin repetir el código. Si luego piden un "
+    "cambio, devuelve el archivo ENTERO otra vez, copiando letra por letra, sin reordenar ni "
+    "reformatear, todo lo que no cambie. encargar_proyecto es "
+    "solo para proyectos de varios archivos o sobre un repositorio, o si te piden encargarlo."
 )
 # El historial viaja en cada petición (el backend no guarda conversaciones), así que
 # el tope acota a la vez el cuerpo entrante y los tokens que se pagan por turno: es el
@@ -55347,8 +55357,16 @@ def _jarvis_turno_bruto(body: JarvisIn, destilar_luego: list):
         extra    = {"tools": esquema} if con_herramientas else {}
         partidas = {}
         trozos   = []
+        pensado  = []
+        medida   = None
         motivo   = ""
         hablado.clear()
+        parametros = _parametros_modelo(modelo_usado, techo_usado or techo)
+        if sala and esfuerzo:
+            parametros = _con_esfuerzo(modelo_usado, parametros, esfuerzo)
+        if con_jacobo:
+            # La velocidad en cada trozo, para enseñarla en directo.
+            parametros["extra_body"] = {**parametros.get("extra_body", {}), "timings_per_token": True}
         try:
             flujo = cliente.chat.completions.create(
                 model=modelo_usado,
@@ -55359,9 +55377,11 @@ def _jarvis_turno_bruto(body: JarvisIn, destilar_luego: list):
                 # final con `choices` vacío, que el bucle de abajo ya sabe saltarse.
                 stream_options={"include_usage": True},
                 **extra,
-                **_parametros_modelo(modelo_usado, techo_usado or techo),
+                **parametros,
             )
         except Exception as e:   # noqa: BLE001 — sin streaming se contesta igual, más tarde
+            if con_jacobo:
+                raise   # llama.cpp siempre retransmite: si falla, es que está apagado
             # No todo modelo deja retransmitir: OpenAI exige tener la organización
             # verificada para hacerlo con la familia gpt-5, y JARVIS_MODEL_ACCION es una
             # de ellas. Sin esta red, una cuenta sin verificar se quedaría sin modo
@@ -55372,7 +55392,11 @@ def _jarvis_turno_bruto(body: JarvisIn, destilar_luego: list):
             logger.warning("Jarvis por voz: %s no retransmite (%s); se pide de una pieza",
                            modelo_usado, e)
             return _pensar(modelo_usado, con_herramientas, techo_usado)
+        if sala:
+            # Empieza a escribir: lo que hubiera en pantalla era de antes de una herramienta.
+            yield ("texto", {"delta": "", "nuevo": True})
         for parte in flujo:
+            medida = getattr(parte, "timings", None) or medida
             # El trozo del `usage` viene SIN `choices` (por eso se pidió
             # `include_usage`): se apunta y se sigue, que para el turno no dice nada.
             uso = getattr(parte, "usage", None)
@@ -55399,14 +55423,24 @@ def _jarvis_turno_bruto(body: JarvisIn, destilar_luego: list):
                     acumulada["nombre"] += funcion.name
                 if getattr(funcion, "arguments", ""):
                     acumulada["argumentos"] += funcion.arguments
+            idea = getattr(delta, "reasoning_content", "") or ""
+            if idea and sala:
+                pensado.append(idea)
+                yield ("pensando", {"delta": idea, "tokens_s": jacobo.tokens_por_segundo([medida])})
             texto = getattr(delta, "content", "") or ""
-            if texto:
+            if texto and sala:
+                trozos.append(texto)
+                yield ("texto", {"delta": texto, "tokens_s": jacobo.tokens_por_segundo([medida])})
+            elif texto:
                 trozos.append(texto)
                 hablado.append(texto)
                 # Se manda tal cual, sin trocear: dónde se corta una frase para que suene
                 # bien lo decide el navegador (`trocearParaVoz`), que es el que sabe qué
                 # lleva dicho y qué tiene todavía en la cola.
                 yield ("texto", {"delta": texto})
+        tiempos.append(medida)
+        if pensado:
+            razonado.append("".join(pensado).strip())
         # Una entrada sin nombre es una herramienta que se quedó a medias por el camino:
         # despacharla sería inventarse cuál. Se tira, y el turno sigue como si el modelo
         # no la hubiera pedido.
@@ -55510,8 +55544,9 @@ def _jarvis_turno_bruto(body: JarvisIn, destilar_luego: list):
         Se retransmite solo si es voz Y ya no puede entrar el relevo del grande: con el
         relevo en juego, lo que dijera el pequeño se descarta sin ejecutarse, así que
         decirlo en voz alta sería hablar por hablar y contradecirse dos segundos después.
+        Y por escrito, con Jacobo: se ve escribir, que es lo que llena el lienzo en directo.
         """
-        if voz and not reparto:
+        if (voz or (sala and con_jacobo)) and not reparto:
             resultado = yield from _pensar_hablando(modelo_usado, con_herramientas)
             return resultado
         return _pensar(modelo_usado, con_herramientas)
@@ -55814,7 +55849,8 @@ def jacobo_chat(
     credentials: HTTPAuthorizationCredentials = Depends(verify_token),
 ):
     """Un turno de la sección Jacobo, retransmitido según ocurre (SSE, como `/jarvis/voz`):
-    `herramienta` antes de usar cada una, `aviso` si jacobo no contesta y responde OpenAI,
+    `texto` y `pensando` según escribe Jacobo (con `nuevo` al empezar otra vez, tras una
+    herramienta), `herramienta` antes de usar cada una, `aviso` si jacobo no contesta y responde OpenAI,
     y `fin` con la respuesta, `mensaje_enviado`, `modelo`, `tokens_s` (si contesta jacobo) y,
     si pensó, `razonamiento`."""
     _check_rate("jarvis", _client_ip(request), JARVIS_MAX_REQUESTS, JARVIS_WINDOW_SECONDS)

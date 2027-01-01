@@ -61,7 +61,9 @@ function enLinea(texto, t, clave = "l") {
 const esFilaTabla = l => /^\s*\|.*\|\s*$/.test(l);
 const celdas = l => l.trim().replace(/^\||\|$/g, "").split("|").map(c => c.trim());
 
-export default function Markdown({ texto, t }) {
+// `bloque(lenguaje, codigo, clave)` puede pintar un bloque de código a su manera (el chat pone
+// una tarjeta donde iría el programa del lienzo); si devuelve null, sale como siempre.
+export default function Markdown({ texto, t, bloque }) {
   const lineas = String(texto || "").replace(/\r\n/g, "\n").split("\n");
   const bloques = [];
   let i = 0;
@@ -74,7 +76,8 @@ export default function Markdown({ texto, t }) {
       i++;
       while (i < lineas.length && !/^\s*```/.test(lineas[i])) codigo.push(lineas[i++]);
       i++;
-      bloques.push(<BloqueCodigo key={k} lenguaje={valla[1]} codigo={codigo.join("\n")} t={t} />);
+      bloques.push(bloque?.(valla[1], codigo.join("\n"), k)
+        || <BloqueCodigo key={k} lenguaje={valla[1]} codigo={codigo.join("\n")} t={t} />);
       continue;
     }
     const titulo = linea.match(/^(#{1,4})\s+(.*)/);

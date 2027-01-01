@@ -261,15 +261,35 @@ def test_tokens_por_segundo_suma_las_llamadas_del_turno():
 
 
 def test_fin_dice_los_tokens_por_segundo(client, auth_headers, monkeypatch):
-    falso = _jacobo_cliente(monkeypatch, [_mensaje("Hola")])
-    crear = falso.chat.completions.create
-
-    def con_tiempos(**kw):
-        r = crear(**kw)
-        r.timings = {"predicted_n": 70, "predicted_ms": 500.0}
-        return r
-    monkeypatch.setattr(falso.chat.completions, "create", con_tiempos)
+    m = _mensaje("Hola")
+    m.timings = {"predicted_n": 70, "predicted_ms": 500.0}
+    _jacobo_cliente(monkeypatch, [m])
     assert _fin(_req(client, auth_headers, {"mensaje": "hola", "motor": "jacobo"}))["tokens_s"] == 140.0
+
+
+def test_jacobo_se_ve_escribir(client, auth_headers, monkeypatch):
+    m = _mensaje("Aquí tiene su Tetris, señor.")
+    m.timings = {"predicted_n": 70, "predicted_ms": 500.0}
+    m.reasoning_content = "un tablero de 10x20"
+    falso = _jacobo_cliente(monkeypatch, [m])
+    ev = _eventos(_req(client, auth_headers, {"mensaje": "un tetris", "motor": "jacobo", "esfuerzo": "pensar"}))
+    textos = [d for t, d in ev if t == "texto"]
+    assert textos[0] == {"delta": "", "nuevo": True}
+    assert "".join(d["delta"] for d in textos) == "Aquí tiene su Tetris, señor."
+    assert textos[1]["tokens_s"] == 140.0
+    assert [d["delta"] for t, d in ev if t == "pensando"] == ["un tablero de 10x20"]
+    assert ev[-1][0] == "fin" and ev[-1][1]["respuesta"] == "Aquí tiene su Tetris, señor."
+    assert falso.recibido[0]["extra_body"]["timings_per_token"] is True
+    # Sitio para pensar Y para el programa entero.
+    assert falso.recibido[0]["max_tokens"] == main.JACOBO_MAX_TOKENS + jacobo.ESFUERZOS["pensar"]
+
+
+def test_openai_en_la_sala_sigue_de_una_pieza(client, auth_headers, monkeypatch):
+    falso = _con_modelo(monkeypatch, [_mensaje("Hola")])
+    ev = _eventos(_req(client, auth_headers, {"mensaje": "hola", "motor": "openai", "modelo": "gpt-5-mini"}))
+    assert not [t for t, _ in ev if t == "texto"]
+    assert ev[-1][1]["respuesta"] == "Hola"
+    assert not (falso and falso.recibido[0].get("stream"))
 
 
 def test_fin_sin_tiempos_no_inventa_velocidad(client, auth_headers, monkeypatch):

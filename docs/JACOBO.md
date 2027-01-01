@@ -48,6 +48,24 @@ Desde el 2027-01-01 (Qwen4-35B) ve TODAS las herramientas de Jarvis, más `busca
 - `usar_herramienta` se desenvuelve (`jacobo.desenvolver`) ANTES de la confirmación, el bloqueo tras texto ajeno y el despacho: la frontera ve la herramienta de verdad, nunca la envoltura.
 - `buscar_herramientas` se contesta en el bucle y no cuenta como herramienta usada.
 
+## El lienzo
+
+Si Jacobo escribe un programa (un bloque ```` ```html ```` con una página de verdad), se abre al lado del chat: se ve
+el código crecer con sus t/s y, al cerrarse el bloque, arranca. Cada cambio que se le pide es una versión más.
+`programa.js` lo saca del texto y lo encierra; `Lienzo.jsx` es el panel. `JACOBO_NOTA_SISTEMA` le dice que lo escriba
+él en vez de llamar a `encargar_proyecto`.
+
+**Lo que no se puede relajar.** Lo escribe un modelo que puede haber leído texto de cualquiera:
+
+- El iframe va con `sandbox="allow-scripts allow-pointer-lock"` y **nunca** `allow-same-origin`: con las dos, el
+  programa leería el token del dashboard.
+- El documento lleva por delante una política con `default-src 'none'`: no puede pedir nada a internet ni a la API.
+- Navegar a otra página no lo impide la política: a la segunda carga, `Lienzo.jsx` quita el marco.
+- Sus errores llegan por `postMessage` y solo se aceptan si vienen de ese iframe. «Que lo arregle» los manda a Jacobo,
+  recortados y solo si se pulsa.
+
+El texto se retransmite (`texto` y `pensando`, con `tokens_s` en cada trozo) y el chat lo pinta diez veces por segundo.
+
 ## La caché y las ranuras
 
 llama.cpp guarda la caché del prompt por ranura, y jacobo tiene solo dos (con MTP no
@@ -109,7 +127,7 @@ Contesta OpenAI y la respuesta lo dice (`motor_aviso`).
 | `JACOBO_TIMEOUT_FONDO` | Segundos de espera de las tareas de fondo (180) |
 | `JACOBO_PAUSA_CAIDO` | Segundos sin intentar jacobo tras un fallo (600) |
 | `JACOBO_MAX_VUELTAS` | Vueltas del bucle herramienta→modelo (12) |
-| `JACOBO_MAX_TOKENS` | Techo de la respuesta (1200) |
+| `JACOBO_MAX_TOKENS` | Techo de la respuesta (16000: cabe un programa de un archivo). Lo que piensa va aparte y se suma |
 | `JACOBO_NUCLEO` | Herramientas a la vista: vacío = todas, `corto` = `NUCLEO`, o una lista separada por comas |
 | `JACOBO_MAX_HISTORIAL` | Mensajes de historial que admite la sección (40) |
 | `JACOBO_MAX_TEXTO` | Caracteres por mensaje, adjuntos incluidos (120.000) |
