@@ -116,7 +116,7 @@ def test_esquema_nucleo_filtra_y_meta():
         },
     }
     esquema_completo = esquema + [nucleo_extra]
-    resultado = jacobo.esquema_nucleo(esquema_completo)
+    resultado = jacobo.esquema_nucleo(esquema_completo, jacobo.NUCLEO)
     nombres = [h["function"]["name"] for h in resultado]
     # "estado_pc" está en NUCLEO, las otras no
     assert "estado_pc" in nombres
@@ -129,7 +129,7 @@ def test_esquema_nucleo_filtra_y_meta():
 def test_esquema_nucleo_respeta_orden():
     esquema = _esquema_ejemplo()
     # "finanzas" y "pelis_buscar" no están en NUCLEO (ya reducido a 8)
-    resultado = jacobo.esquema_nucleo(esquema)
+    resultado = jacobo.esquema_nucleo(esquema, jacobo.NUCLEO)
     nombres = [h["function"]["name"] for h in resultado]
     # Solo las dos meta
     assert nombres == ["buscar_herramientas", "usar_herramienta"]
@@ -140,9 +140,23 @@ def test_nucleo_actual_con_env(monkeypatch):
     assert jacobo.nucleo_actual() == ("agenda", "clima")
 
 
-def test_nucleo_actual_sin_env(monkeypatch):
+def test_nucleo_actual_sin_env_son_todas(monkeypatch):
     monkeypatch.delenv("JACOBO_NUCLEO", raising=False)
+    assert jacobo.nucleo_actual() == (jacobo.TODAS,)
+    monkeypatch.setenv("JACOBO_NUCLEO", " ,, ")
+    assert jacobo.nucleo_actual() == (jacobo.TODAS,)
+
+
+def test_nucleo_actual_corto(monkeypatch):
+    monkeypatch.setenv("JACOBO_NUCLEO", "corto")
     assert jacobo.nucleo_actual() == jacobo.NUCLEO
+
+
+def test_esquema_nucleo_todas_mas_las_dos_meta(monkeypatch):
+    monkeypatch.delenv("JACOBO_NUCLEO", raising=False)
+    esquema = [{"type": "function", "function": {"name": n}} for n in ("finanzas", "agenda", "pelis_buscar")]
+    nombres = [h["function"]["name"] for h in jacobo.esquema_nucleo(esquema)]
+    assert nombres == ["finanzas", "agenda", "pelis_buscar", jacobo.META_BUSCAR, jacobo.META_USAR]
 
 
 # --- buscar ---

@@ -75,9 +75,13 @@ def cliente(timeout: float | None = None):
     return _clientes[clave]
 
 
-# Núcleo de herramientas (nombres en orden).
-# Con 35 herramientas el prompt ocupaba ~5.864 tokens (~59 s por mensaje en la P100);
-# con 8 son ~1.170 tokens. Qwen encuentra el resto con buscar_herramientas.
+# Qué herramientas ve Qwen. Por defecto TODAS (2027-01-01): Qwen4 lee a ~1.200 t/s y la ranura
+# guarda lo leído, así que enseñarlas cuesta ~25 s la primera vez y nada después. En el examen,
+# 99-101/125 con todas y 72/125 con el núcleo corto: en vez de buscar, tiraba de la primera que veía.
+TODAS = "*"
+
+# El núcleo corto (`JACOBO_NUCLEO=corto`), para modelos que leen despacio. Con Qwen3.8 (~200 t/s),
+# 35 herramientas eran ~59 s por mensaje; con estas, el resto lo encuentra con buscar_herramientas.
 NUCLEO = (
     "agenda", "clima", "buscar_en_internet", "casa_leer",
     "casa_ordenar", "guardar_idea", "whatsapp_chats", "estado_pc",
@@ -88,11 +92,11 @@ NUCLEO = (
 
 
 def nucleo_actual() -> tuple:
-    """Núcleo efectivo: JACOBO_NUCLEO (separado por comas) si está definido, si no NUCLEO."""
-    crudo = os.getenv("JACOBO_NUCLEO", "")
-    if crudo.strip():
-        return tuple(p.strip() for p in crudo.split(",") if p.strip())
-    return NUCLEO
+    """Núcleo efectivo según JACOBO_NUCLEO: vacío o «*» = todas, «corto» = NUCLEO, o una lista con comas."""
+    crudo = os.getenv("JACOBO_NUCLEO", "").strip()
+    if crudo == "corto":
+        return NUCLEO
+    return tuple(p.strip() for p in crudo.split(",") if p.strip()) or (TODAS,)
 
 # Descripciones de herramientas reescritas por el taller contra el examen y revisadas por
 # Mikel antes de entrar (docs/EVALS.md). Sin fichero, el esquema sale tal cual.
@@ -169,14 +173,14 @@ def meta_esquema() -> list:
 
 
 def esquema_nucleo(esquema_completo: list, nucleo=None) -> list:
-    """Herramientas del núcleo (en el orden de esquema_completo) + las dos meta."""
+    """Herramientas del núcleo (en el orden de esquema_completo; todas si lleva TODAS) + las dos meta."""
     if nucleo is None:
         nucleo = nucleo_actual()
     nucleo = set(nucleo)
     resultado = []
     for h in esquema_completo:
         nombre = h.get("function", {}).get("name", "")
-        if nombre in nucleo:
+        if TODAS in nucleo or nombre in nucleo:
             resultado.append(h)
     return resultado + meta_esquema()
 

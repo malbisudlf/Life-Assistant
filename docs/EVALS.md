@@ -168,8 +168,8 @@ esta eval no lo hace.
 ### Jacobo: el mismo examen, cada noche y gratis
 
 `python evals/correr.py --motor jacobo` corre los mismos casos contra el Qwen de jacobo
-(ver `docs/JACOBO.md`), tal como piensa en su chat: con el núcleo de herramientas más
-`buscar_herramientas` y `usar_herramienta`. Como su primera vuelta suele ser BUSCAR, el
+(ver `docs/JACOBO.md`), tal como piensa en su chat: con las herramientas de `JACOBO_NUCLEO` (todas por
+defecto) más `buscar_herramientas` y `usar_herramienta`. Si su primera vuelta es BUSCAR, el
 runner le contesta las búsquedas igual que el bucle de producción y puntúa **la primera
 herramienta de verdad que pide** (desenvolviendo `usar_herramienta`); un nombre inventado
 cuenta como fallo. Va de uno en uno y por la ranura de fondo (`JACOBO_RANURA_FONDO`), para

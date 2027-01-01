@@ -481,8 +481,12 @@ class Tests:
 
 # ── 4. Mejora ─────────────────────────────────────────────────────────────────
 def _nucleo_actual() -> tuple[str, ...]:
-    if os.environ.get("JACOBO_NUCLEO", "").strip():
-        return tuple(n.strip() for n in os.environ["JACOBO_NUCLEO"].split(",") if n.strip())
+    """El mismo criterio que `jacobo.nucleo_actual`; vacío = ve todas y no hay núcleo que mejorar."""
+    crudo = os.environ.get("JACOBO_NUCLEO", "").strip()
+    if crudo in ("", "*"):
+        return ()
+    if crudo != "corto":
+        return tuple(n.strip() for n in crudo.split(",") if n.strip())
     fuente = (CODIGO / "backend" / "jacobo.py").read_text(encoding="utf-8")
     m = re.search(r"^NUCLEO = \((.*?)\)", fuente, re.S | re.M)
     return tuple(re.findall(r'"([a-z_0-9]+)"', m.group(1))) if m else ()
@@ -502,6 +506,10 @@ class Mejora:
         clon(CODIGO)
         git(CODIGO, "pull", "-q", "--ff-only")
         nucleo = _nucleo_actual()
+        if not nucleo:
+            log.info("mejora: Jacobo ve todas las herramientas; no hay núcleo que mejorar. Lo miro en 6 h")
+            self.agotado_hasta = time.time() + 6 * 3600
+            return
         base = ",".join(nucleo)
         hechas = self.e.d["variantes"]
         if base not in hechas:
