@@ -510,7 +510,9 @@ export default function JacoboChat({ onSalir }) {
             {trabajando && (
               <div style={{ color: t.suave, fontSize: 13.5, margin: "10px 0 18px" }} aria-live="polite">
                 {trabajando.pasos.map((p, j) => <div key={j} style={{ margin: "2px 0" }}>✓ {p}</div>)}
-                <div style={{ animation: "jacoboLatido 1.4s ease-in-out infinite" }}>
+                {/* El latido va con el contador y no con una animación CSS: infinita, repintaba la ventana a los
+                    165 Hz del monitor mientras Jacobo piensa, con YouTube en la otra pantalla. */}
+                <div style={{ opacity: segundos % 2 ? 0.55 : 1 }}>
                   {admiteEsfuerzo(elegido) && prefs.esfuerzo !== "rapido" ? "Pensando" : "Trabajando"}… {segundos} s
                 </div>
               </div>
@@ -583,7 +585,6 @@ export default function JacoboChat({ onSalir }) {
         <GestionarModelos t={t} todos={todos} prefs={prefs} cambiarPrefs={cambiarPrefs} catalogo={catalogo}
                           onCerrar={() => setGestionar(false)} />
       )}
-      <style>{"@keyframes jacoboLatido{0%,100%{opacity:.45}50%{opacity:1}}"}</style>
     </div>
   );
 }
